@@ -11,3 +11,14 @@ pub struct Range {
     pub hi: u8,
 }
 
+/// Parsed pattern AST. Recursive enums are uniquely owned in Blood,
+/// so Repeat holds its child directly.
+pub enum Node {
+    Char(u8),
+    Any,
+    Class(Vec<Range>, bool),
+    Start,
+    End,
+    Concat(Vec<Node>),
+    Alt(Vec<Node>),
+    Repeat(Node, u64, Option<u64>),
