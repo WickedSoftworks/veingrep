@@ -31,3 +31,14 @@ pub struct Regex {
     pub prefix: Vec<u8>,
 }
 
+/// True when `pat` contains any regex metacharacter.
+pub fn has_meta(pat: str) -> bool {
+    let b: Vec<u8> = std.bytes.of_str(pat)
+    for c in b {
+        if c == 46u8 || c == 42u8 || c == 43u8 || c == 63u8 || c == 124u8 || c == 40u8 || c == 41u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8 || c == 94u8 || c == 36u8 || c == 92u8 {
+            return true
+        }
+    }
+    false
+}
+
