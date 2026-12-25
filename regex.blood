@@ -42,3 +42,12 @@ pub fn has_meta(pat: str) -> bool {
     false
 }
 
+/// Compile `pat`. Fails with `RegexError.BadPattern` on unbalanced
+/// groups/classes, dangling quantifiers, or bad escapes.
+pub fn compile(pattern: str) -> Regex fails { RegexError } {
+    let pat: Vec<u8> = std.bytes.of_str(pattern)
+    let (root, pos) = parse_alt(pat, 0)?
+    if pos != pat.len() { fail .BadPattern }
+    Regex { root, prefix: literal_prefix(pat) }
+}
+
