@@ -1,2 +1,7 @@
 namespace veingrep
 
+/// Error raised when a pattern cannot be parsed.
+pub enum RegexError {
+    BadPattern,
+}
+
