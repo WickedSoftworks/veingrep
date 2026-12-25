@@ -62,3 +62,12 @@ priv fn literal_prefix(pat: [u8]) -> Vec<u8> {
         if c == 46u8 || c == 42u8 || c == 43u8 || c == 63u8 || c == 124u8 || c == 40u8 || c == 41u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8 || c == 94u8 || c == 36u8 || c == 92u8 {
             break
         }
+        out.push(c)
+        i += 1
+    }
+    if i < pat.len() && !out.is_empty() && (pat[i] == 42u8 || pat[i] == 43u8 || pat[i] == 63u8 || pat[i] == 123u8) {
+        out = out.slice(0, out.len() - 1)
+    }
+    out
+}
+
