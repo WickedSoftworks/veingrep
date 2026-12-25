@@ -100,3 +100,13 @@ priv fn parse_concat(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
             for child in children { items.push(child.clone()) }
         } else {
             items.push(item)
+        }
+        p = p2
+    }
+    if items.len() == 1 {
+        (items[0].clone(), p)
+    } else {
+        (.Concat(items), p)
+    }
+}
+
