@@ -5,3 +5,9 @@ pub enum RegexError {
     BadPattern,
 }
 
+/// One byte range inside a character class.
+pub struct Range {
+    pub lo: u8,
+    pub hi: u8,
+}
+
