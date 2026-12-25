@@ -110,3 +110,14 @@ priv fn parse_concat(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
     }
 }
 
+/// repeat := atom ('*' | '+' | '?' | '{n}' | '{n,}' | '{n,m}')*
+priv fn parse_repeat(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
+    let (atom, p1) = parse_atom(pat, pos)?
+    let node: Node = atom
+    let p: u64 = p1
+    while p < pat.len() {
+        let c: u8 = pat[p]
+        if c == 42u8 {
+            node = .Repeat(node, 0, .None)
+            p += 1
+        } else if c == 43u8 {
