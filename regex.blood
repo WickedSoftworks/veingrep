@@ -22,3 +22,5 @@ pub enum Node {
     Concat(Vec<Node>),
     Alt(Vec<Node>),
     Repeat(Node, u64, Option<u64>),
+}
+
