@@ -51,3 +51,14 @@ pub fn compile(pattern: str) -> Regex fails { RegexError } {
     Regex { root, prefix: literal_prefix(pat) }
 }
 
+/// Literal bytes before the first metacharacter. A byte followed by a
+/// quantifier (`*`, `+`, `?`, `{`) is not part of the prefix: "ab*c"
+/// has prefix "a", not "ab".
+priv fn literal_prefix(pat: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < pat.len() {
+        let c: u8 = pat[i]
+        if c == 46u8 || c == 42u8 || c == 43u8 || c == 63u8 || c == 124u8 || c == 40u8 || c == 41u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8 || c == 94u8 || c == 36u8 || c == 92u8 {
+            break
+        }
