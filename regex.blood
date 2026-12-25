@@ -82,3 +82,10 @@ priv fn parse_alt(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
             branches.push(branch)
             p = p2
             if p < pat.len() && pat[p] == 124u8 { p += 1 } else { break }
+        }
+        (.Alt(branches), p)
+    } else {
+        (first, p1)
+    }
+}
+
