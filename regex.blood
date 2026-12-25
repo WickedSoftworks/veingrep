@@ -89,3 +89,14 @@ priv fn parse_alt(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
     }
 }
 
+/// concat := repeat* (stops at '|', ')' or end of pattern)
+priv fn parse_concat(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
+    let items: Vec<Node> = []
+    let p: u64 = pos
+    while p < pat.len() && pat[p] != 124u8 && pat[p] != 41u8 {
+        let (item, p2) = parse_repeat(pat, p)?
+        // Splice group Concat children so matchers stay sequential.
+        if item is .Concat(children) {
+            for child in children { items.push(child.clone()) }
+        } else {
+            items.push(item)
