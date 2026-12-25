@@ -71,3 +71,14 @@ priv fn literal_prefix(pat: [u8]) -> Vec<u8> {
     out
 }
 
+/// alt := concat ('|' concat)*
+priv fn parse_alt(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
+    let (first, p1) = parse_concat(pat, pos)?
+    if p1 < pat.len() && pat[p1] == 124u8 {
+        let branches: Vec<Node> = [first]
+        let p: u64 = p1 + 1
+        loop {
+            let (branch, p2) = parse_concat(pat, p)?
+            branches.push(branch)
+            p = p2
+            if p < pat.len() && pat[p] == 124u8 { p += 1 } else { break }
