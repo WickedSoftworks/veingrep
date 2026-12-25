@@ -24,3 +24,10 @@ pub enum Node {
     Repeat(Node, u64, Option<u64>),
 }
 
+/// A compiled pattern plus the literal prefix (if any) that can be
+/// used to jump candidate starts with `std.bytes.find`.
+pub struct Regex {
+    pub root: Node,
+    pub prefix: Vec<u8>,
+}
+
