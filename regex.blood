@@ -245,3 +245,4 @@ priv fn class_range(pat: [u8], p: u64, lo: u8, mut ranges: Vec<Range>) -> u64 {
         p
     }
 }
+
