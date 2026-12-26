@@ -187,3 +187,14 @@ priv fn parse_atom(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
     }
 }
 
+/// Escape after '\': \d \w \s \D \W \S \n \t \r, or any other byte
+/// taken literally (covers \( \) \\ \. etc.).
+priv fn parse_escape(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
+    if pos + 1 >= pat.len() { fail .BadPattern }
+    let e: u8 = pat[pos + 1]
+    if e == 100u8 { (.Class(digit_ranges(), false), pos + 2) }
+    else if e == 119u8 { (.Class(word_ranges(), false), pos + 2) }
+    else if e == 115u8 { (.Class(space_ranges(), false), pos + 2) }
+    else if e == 68u8 { (.Class(digit_ranges(), true), pos + 2) }
+    else if e == 87u8 { (.Class(word_ranges(), true), pos + 2) }
+    else if e == 83u8 { (.Class(space_ranges(), true), pos + 2) }
