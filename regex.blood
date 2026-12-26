@@ -208,3 +208,14 @@ priv fn digit_ranges() -> Vec<Range> { [Range { lo: 48u8, hi: 57u8 }] }
 priv fn word_ranges() -> Vec<Range> { [Range { lo: 48u8, hi: 57u8 }, Range { lo: 65u8, hi: 90u8 }, Range { lo: 95u8, hi: 95u8 }, Range { lo: 97u8, hi: 122u8 }] }
 priv fn space_ranges() -> Vec<Range> { [Range { lo: 9u8, hi: 13u8 }, Range { lo: 32u8, hi: 32u8 }] }
 
+/// '[' '^'? item* ']' where item is a range, a class escape, or a byte.
+priv fn parse_class(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
+    let p: u64 = pos + 1
+    let neg: bool = false
+    if p < pat.len() && pat[p] == 94u8 { neg = true; p += 1 }
+    let ranges: Vec<Range> = []
+    let first: bool = true
+    while p < pat.len() && (pat[p] != 93u8 || first) {
+        first = false
+        if pat[p] == 92u8 {
+            if p + 1 >= pat.len() { fail .BadPattern }
