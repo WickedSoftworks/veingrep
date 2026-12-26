@@ -160,3 +160,5 @@ priv fn parse_braces(pat: [u8], pos: u64) -> (u64, Option<u64>, u64) fails { Reg
     (lo, .Some(hi), p + 1)
 }
 
+priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
