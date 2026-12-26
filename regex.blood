@@ -280,3 +280,6 @@ priv fn atomic_matches(inner: Node, data: [u8], pos: u64) -> bool {
         _ => false,
     }
 }
+
+/// Length of the run of `inner` bytes starting at `pos` (0 if not atomic).
+@overflow(wrap)
