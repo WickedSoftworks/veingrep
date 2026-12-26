@@ -198,3 +198,9 @@ priv fn parse_escape(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
     else if e == 68u8 { (.Class(digit_ranges(), true), pos + 2) }
     else if e == 87u8 { (.Class(word_ranges(), true), pos + 2) }
     else if e == 83u8 { (.Class(space_ranges(), true), pos + 2) }
+    else if e == 110u8 { (.Char(10u8), pos + 2) }
+    else if e == 116u8 { (.Char(9u8), pos + 2) }
+    else if e == 114u8 { (.Char(13u8), pos + 2) }
+    else { (.Char(e), pos + 2) }
+}
+
