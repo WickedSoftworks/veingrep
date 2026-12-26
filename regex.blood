@@ -374,3 +374,13 @@ pub fn match_all(node: Node, data: [u8], pos: u64) -> Vec<u64> {
                 idx -= 1
                 if idx >= min {
                     for e in by_count[idx] { push_unique(mut out, e) }
+                }
+            }
+            out
+        },
+    }
+}
+
+/// Existence check without allocating end-position vectors: the
+/// grep hot path only needs "does this line match", not every end.
+@overflow(wrap)
