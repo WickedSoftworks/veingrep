@@ -446,3 +446,10 @@ priv fn match_reps(inner: Node, min: u64, max: Option<u64>, data: [u8], pos: u64
             if atomic_matches(inner, data, pos) && match_reps(inner, min, max, data, pos + 1, items, next, used + 1) { return true }
         } else {
             for e in match_all(inner, data, pos) {
+                if e > pos && match_reps(inner, min, max, data, e, items, next, used + 1) { return true }
+            }
+        }
+    }
+    used >= min && match_seq(items, next, data, pos)
+}
+
