@@ -406,3 +406,9 @@ priv fn match_seq(items: [Node], idx: u64, data: [u8], pos: u64) -> bool {
             if !match_one(other, data, pos) { return false }
             let end: u64 = advance_one(other, data, pos)
             match_seq(items, idx + 1, data, end)
+        },
+    }
+}
+
+/// Single-byte nodes: whether they match at `pos`, and the next pos.
+@inline
