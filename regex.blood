@@ -148,3 +148,14 @@ priv fn parse_braces(pat: [u8], pos: u64) -> (u64, Option<u64>, u64) fails { Reg
     }
     if p < pat.len() && pat[p] == 125u8 { return (lo, .Some(lo), p + 1) }
     if p >= pat.len() || pat[p] != 44u8 { fail .BadPattern }
+    p += 1
+    if p < pat.len() && pat[p] == 125u8 { return (lo, .None, p + 1) }
+    if p >= pat.len() || !is_digit(pat[p]) { fail .BadPattern }
+    let hi: u64 = 0
+    while p < pat.len() && is_digit(pat[p]) {
+        hi = hi * 10 + (pat[p] - 48u8).to_u64()
+        p += 1
+    }
+    if p >= pat.len() || pat[p] != 125u8 || hi < lo { fail .BadPattern }
+    (lo, .Some(hi), p + 1)
+}
