@@ -246,3 +246,7 @@ priv fn class_range(pat: [u8], p: u64, lo: u8, mut ranges: Vec<Range>) -> u64 {
     }
 }
 
+priv fn class_escape_byte(e: u8) -> u8 {
+    if e == 110u8 { 10u8 } else if e == 116u8 { 9u8 } else if e == 114u8 { 13u8 } else { e }
+}
+
