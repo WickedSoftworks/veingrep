@@ -159,3 +159,4 @@ priv fn parse_braces(pat: [u8], pos: u64) -> (u64, Option<u64>, u64) fails { Reg
     if p >= pat.len() || pat[p] != 125u8 || hi < lo { fail .BadPattern }
     (lo, .Some(hi), p + 1)
 }
+
