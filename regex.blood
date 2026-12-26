@@ -435,3 +435,14 @@ priv fn advance_one(node: Node, data: [u8], pos: u64) -> u64 {
 /// Greedy repetition with continuation: try extending first, then
 /// stop once `min` repetitions are satisfied.
 @overflow(wrap)
+priv fn match_reps(inner: Node, min: u64, max: Option<u64>, data: [u8], pos: u64, items: [Node], next: u64, used: u64) -> bool {
+    // Lone atomic repeat (no continuation): existence is run >= min.
+    if next >= items.len() && is_atomic(inner) {
+        return atomic_run(inner, data, pos) >= min
+    }
+    let allowed: bool = match max { .Some(m) => used < m, .None => true }
+    if allowed {
+        if is_atomic(inner) {
+            if atomic_matches(inner, data, pos) && match_reps(inner, min, max, data, pos + 1, items, next, used + 1) { return true }
+        } else {
+            for e in match_all(inner, data, pos) {
