@@ -352,3 +352,14 @@ pub fn match_all(node: Node, data: [u8], pos: u64) -> Vec<u64> {
                 }
                 return out
             }
+            // ends[k] = all end positions after exactly k repetitions.
+            let by_count: Vec<Vec<u64>> = [[pos]]
+            let cap: u64 = max ?? (data.len() - pos + 1)
+            let k: u64 = 1
+            while k <= cap {
+                let next: Vec<u64> = []
+                for s in by_count[k - 1] {
+                    for e in match_all(inner, data, s) {
+                        if e > s { push_unique(mut next, e) }
+                    }
+                }
