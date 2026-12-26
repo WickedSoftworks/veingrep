@@ -395,3 +395,14 @@ priv fn match_seq(items: [Node], idx: u64, data: [u8], pos: u64) -> bool {
                 }
             }
             false
+        },
+        .Concat(sub) => {
+            for e in match_all(items[idx], data, pos) {
+                if match_seq(items, idx + 1, data, e) { return true }
+            }
+            false
+        },
+        other => {
+            if !match_one(other, data, pos) { return false }
+            let end: u64 = advance_one(other, data, pos)
+            match_seq(items, idx + 1, data, end)
