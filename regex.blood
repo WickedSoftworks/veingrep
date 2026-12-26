@@ -219,3 +219,14 @@ priv fn parse_class(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
         first = false
         if pat[p] == 92u8 {
             if p + 1 >= pat.len() { fail .BadPattern }
+            let e: u8 = pat[p + 1]
+            if e == 100u8 { for r in digit_ranges() { ranges.push(move r) }; p += 2 }
+            else if e == 119u8 { for r in word_ranges() { ranges.push(move r) }; p += 2 }
+            else if e == 115u8 { for r in space_ranges() { ranges.push(move r) }; p += 2 }
+            else if e == 68u8 || e == 87u8 || e == 83u8 { fail .BadPattern }
+            else { let lo: u8 = class_escape_byte(e); p = class_range(pat, p + 2, lo, mut ranges) }
+        } else {
+            let lo: u8 = pat[p]
+            p = class_range(pat, p + 1, lo, mut ranges)
+        }
+    }
