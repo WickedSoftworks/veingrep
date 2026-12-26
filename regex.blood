@@ -250,3 +250,12 @@ priv fn class_escape_byte(e: u8) -> u8 {
     if e == 110u8 { 10u8 } else if e == 116u8 { 9u8 } else if e == 114u8 { 13u8 } else { e }
 }
 
+priv fn class_matches(ranges: [Range], neg: bool, c: u8) -> bool {
+    if c == 10u8 { return false }
+    let hit: bool = false
+    for r in ranges {
+        if c >= r.lo && c <= r.hi { hit = true; break }
+    }
+    if neg { !hit } else { hit }
+}
+
