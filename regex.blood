@@ -384,3 +384,14 @@ pub fn match_all(node: Node, data: [u8], pos: u64) -> Vec<u64> {
 /// Existence check without allocating end-position vectors: the
 /// grep hot path only needs "does this line match", not every end.
 @overflow(wrap)
+priv fn match_seq(items: [Node], idx: u64, data: [u8], pos: u64) -> bool {
+    if idx >= items.len() { return true }
+    match items[idx] {
+        .Repeat(inner, min, max) => match_reps(inner, min, max, data, pos, items, idx + 1, 0),
+        .Alt(branches) => {
+            for b in branches {
+                for e in match_all(b, data, pos) {
+                    if match_seq(items, idx + 1, data, e) { return true }
+                }
+            }
+            false
