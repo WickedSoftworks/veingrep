@@ -234,3 +234,14 @@ priv fn parse_class(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
     (.Class(ranges, neg), p + 1)
 }
 
+/// After reading `lo` at position `p`, consume an optional `-hi` range.
+priv fn class_range(pat: [u8], p: u64, lo: u8, mut ranges: Vec<Range>) -> u64 {
+    if p + 1 < pat.len() && pat[p] == 45u8 && pat[p + 1] != 93u8 {
+        let hi: u8 = if pat[p + 1] == 92u8 && p + 2 < pat.len() { class_escape_byte(pat[p + 2]) } else { pat[p + 1] }
+        ranges.push(Range { lo, hi: if hi < lo { lo } else { hi } })
+        if pat[p + 1] == 92u8 { p + 3 } else { p + 2 }
+    } else {
+        ranges.push(Range { lo, hi: lo })
+        p
+    }
+}
