@@ -330,3 +330,14 @@ pub fn match_all(node: Node, data: [u8], pos: u64) -> Vec<u64> {
                     for e in match_all(item, data, s) { push_unique(mut next, e) }
                 }
                 if next.is_empty() { return [] }
+                starts = next
+            }
+            starts
+        },
+        .Repeat(inner, min, max) => {
+            // Fast path for single-byte atoms: one run scan, then emit
+            // the end positions from the greedy bound down to min.
+            // The generic path below builds one set per repetition
+            // count and is O(n^2) on long runs like [a-z]{10,100}.
+            if atomic_matches(inner, data, pos) {
+                let run: u64 = atomic_run(inner, data, pos)
