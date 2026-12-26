@@ -308,3 +308,14 @@ pub fn match_all(node: Node, data: [u8], pos: u64) -> Vec<u64> {
         },
         .Class(ranges, neg) => {
             if pos < data.len() && class_matches(ranges, neg, data[pos]) { [pos + 1] } else { [] }
+        },
+        .Start => {
+            if pos == 0 { [pos] } else { [] }
+        },
+        .End => {
+            if pos == data.len() { [pos] } else { [] }
+        },
+        .Alt(branches) => {
+            let out: Vec<u64> = []
+            for b in branches {
+                for e in match_all(b, data, pos) { push_unique(mut out, e) }
