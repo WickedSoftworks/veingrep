@@ -341,3 +341,14 @@ pub fn match_all(node: Node, data: [u8], pos: u64) -> Vec<u64> {
             // count and is O(n^2) on long runs like [a-z]{10,100}.
             if atomic_matches(inner, data, pos) {
                 let run: u64 = atomic_run(inner, data, pos)
+                if run < min { return [] }
+                let hi: u64 = if max is .Some(m) && m < run { m } else { run }
+                let out: Vec<u64> = []
+                let k: u64 = hi
+                loop {
+                    out.push(pos + k)
+                    if k <= min { break }
+                    k -= 1
+                }
+                return out
+            }
