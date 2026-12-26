@@ -230,3 +230,7 @@ priv fn parse_class(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
             p = class_range(pat, p + 1, lo, mut ranges)
         }
     }
+    if p >= pat.len() || pat[p] != 93u8 { fail .BadPattern }
+    (.Class(ranges, neg), p + 1)
+}
+
