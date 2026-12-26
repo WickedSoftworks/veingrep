@@ -204,3 +204,4 @@ priv fn parse_escape(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
     else { (.Char(e), pos + 2) }
 }
 
+priv fn digit_ranges() -> Vec<Range> { [Range { lo: 48u8, hi: 57u8 }] }
