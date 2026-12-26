@@ -319,3 +319,14 @@ pub fn match_all(node: Node, data: [u8], pos: u64) -> Vec<u64> {
             let out: Vec<u64> = []
             for b in branches {
                 for e in match_all(b, data, pos) { push_unique(mut out, e) }
+            }
+            out
+        },
+        .Concat(items) => {
+            let starts: Vec<u64> = [pos]
+            for item in items {
+                let next: Vec<u64> = []
+                for s in starts {
+                    for e in match_all(item, data, s) { push_unique(mut next, e) }
+                }
+                if next.is_empty() { return [] }
