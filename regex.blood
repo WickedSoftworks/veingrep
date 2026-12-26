@@ -423,3 +423,4 @@ priv fn match_one(node: Node, data: [u8], pos: u64) -> bool {
     }
 }
 
+@inline
