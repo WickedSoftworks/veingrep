@@ -424,3 +424,14 @@ priv fn match_one(node: Node, data: [u8], pos: u64) -> bool {
 }
 
 @inline
+priv fn advance_one(node: Node, data: [u8], pos: u64) -> u64 {
+    match node {
+        .Start => pos,
+        .End => pos,
+        _ => pos + 1,
+    }
+}
+
+/// Greedy repetition with continuation: try extending first, then
+/// stop once `min` repetitions are satisfied.
+@overflow(wrap)
