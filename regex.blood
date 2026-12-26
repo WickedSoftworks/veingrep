@@ -297,3 +297,14 @@ priv fn push_unique(mut out: Vec<u64>, v: u64) {
     out.push(v)
 }
 
+/// All end positions a node can match from `pos`, greedy-first.
+pub fn match_all(node: Node, data: [u8], pos: u64) -> Vec<u64> {
+    match node {
+        .Char(c) => {
+            if pos < data.len() && data[pos] == c { [pos + 1] } else { [] }
+        },
+        .Any => {
+            if pos < data.len() && data[pos] != 10u8 { [pos + 1] } else { [] }
+        },
+        .Class(ranges, neg) => {
+            if pos < data.len() && class_matches(ranges, neg, data[pos]) { [pos + 1] } else { [] }
