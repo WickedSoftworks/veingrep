@@ -132,3 +132,8 @@ priv fn parse_repeat(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
             p = p2
         } else {
             break
+        }
+    }
+    (node, p)
+}
+
