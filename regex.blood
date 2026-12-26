@@ -137,3 +137,14 @@ priv fn parse_repeat(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
     (node, p)
 }
 
+/// '{' digits (',' digits?)? '}' -> (min, max Option, next pos)
+priv fn parse_braces(pat: [u8], pos: u64) -> (u64, Option<u64>, u64) fails { RegexError } {
+    let p: u64 = pos + 1
+    if p >= pat.len() || !is_digit(pat[p]) { fail .BadPattern }
+    let lo: u64 = 0
+    while p < pat.len() && is_digit(pat[p]) {
+        lo = lo * 10 + (pat[p] - 48u8).to_u64()
+        p += 1
+    }
+    if p < pat.len() && pat[p] == 125u8 { return (lo, .Some(lo), p + 1) }
+    if p >= pat.len() || pat[p] != 44u8 { fail .BadPattern }
