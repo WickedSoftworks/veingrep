@@ -269,3 +269,14 @@ priv fn is_atomic(inner: Node) -> bool {
     }
 }
 
+/// Whether `inner` matches exactly one byte of `data` at `pos`.
+/// Only Char/Any/Class are atomic; other nodes return false.
+priv fn atomic_matches(inner: Node, data: [u8], pos: u64) -> bool {
+    if pos >= data.len() { return false }
+    match inner {
+        .Char(c) => data[pos] == c,
+        .Any => data[pos] != 10u8,
+        .Class(ranges, neg) => class_matches(ranges, neg, data[pos]),
+        _ => false,
+    }
+}
