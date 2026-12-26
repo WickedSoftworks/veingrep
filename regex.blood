@@ -412,3 +412,14 @@ priv fn match_seq(items: [Node], idx: u64, data: [u8], pos: u64) -> bool {
 
 /// Single-byte nodes: whether they match at `pos`, and the next pos.
 @inline
+priv fn match_one(node: Node, data: [u8], pos: u64) -> bool {
+    match node {
+        .Char(c) => pos < data.len() && data[pos] == c,
+        .Any => pos < data.len() && data[pos] != 10u8,
+        .Class(ranges, neg) => pos < data.len() && class_matches(ranges, neg, data[pos]),
+        .Start => pos == 0,
+        .End => pos == data.len(),
+        _ => false,
+    }
+}
+
