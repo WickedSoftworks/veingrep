@@ -184,3 +184,6 @@ priv fn parse_atom(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
         fail .BadPattern
     } else {
         (.Char(c), pos + 1)
+    }
+}
+
