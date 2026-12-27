@@ -206,3 +206,14 @@ priv fn glob_seg_at(pat: str, p0: u64, name: str, n0: u64) -> bool {
     ni == name.len()
 }
 
+/// Parse a `[...]` class starting at `pi` (which points at `[`).
+/// Returns (matches?, index just past `]`).
+priv fn class_at(pat: str, pi: u64, c: u8) -> (bool, u64) {
+    let p: u64 = pi + 1
+    let neg: bool = false
+    if p < pat.len() && pat.byte(p) == 94u8 { neg = true; p += 1 }
+    let hit: bool = false
+    let first: bool = true
+    while p < pat.len() && (pat.byte(p) != 93u8 || first) {
+        first = false
+        let lo: u8 = if pat.byte(p) == 92u8 && p + 1 < pat.len() { pat.byte(p + 1) } else { pat.byte(p) }
