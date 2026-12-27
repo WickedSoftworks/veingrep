@@ -464,3 +464,7 @@ pub fn match_bool(node: Node, data: [u8], pos: u64) -> bool {
             false
         },
         .Repeat(inner, min, max) => match_reps(inner, min, max, data, pos, [], 0, 0),
+        other => match_one(other, data, pos),
+    }
+}
+
