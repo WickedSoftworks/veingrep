@@ -453,3 +453,14 @@ priv fn match_reps(inner: Node, min: u64, max: Option<u64>, data: [u8], pos: u64
     used >= min && match_seq(items, next, data, pos)
 }
 
+/// Whether `node` matches starting exactly at `pos` (any end).
+pub fn match_bool(node: Node, data: [u8], pos: u64) -> bool {
+    match node {
+        .Concat(items) => match_seq(items, 0, data, pos),
+        .Alt(branches) => {
+            for b in branches {
+                if match_bool(b, data, pos) { return true }
+            }
+            false
+        },
+        .Repeat(inner, min, max) => match_reps(inner, min, max, data, pos, [], 0, 0),
