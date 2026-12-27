@@ -12,3 +12,12 @@ pub struct IgnoreRule {
     pub anchored: bool,
 }
 
+/// Load `dir/.gitignore` only when `entries` (already listed)
+/// contains one, avoiding a failing read syscall per directory.
+pub fn load_ignore_if_present(dir: str, entries: [std.sys.DirEntry]) -> Vec<IgnoreRule> needs { std.sys.Fs } {
+    for e in entries {
+        if e.name == ".gitignore" { return load_ignore(dir) }
+    }
+    []
+}
+
