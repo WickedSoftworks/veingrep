@@ -183,3 +183,14 @@ priv fn glob_seg_at(pat: str, p0: u64, name: str, n0: u64) -> bool {
                 if glob_seg_at(pat, pi + 1, name, skip) { return true }
             }
             return false
+        }
+        if ni >= name.len() { return false }
+        if c == 63u8 {
+            pi += 1
+            ni += 1
+        } else if c == 91u8 {
+            let (ok, next) = class_at(pat, pi, name.byte(ni))
+            if !ok { return false }
+            pi = next
+            ni += 1
+        } else if c == 92u8 && pi + 1 < pat.len() {
