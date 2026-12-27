@@ -11,3 +11,4 @@ pub struct IgnoreRule {
     pub dir_only: bool,
     pub anchored: bool,
 }
+
