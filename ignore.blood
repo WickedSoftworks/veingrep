@@ -93,3 +93,14 @@ priv fn parse_pattern(pat: [u8]) -> (Vec<str>, bool, bool, bool) {
     (segs, negated, dir_only, anchored)
 }
 
+/// Whether `candidate` (absolute path) is ignored by any rule in
+/// `rules` (parent rules first, then deeper ones). Last match wins.
+pub fn is_ignored(rules: [IgnoreRule], move candidate: str, is_dir: bool) -> bool {
+    if rules.is_empty() { return false }
+    let ignored: bool = false
+    for r in rules {
+        if r.dir_only && !is_dir { continue }
+        if rule_matches(r.clone(), candidate.clone(), is_dir) { ignored = !r.negated }
+    }
+    ignored
+}
