@@ -228,3 +228,7 @@ priv fn class_at(pat: str, pi: u64, c: u8) -> (bool, u64) {
             p += adv
         }
     }
+    if p >= pat.len() || pat.byte(p) != 93u8 { return (false, pi + 1) }
+    (if neg { !hit } else { hit }, p + 1)
+}
+
