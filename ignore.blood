@@ -132,3 +132,14 @@ priv fn basename(rel: str) -> str {
     rel[start..]
 }
 
+/// Match the suffix of `path` starting at byte `pos` against pattern
+/// segments, scanning segments on the fly (no stored views).
+pub fn glob_path_match_at(pat: [str], path: str, pos: u64) -> bool {
+    if pat.is_empty() { return pos == path.len() }
+    if pat[0] == "**" {
+        let p: u64 = pos
+        while true {
+            if glob_path_match_at(pat[1..], path, p) { return true }
+            if p >= path.len() { return false }
+            let nl: u64 = std.bytes.find_byte(path, p, path.len(), 47u8)
+            if nl == path.len() { return false }
