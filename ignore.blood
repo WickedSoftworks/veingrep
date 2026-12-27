@@ -75,3 +75,14 @@ priv fn parse_pattern(pat: [u8]) -> (Vec<str>, bool, bool, bool) {
     let anchored: bool = false
     if i < pat.len() && pat[i] == 47u8 { anchored = true; i += 1 }
     for j in i..pat.len() { if pat[j] == 47u8 { anchored = true } }
+    let segs: Vec<str> = []
+    let seg_start: u64 = i
+    let j: u64 = i
+    while j <= pat.len() {
+        if j == pat.len() || pat[j] == 47u8 {
+            if j > seg_start {
+                let seg: str = try { std.text.from_utf8_slice(pat[seg_start..j])? } catch {
+                    std.Malformed { .. } => return ([], negated, dir_only, anchored),
+                }
+                segs.push(seg)
+            }
