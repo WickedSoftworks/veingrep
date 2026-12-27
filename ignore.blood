@@ -105,3 +105,14 @@ pub fn is_ignored(rules: [IgnoreRule], move candidate: str, is_dir: bool) -> boo
     ignored
 }
 
+priv fn rule_matches(move r: IgnoreRule, move candidate: str, is_dir: bool) -> bool {
+    // Prefix check instead of std.path.relative (which folds the
+    // whole path): candidates live under the rule's base directory.
+    if !candidate.starts_with(r.base) { return false }
+    let after: u64 = r.base.len()
+    if after >= candidate.len() || candidate.byte(after) != 47u8 { return false }
+    let rel: str = candidate[after + 1..]
+    if rel.is_empty() { return false }
+    if r.anchored {
+        glob_path_match_at(r.segs, candidate, after + 1)
+    } else if r.segs.len() == 1 {
