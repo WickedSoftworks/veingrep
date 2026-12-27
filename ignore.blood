@@ -143,3 +143,13 @@ pub fn glob_path_match_at(pat: [str], path: str, pos: u64) -> bool {
             if p >= path.len() { return false }
             let nl: u64 = std.bytes.find_byte(path, p, path.len(), 47u8)
             if nl == path.len() { return false }
+            p = nl + 1
+        }
+    }
+    if pos >= path.len() { return false }
+    let nl: u64 = std.bytes.find_byte(path, pos, path.len(), 47u8)
+    let end: u64 = if nl == path.len() { path.len() } else { nl }
+    let next: u64 = if end == path.len() { path.len() } else { end + 1 }
+    glob_seg(pat[0], path[pos..end]) && glob_path_match_at(pat[1..], path, next)
+}
+
