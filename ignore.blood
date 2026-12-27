@@ -21,3 +21,11 @@ pub fn load_ignore_if_present(dir: str, entries: [std.sys.DirEntry]) -> Vec<Igno
     []
 }
 
+pub fn load_ignore(dir: str) -> Vec<IgnoreRule> needs { std.sys.Fs } {
+    let path: str = std.path.join(dir, ".gitignore")
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        u => return [],
+    }
+    parse_ignore_text(text, dir)
+}
+
