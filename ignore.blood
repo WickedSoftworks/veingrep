@@ -1,2 +1,13 @@
 namespace veingrep
 
+/// One parsed `.gitignore` rule. `base` is the directory holding the
+/// `.gitignore`; `segs` are the pattern split on `/` (leading `/`
+/// stripped). A rule with no slash in the original pattern matches
+/// the basename at any depth below `base`.
+pub struct IgnoreRule {
+    pub base: str,
+    pub segs: Vec<str>,
+    pub negated: bool,
+    pub dir_only: bool,
+    pub anchored: bool,
+}
