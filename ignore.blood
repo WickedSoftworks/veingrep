@@ -116,3 +116,9 @@ priv fn rule_matches(move r: IgnoreRule, move candidate: str, is_dir: bool) -> b
     if r.anchored {
         glob_path_match_at(r.segs, candidate, after + 1)
     } else if r.segs.len() == 1 {
+        glob_seg(r.segs[0], basename(rel))
+    } else {
+        false
+    }
+}
+
