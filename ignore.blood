@@ -217,3 +217,14 @@ priv fn class_at(pat: str, pi: u64, c: u8) -> (bool, u64) {
     while p < pat.len() && (pat.byte(p) != 93u8 || first) {
         first = false
         let lo: u8 = if pat.byte(p) == 92u8 && p + 1 < pat.len() { pat.byte(p + 1) } else { pat.byte(p) }
+        let adv: u64 = if pat.byte(p) == 92u8 && p + 1 < pat.len() { 2 } else { 1 }
+        if p + adv + 1 < pat.len() && pat.byte(p + adv) == 45u8 && pat.byte(p + adv + 1) != 93u8 {
+            let hi: u8 = if pat.byte(p + adv + 1) == 92u8 && p + adv + 2 < pat.len() { pat.byte(p + adv + 2) } else { pat.byte(p + adv + 1) }
+            if c >= lo && c <= hi { hit = true }
+            p = p + adv + 2
+            if pat.byte(p - 1) == 92u8 && p - 1 > pi + 1 { p += 1 }
+        } else {
+            if c == lo { hit = true }
+            p += adv
+        }
+    }
