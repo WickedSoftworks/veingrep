@@ -51,3 +51,7 @@ pub fn parse_ignore_text(text: str, base: str) -> Vec<IgnoreRule> {
         }
         if end >= bytes.len() { break }
         start = end + 1
+    }
+    rules
+}
+
