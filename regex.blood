@@ -512,3 +512,13 @@ test "literal and alternation" {
     assert !line_matches(re, std.bytes.of_str("pub fn other() {}"), 0, 17)
 }
 
+test "classes, quantifiers and escapes" {
+    assert line_matches(compile("fn [a-z_]+\\(")?, std.bytes.of_str("fn worker_foo("), 0, 14)
+    assert line_matches(compile(r"\d+")?, std.bytes.of_str("abc123"), 0, 6)
+    assert line_matches(compile(r"\w+")?, std.bytes.of_str("a_b9"), 0, 4)
+    assert line_matches(compile("a{2,3}")?, std.bytes.of_str("caaab"), 0, 5)
+    assert !line_matches(compile("a{2,3}")?, std.bytes.of_str("cab"), 0, 3)
+    assert line_matches(compile("[0-9]+")?, std.bytes.of_str("x42"), 0, 3)
+    assert line_matches(compile("[^0-9]+")?, std.bytes.of_str("abc"), 0, 3)
+}
+
