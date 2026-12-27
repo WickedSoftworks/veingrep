@@ -29,3 +29,14 @@ pub fn load_ignore(dir: str) -> Vec<IgnoreRule> needs { std.sys.Fs } {
     parse_ignore_text(text, dir)
 }
 
+/// Parse `.gitignore` contents (already decoded as text). Works on
+/// owned bytes throughout: `str` slices in Blood are views, and the
+/// checker refuses to keep them past the loop.
+pub fn parse_ignore_text(text: str, base: str) -> Vec<IgnoreRule> {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let rules: Vec<IgnoreRule> = []
+    let start: u64 = 0
+    while start <= bytes.len() {
+        let end: u64 = start
+        while end < bytes.len() && bytes[end] != 10u8 { end += 1 }
+        let line: [u8] = bytes[start..end]
