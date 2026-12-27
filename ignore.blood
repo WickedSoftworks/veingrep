@@ -205,3 +205,4 @@ priv fn glob_seg_at(pat: str, p0: u64, name: str, n0: u64) -> bool {
     }
     ni == name.len()
 }
+
