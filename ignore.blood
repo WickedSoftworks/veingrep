@@ -172,3 +172,14 @@ pub fn glob_seg(pat: str, name: str) -> bool {
     glob_seg_at(pat, 0, name, 0)
 }
 
+priv fn glob_seg_at(pat: str, p0: u64, name: str, n0: u64) -> bool {
+    let pi: u64 = p0
+    let ni: u64 = n0
+    while pi < pat.len() {
+        let c: u8 = pat.byte(pi)
+        if c == 42u8 {
+            // `*`: try every split point.
+            for skip in ni..=name.len() {
+                if glob_seg_at(pat, pi + 1, name, skip) { return true }
+            }
+            return false
