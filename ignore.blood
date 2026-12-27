@@ -232,3 +232,14 @@ priv fn class_at(pat: str, pi: u64, c: u8) -> (bool, u64) {
     (if neg { !hit } else { hit }, p + 1)
 }
 
+test "glob segments" {
+    assert glob_seg("*.txt", "a.txt")
+    assert !glob_seg("*.txt", "a.md")
+    assert glob_seg("a?c", "abc")
+    assert !glob_seg("a?c", "ac")
+    assert glob_seg("[a-c]x", "bx")
+    assert !glob_seg("[a-c]x", "dx")
+    assert glob_seg("[^a-c]x", "dx")
+    assert glob_seg("**", "anything")
+    assert glob_seg("foo\\*bar", "foo*bar")
+}
