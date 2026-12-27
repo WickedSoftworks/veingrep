@@ -167,3 +167,8 @@ pub fn glob_path_match(pat: [str], path: [str]) -> bool {
     glob_seg(pat[0], path[0]) && glob_path_match(pat[1..], path[1..])
 }
 
+/// Match one path segment against a glob (`*`, `?`, `[...]`, `\` escape).
+pub fn glob_seg(pat: str, name: str) -> bool {
+    glob_seg_at(pat, 0, name, 0)
+}
+
