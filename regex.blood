@@ -531,3 +531,13 @@ test "dot, anchors and star" {
     assert line_matches(compile("ab*c")?, std.bytes.of_str("ac"), 0, 2)
 }
 
+test "bad patterns fail" {
+    let r1 = try { compile("(unclosed")? }
+    assert r1.is_err()
+    let r2 = try { compile("a{2,1}")? }
+    assert r2.is_err()
+    let r3 = try { compile("[unclosed")? }
+    assert r3.is_err()
+    let r4 = try { compile("*dangling")? }
+    assert r4.is_err()
+}
