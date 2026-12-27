@@ -153,3 +153,14 @@ pub fn glob_path_match_at(pat: [str], path: str, pos: u64) -> bool {
     glob_seg(pat[0], path[pos..end]) && glob_path_match_at(pat[1..], path, next)
 }
 
+/// Match a whole path (split on `/`) against pattern segments,
+/// supporting `**` (zero or more segments).
+pub fn glob_path_match(pat: [str], path: [str]) -> bool {
+    if pat.is_empty() { return path.is_empty() }
+    if pat[0] == "**" {
+        for skip in 0..=path.len() {
+            if glob_path_match(pat[1..], path[skip..]) { return true }
+        }
+        return false
+    }
+    if path.is_empty() { return false }
