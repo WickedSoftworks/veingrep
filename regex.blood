@@ -506,3 +506,9 @@ pub fn line_matches(re: Regex, data: [u8], start: u64, end: u64) -> bool {
     false
 }
 
+test "literal and alternation" {
+    let re: Regex = compile("fn (main|helper)")?
+    assert line_matches(re, std.bytes.of_str("pub fn main() {}"), 0, 16)
+    assert !line_matches(re, std.bytes.of_str("pub fn other() {}"), 0, 17)
+}
+
