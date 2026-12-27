@@ -243,3 +243,4 @@ test "glob segments" {
     assert glob_seg("**", "anything")
     assert glob_seg("foo\\*bar", "foo*bar")
 }
+
