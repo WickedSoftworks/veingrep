@@ -164,3 +164,6 @@ pub fn glob_path_match(pat: [str], path: [str]) -> bool {
         return false
     }
     if path.is_empty() { return false }
+    glob_seg(pat[0], path[0]) && glob_path_match(pat[1..], path[1..])
+}
+
