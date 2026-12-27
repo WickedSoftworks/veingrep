@@ -522,3 +522,12 @@ test "classes, quantifiers and escapes" {
     assert line_matches(compile("[^0-9]+")?, std.bytes.of_str("abc"), 0, 3)
 }
 
+test "dot, anchors and star" {
+    assert line_matches(compile("f.x")?, std.bytes.of_str("fax"), 0, 3)
+    assert line_matches(compile("^fn")?, std.bytes.of_str("fn x"), 0, 4)
+    assert !line_matches(compile("^fn")?, std.bytes.of_str("x fn"), 0, 4)
+    assert line_matches(compile("x$")?, std.bytes.of_str("fn x"), 0, 4)
+    assert line_matches(compile("ab*c")?, std.bytes.of_str("abbbbc"), 0, 6)
+    assert line_matches(compile("ab*c")?, std.bytes.of_str("ac"), 0, 2)
+}
+
