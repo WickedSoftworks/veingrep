@@ -55,3 +55,12 @@ pub fn parse_ignore_text(text: str, base: str) -> Vec<IgnoreRule> {
     rules
 }
 
+/// Trim ASCII whitespace from both ends of a byte slice.
+priv fn trim_ascii(line: [u8]) -> (u64, u64) {
+    let lo: u64 = 0
+    while lo < line.len() && (line[lo] == 32u8 || line[lo] == 9u8 || line[lo] == 13u8) { lo += 1 }
+    let hi: u64 = line.len()
+    while hi > lo && (line[hi - 1] == 32u8 || line[hi - 1] == 9u8 || line[hi - 1] == 13u8) { hi -= 1 }
+    (lo, hi)
+}
+
