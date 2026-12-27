@@ -122,3 +122,13 @@ priv fn rule_matches(move r: IgnoreRule, move candidate: str, is_dir: bool) -> b
     }
 }
 
+priv fn basename(rel: str) -> str {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < rel.len() {
+        if rel.byte(i) == 47u8 { start = i + 1 }
+        i += 1
+    }
+    rel[start..]
+}
+
