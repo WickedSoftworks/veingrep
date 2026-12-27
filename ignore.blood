@@ -40,3 +40,14 @@ pub fn parse_ignore_text(text: str, base: str) -> Vec<IgnoreRule> {
         let end: u64 = start
         while end < bytes.len() && bytes[end] != 10u8 { end += 1 }
         let line: [u8] = bytes[start..end]
+        if !line.is_empty() && line[0] != 35u8 {
+            let (lo, hi) = trim_ascii(line)
+            if lo < hi {
+                let (segs, negated, dir_only, anchored) = parse_pattern(line[lo..hi])
+                if !segs.is_empty() {
+                    rules.push(IgnoreRule { base: base.clone(), segs, negated, dir_only, anchored })
+                }
+            }
+        }
+        if end >= bytes.len() { break }
+        start = end + 1
