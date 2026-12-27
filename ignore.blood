@@ -104,3 +104,4 @@ pub fn is_ignored(rules: [IgnoreRule], move candidate: str, is_dir: bool) -> boo
     }
     ignored
 }
+
