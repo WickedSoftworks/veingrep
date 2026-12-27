@@ -64,3 +64,14 @@ priv fn trim_ascii(line: [u8]) -> (u64, u64) {
     (lo, hi)
 }
 
+/// Parse one trimmed pattern (bytes) into segments + flags.
+/// Undecodable segments make the rule inert (empty segment list).
+priv fn parse_pattern(pat: [u8]) -> (Vec<str>, bool, bool, bool) {
+    let i: u64 = 0
+    let negated: bool = false
+    if i < pat.len() && pat[i] == 33u8 { negated = true; i += 1 }
+    let dir_only: bool = false
+    if i < pat.len() && pat[pat.len() - 1] == 47u8 { dir_only = true }
+    let anchored: bool = false
+    if i < pat.len() && pat[i] == 47u8 { anchored = true; i += 1 }
+    for j in i..pat.len() { if pat[j] == 47u8 { anchored = true } }
