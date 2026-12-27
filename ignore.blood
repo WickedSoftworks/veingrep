@@ -86,3 +86,10 @@ priv fn parse_pattern(pat: [u8]) -> (Vec<str>, bool, bool, bool) {
                 }
                 segs.push(seg)
             }
+            seg_start = j + 1
+        }
+        j += 1
+    }
+    (segs, negated, dir_only, anchored)
+}
+
