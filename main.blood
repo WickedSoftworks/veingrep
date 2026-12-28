@@ -207,3 +207,5 @@ priv fn emit_literal(mut out: std.bytes.Bytes, data: [u8], needle: [u8], show_pa
         }
         pos = hit + 1
     }
+}
+
