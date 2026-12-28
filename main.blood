@@ -20,3 +20,6 @@ pub struct Options {
     pub fixed: bool,
     pub regex: bool,
 }
+
+const USAGE: str = "usage: veingrep [-l|--files-with-matches] [-c|--count] [-F] PATTERN [PATH]\n       veingrep --files [PATH]\n"
+
