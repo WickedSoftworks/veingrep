@@ -301,3 +301,14 @@ pub fn walk(dir: str, needle: [u8], re: Option<Regex>, use_regex: bool, mode: Mo
                     std.bytes.Bytes.push_byte(mut list_buf, 10u8)
                     found = true
                     continue
+                }
+                buf.clear()
+                std.sys.Fs.read_into(full, mut buf)?
+                let out = std.bytes.Bytes.new()
+                if search_file(mut out, buf.view_of(), needle, re, use_regex, mode, true, false, full)? { found = true }
+            },
+            _ => {},
+        }
+    }
+    found
+}
