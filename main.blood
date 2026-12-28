@@ -279,3 +279,14 @@ pub fn search_file(mut out: std.bytes.Bytes, data: [u8], needle: [u8], re: Optio
     found
 }
 
+/// Recursively walk `dir`, searching regular files. Hidden entries
+/// (including `.git`) and symlinks are skipped, like ripgrep defaults.
+pub fn walk(dir: str, needle: [u8], re: Option<Regex>, use_regex: bool, mode: Mode, rules: Vec<IgnoreRule>, mut list_buf: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let all_rules: Vec<IgnoreRule> = rules.clone()
+    let entries: Vec<std.sys.DirEntry> = std.os.list_dir(dir)?
+    for r in load_ignore_if_present(dir, entries.view_of()) { all_rules.push(r.clone()) }
+    let found: bool = false
+    let buf = std.bytes.Bytes.new()
+    for e in entries {
+        if !e.name.is_empty() && e.name.byte(0) == 46u8 { continue }
+        let full: str = std.path.join(dir, e.name)
