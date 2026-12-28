@@ -34,3 +34,14 @@ pub fn parse_args(argv: Vec<str>) -> Options {
             opts.mode = .Count
         } else if a == "--files" {
             opts.mode = .ListFiles
+        } else if a == "-F" || a == "--fixed-strings" {
+            opts.fixed = true
+        } else if a == "-E" || a == "--extended-regexp" {
+            opts.regex = true
+        } else if !a.starts_with("-") && opts.mode == .ListFiles && !opts.has_path {
+            opts.path = a.clone()
+            opts.has_path = true
+        } else if !a.starts_with("-") && !opts.has_pattern {
+            opts.pattern = a.clone()
+            opts.has_pattern = true
+        } else if !a.starts_with("-") && !opts.has_path {
