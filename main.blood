@@ -225,3 +225,14 @@ priv fn any_match(data: [u8], needle: [u8], re: Option<Regex>, use_regex: bool) 
     false
 }
 
+/// Search one already-read file into `out`. Returns whether anything
+/// matched. Pure (no I/O) so parallel workers can use it; `search_file`
+/// wraps it with the single write.
+pub fn search_file_into(mut out: std.bytes.Bytes, data: [u8], needle: [u8], re: Option<Regex>, use_regex: bool, mode: Mode, show_path: bool, explicit: bool, path: str) -> bool {
+    if !is_valid_utf8(data) { return false }
+    if binary_offset(data) is .Some(off) {
+        // Walks skip binary files entirely, like rg and bgrep.
+        if !explicit { return false }
+        if mode == .Matches {
+            if any_match(data, needle, re, use_regex) {
+                std.bytes.Bytes.push_str(mut out, "binary file matches (found \"\\0\" byte around offset ")
