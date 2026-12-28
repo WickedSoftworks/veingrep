@@ -9,3 +9,14 @@ pub enum Mode {
     ListFiles,
 }
 
+/// Parsed command line: `veingrep [FLAGS] PATTERN [PATH]`, or
+/// `veingrep --files [PATH]` (no pattern needed).
+pub struct Options {
+    pub mode: Mode,
+    pub pattern: str,
+    pub path: str,
+    pub has_pattern: bool,
+    pub has_path: bool,
+    pub fixed: bool,
+    pub regex: bool,
+}
