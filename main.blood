@@ -152,3 +152,14 @@ pub fn emit_matches(mut out: std.bytes.Bytes, data: [u8], needle: [u8], re: Opti
     let pos: u64 = 0
     let line: u64 = base_line
     while pos < data.len() {
+        let end: u64 = line_end(data, pos)
+        if line_matches_any(data, pos, end, needle, re, use_regex) {
+            if show_path {
+                std.bytes.Bytes.push_str(mut out, path)
+                std.bytes.Bytes.push_byte(mut out, 58u8)
+            }
+            std.bytes.Bytes.push_u64(mut out, line)
+            std.bytes.Bytes.push_byte(mut out, 58u8)
+            let content_end: u64 = if end > pos && data[end - 1] == 13u8 { end - 1 } else { end }
+            std.bytes.Bytes.push_bytes(mut out, data[pos..content_end])
+            std.bytes.Bytes.push_byte(mut out, 10u8)
