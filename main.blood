@@ -209,3 +209,14 @@ priv fn emit_literal(mut out: std.bytes.Bytes, data: [u8], needle: [u8], show_pa
     }
 }
 
+/// Whether any line in `data` matches (literal or regex).
+/// Short-circuits on the first hit, for `-l`.
+priv fn any_match(data: [u8], needle: [u8], re: Option<Regex>, use_regex: bool) -> bool {
+    if !use_regex {
+        return std.bytes.find(data, 0, data.len(), needle) != data.len()
+    }
+    let pos: u64 = 0
+    while pos < data.len() {
+        let end: u64 = line_end(data, pos)
+        if line_matches_any(data, pos, end, needle, re, use_regex) { return true }
+        if end == data.len() { break }
