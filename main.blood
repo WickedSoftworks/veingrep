@@ -236,3 +236,14 @@ pub fn search_file_into(mut out: std.bytes.Bytes, data: [u8], needle: [u8], re: 
         if mode == .Matches {
             if any_match(data, needle, re, use_regex) {
                 std.bytes.Bytes.push_str(mut out, "binary file matches (found \"\\0\" byte around offset ")
+                std.bytes.Bytes.push_u64(mut out, off)
+                std.bytes.Bytes.push_byte(mut out, 41u8)
+                std.bytes.Bytes.push_byte(mut out, 10u8)
+                return true
+            }
+            return false
+        }
+        // -l / -c still report binary files, like rg.
+    }
+    match mode {
+        .FilesWithMatches => {
