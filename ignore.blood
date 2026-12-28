@@ -244,3 +244,12 @@ test "glob segments" {
     assert glob_seg("foo\\*bar", "foo*bar")
 }
 
+test "glob paths with **" {
+    assert glob_path_match(["**", "build"], ["a", "b", "build"])
+    assert glob_path_match(["**", "build"], ["build"])
+    assert glob_path_match(["a", "**", "c"], ["a", "x", "y", "c"])
+    assert !glob_path_match(["a", "**", "c"], ["a", "x", "d"])
+    assert glob_path_match(["sub", "*.txt"], ["sub", "a.txt"])
+    assert !glob_path_match(["sub", "*.txt"], ["sub", "deep", "a.txt"])
+}
+
