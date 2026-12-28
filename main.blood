@@ -45,3 +45,10 @@ pub fn parse_args(argv: Vec<str>) -> Options {
             opts.pattern = a.clone()
             opts.has_pattern = true
         } else if !a.starts_with("-") && !opts.has_path {
+            opts.path = a.clone()
+            opts.has_path = true
+        }
+    }
+    opts
+}
+
