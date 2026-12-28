@@ -290,3 +290,14 @@ pub fn walk(dir: str, needle: [u8], re: Option<Regex>, use_regex: bool, mode: Mo
     for e in entries {
         if !e.name.is_empty() && e.name.byte(0) == 46u8 { continue }
         let full: str = std.path.join(dir, e.name)
+        if is_ignored(all_rules, full.clone(), e.kind == std.sys.FileKind.Dir) { continue }
+        match e.kind {
+            std.sys.FileKind.Dir => {
+                if walk(full, needle, re, use_regex, mode, all_rules, mut list_buf)? { found = true }
+            },
+            std.sys.FileKind.File => {
+                if mode == .ListFiles {
+                    std.bytes.Bytes.push_str(mut list_buf, full)
+                    std.bytes.Bytes.push_byte(mut list_buf, 10u8)
+                    found = true
+                    continue
