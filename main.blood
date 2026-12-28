@@ -60,3 +60,6 @@ pub fn binary_offset(data: [u8]) -> Option<u64> {
     if hit == probe { .None } else { .Some(hit) }
 }
 
+/// True when the first bytes look binary (a NUL byte), like ripgrep.
+pub fn is_binary(data: [u8]) -> bool { binary_offset(data) is .Some(_) }
+
