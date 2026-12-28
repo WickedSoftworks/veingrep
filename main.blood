@@ -83,3 +83,9 @@ priv fn line_start(data: [u8], at: u64) -> u64 {
     start
 }
 
+/// End of the line containing byte offset `at` (offset of `\n`, or EOF).
+priv fn line_end(data: [u8], at: u64) -> u64 {
+    let found: u64 = std.bytes.find_byte(data, at, data.len(), 10u8)
+    if found == data.len() { data.len() } else { found }
+}
+
