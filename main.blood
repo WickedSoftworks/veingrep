@@ -196,3 +196,14 @@ priv fn emit_literal(mut out: std.bytes.Bytes, data: [u8], needle: [u8], show_pa
         if hit < end && !emitted {
             if show_path {
                 std.bytes.Bytes.push_str(mut out, path)
+                std.bytes.Bytes.push_byte(mut out, 58u8)
+            }
+            std.bytes.Bytes.push_u64(mut out, line)
+            std.bytes.Bytes.push_byte(mut out, 58u8)
+            let content_end: u64 = if end > scan && data[end - 1] == 13u8 { end - 1 } else { end }
+            std.bytes.Bytes.push_bytes(mut out, data[scan..content_end])
+            std.bytes.Bytes.push_byte(mut out, 10u8)
+            emitted = true
+        }
+        pos = hit + 1
+    }
