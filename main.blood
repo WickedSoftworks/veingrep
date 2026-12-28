@@ -63,3 +63,14 @@ pub fn binary_offset(data: [u8]) -> Option<u64> {
 /// True when the first bytes look binary (a NUL byte), like ripgrep.
 pub fn is_binary(data: [u8]) -> bool { binary_offset(data) is .Some(_) }
 
+/// Whether the file decodes as UTF-8. ripgrep and bgrep skip files
+/// that do not; veingrep does the same (verified against both keys).
+pub fn is_valid_utf8(data: [u8]) -> bool {
+    // Fast path: ASCII-only files are valid without a full scan.
+    if std.bytes.find_non_ascii(data, 0, data.len()) == data.len() { return true }
+    match try { std.bytes.validate_utf8(data)? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
