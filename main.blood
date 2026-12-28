@@ -23,3 +23,14 @@ pub struct Options {
 
 const USAGE: str = "usage: veingrep [-l|--files-with-matches] [-c|--count] [-F] PATTERN [PATH]\n       veingrep --files [PATH]\n"
 
+/// Parse argv (already excluding argv[0]). Unknown flags are ignored
+/// rather than fatal, so `veingrep -F 'fn ' .` works as expected.
+pub fn parse_args(argv: Vec<str>) -> Options {
+    let opts = Options { mode: .Matches, pattern: "", path: "", has_pattern: false, has_path: false, fixed: false, regex: false }
+    for a in argv {
+        if a == "-l" || a == "--files-with-matches" {
+            opts.mode = .FilesWithMatches
+        } else if a == "-c" || a == "--count" {
+            opts.mode = .Count
+        } else if a == "--files" {
+            opts.mode = .ListFiles
