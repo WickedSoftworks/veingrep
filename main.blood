@@ -313,3 +313,14 @@ pub fn walk(dir: str, needle: [u8], re: Option<Regex>, use_regex: bool, mode: Mo
     found
 }
 
+/// Parallel worker: read and search one file, returning (found, output).
+/// Compiles the regex per call — cheap for short patterns, keeps the
+/// worker free of shared mutable state.
+priv fn search_one(path: str, pattern: str, needle: [u8], fixed: bool, regex_flag: bool, mode: Mode) -> (bool, std.bytes.Bytes) needs { std.sys.Fs } {
+    let use_regex: bool = regex_flag || (!fixed && has_meta(pattern))
+    let re: Option<Regex> = if use_regex {
+        match try { compile(pattern)? } {
+            .Ok(r) => .Some(r),
+            .Err(_) => .None,
+        }
+    } else {
