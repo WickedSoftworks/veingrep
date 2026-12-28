@@ -124,3 +124,7 @@ priv fn count_literal(data: [u8], needle: [u8]) -> u64 {
         pos = hit + 1
     }
     count
+}
+
+/// Count distinct lines in `data` matching the literal or regex.
+@overflow(wrap)
