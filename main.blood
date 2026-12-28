@@ -139,3 +139,5 @@ pub fn count_lines(data: [u8], needle: [u8], re: Option<Regex>, use_regex: bool)
         pos = end + 1
     }
     count
+}
+
