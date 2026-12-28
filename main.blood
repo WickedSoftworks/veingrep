@@ -163,3 +163,14 @@ pub fn emit_matches(mut out: std.bytes.Bytes, data: [u8], needle: [u8], re: Opti
             let content_end: u64 = if end > pos && data[end - 1] == 13u8 { end - 1 } else { end }
             std.bytes.Bytes.push_bytes(mut out, data[pos..content_end])
             std.bytes.Bytes.push_byte(mut out, 10u8)
+        }
+        if end == data.len() { break }
+        pos = end + 1
+        line += 1
+    }
+}
+
+/// Literal emit, forward-only: line boundaries and line numbers
+/// advance monotonically, so no backward scan and no re-scanning
+/// the gap since the previous hit.
+@overflow(wrap)
