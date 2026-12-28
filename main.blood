@@ -269,3 +269,6 @@ pub fn search_file_into(mut out: std.bytes.Bytes, data: [u8], needle: [u8], re: 
             out.len() > before
         },
         .ListFiles => false,
+    }
+}
+
