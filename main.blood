@@ -89,3 +89,14 @@ priv fn line_end(data: [u8], at: u64) -> u64 {
     if found == data.len() { data.len() } else { found }
 }
 
+/// Whether one line (data[start..end]) matches, literal or regex.
+priv fn line_matches_any(data: [u8], start: u64, end: u64, needle: [u8], re: Option<Regex>, use_regex: bool) -> bool {
+    if use_regex {
+        if re is .Some(r) { return line_matches(r, data, start, end) }
+        return false
+    }
+    std.bytes.find(data, start, end, needle) != end
+}
+
+/// Literal count, forward-only: line boundaries advance monotonically,
+/// so each byte is scanned at most once for newlines (bgrep-style
