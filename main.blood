@@ -272,3 +272,10 @@ pub fn search_file_into(mut out: std.bytes.Bytes, data: [u8], needle: [u8], re: 
     }
 }
 
+/// Search one already-read file and write its output in one call.
+pub fn search_file(mut out: std.bytes.Bytes, data: [u8], needle: [u8], re: Option<Regex>, use_regex: bool, mode: Mode, show_path: bool, explicit: bool, path: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let found: bool = search_file_into(mut out, data, needle, re, use_regex, mode, show_path, explicit, path)
+    if !out.is_empty() { std.sys.Stdio.write_out(out)? }
+    found
+}
+
