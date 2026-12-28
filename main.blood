@@ -52,3 +52,11 @@ pub fn parse_args(argv: Vec<str>) -> Options {
     opts
 }
 
+/// Offset of the first NUL in the first 64 KiB (ripgrep's read
+/// buffer), or `None` when the file looks like text.
+pub fn binary_offset(data: [u8]) -> Option<u64> {
+    let probe: u64 = if data.len() < 65536 { data.len() } else { 65536 }
+    let hit: u64 = std.bytes.find(data, 0, probe, [0u8])
+    if hit == probe { .None } else { .Some(hit) }
+}
+
