@@ -174,3 +174,14 @@ pub fn emit_matches(mut out: std.bytes.Bytes, data: [u8], needle: [u8], re: Opti
 /// advance monotonically, so no backward scan and no re-scanning
 /// the gap since the previous hit.
 @overflow(wrap)
+priv fn emit_literal(mut out: std.bytes.Bytes, data: [u8], needle: [u8], show_path: bool, path: str, base_line: u64) {
+    let pos: u64 = 0
+    let line: u64 = base_line
+    let scan: u64 = 0
+    let first_nl: u64 = std.bytes.find_byte(data, 0, data.len(), 10u8)
+    let end: u64 = if first_nl == data.len() { data.len() } else { first_nl }
+    let emitted: bool = false
+    while pos < data.len() {
+        let hit: u64 = std.bytes.find(data, pos, data.len(), needle)
+        if hit == data.len() { break }
+        // Advance one line at a time until the hit is in the
