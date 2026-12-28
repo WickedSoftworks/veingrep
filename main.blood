@@ -100,3 +100,5 @@ priv fn line_matches_any(data: [u8], start: u64, end: u64, needle: [u8], re: Opt
 
 /// Literal count, forward-only: line boundaries advance monotonically,
 /// so each byte is scanned at most once for newlines (bgrep-style
+/// streaming, rather than a line_start/line_end scan per hit).
+@overflow(wrap)
