@@ -102,3 +102,14 @@ priv fn line_matches_any(data: [u8], start: u64, end: u64, needle: [u8], re: Opt
 /// so each byte is scanned at most once for newlines (bgrep-style
 /// streaming, rather than a line_start/line_end scan per hit).
 @overflow(wrap)
+priv fn count_literal(data: [u8], needle: [u8]) -> u64 {
+    let count: u64 = 0
+    let pos: u64 = 0
+    let scan: u64 = 0
+    let first_nl: u64 = std.bytes.find_byte(data, 0, data.len(), 10u8)
+    let end: u64 = if first_nl == data.len() { data.len() } else { first_nl }
+    let counted: bool = false
+    while pos < data.len() {
+        let hit: u64 = std.bytes.find(data, pos, data.len(), needle)
+        if hit == data.len() { break }
+        // Advance one line at a time until the hit is in the
