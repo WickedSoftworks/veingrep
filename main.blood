@@ -2,3 +2,10 @@ namespace veingrep
 
 /// Search modes, mirroring the subset of ripgrep flags veingrep supports.
 @derive(Copy, Eq)
+pub enum Mode {
+    Matches,
+    FilesWithMatches,
+    Count,
+    ListFiles,
+}
+
