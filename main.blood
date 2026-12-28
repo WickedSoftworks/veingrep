@@ -128,3 +128,14 @@ priv fn count_literal(data: [u8], needle: [u8]) -> u64 {
 
 /// Count distinct lines in `data` matching the literal or regex.
 @overflow(wrap)
+pub fn count_lines(data: [u8], needle: [u8], re: Option<Regex>, use_regex: bool) -> u64 {
+    if !use_regex { return count_literal(data, needle) }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < data.len() {
+        let end: u64 = line_end(data, pos)
+        if line_matches_any(data, pos, end, needle, re, use_regex) { count += 1 }
+        if end == data.len() { break }
+        pos = end + 1
+    }
+    count
