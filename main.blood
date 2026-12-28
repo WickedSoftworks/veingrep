@@ -141,3 +141,14 @@ pub fn count_lines(data: [u8], needle: [u8], re: Option<Regex>, use_regex: bool)
     count
 }
 
+/// Append `path:line:content` rows for every match to `out`.
+/// Lines are scanned once: after a hit, the scan resumes after that
+/// line, so repeated hits on one line are reported once.
+pub fn emit_matches(mut out: std.bytes.Bytes, data: [u8], needle: [u8], re: Option<Regex>, use_regex: bool, show_path: bool, path: str, base_line: u64) {
+    if !use_regex {
+        emit_literal(mut out, data, needle, show_path, path, base_line)
+        return
+    }
+    let pos: u64 = 0
+    let line: u64 = base_line
+    while pos < data.len() {
