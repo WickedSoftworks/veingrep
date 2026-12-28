@@ -253,3 +253,13 @@ test "glob paths with **" {
     assert !glob_path_match(["sub", "*.txt"], ["sub", "deep", "a.txt"])
 }
 
+test "ignore rules: basename, anchored, dir-only, negation" {
+    let rules: Vec<IgnoreRule> = parse_ignore_text("*.log\n/build/\n!keep.log\n", "/repo")
+    assert is_ignored(rules, "/repo/a/b/c.log", false)
+    assert is_ignored(rules, "/repo/build", true)
+    assert !is_ignored(rules, "/repo/build", false)
+    assert !is_ignored(rules, "/repo/other/build", true)
+    assert !is_ignored(rules, "/repo/keep.log", false)
+    assert !is_ignored(rules, "/repo/deep/keep.log", false)
+    assert is_ignored(rules, "/repo/sub/x.log", false)
+}
