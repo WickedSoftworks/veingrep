@@ -247,3 +247,14 @@ pub fn search_file_into(mut out: std.bytes.Bytes, data: [u8], needle: [u8], re: 
     }
     match mode {
         .FilesWithMatches => {
+            if any_match(data, needle, re, use_regex) {
+                std.bytes.Bytes.push_str(mut out, path)
+                std.bytes.Bytes.push_byte(mut out, 10u8)
+                return true
+            }
+            false
+        },
+        .Count => {
+            let n: u64 = count_lines(data, needle, re, use_regex)
+            // Like rg, zero-count files are omitted in path searches.
+            if show_path && n == 0 { return false }
