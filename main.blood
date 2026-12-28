@@ -220,3 +220,8 @@ priv fn any_match(data: [u8], needle: [u8], re: Option<Regex>, use_regex: bool) 
         let end: u64 = line_end(data, pos)
         if line_matches_any(data, pos, end, needle, re, use_regex) { return true }
         if end == data.len() { break }
+        pos = end + 1
+    }
+    false
+}
+
