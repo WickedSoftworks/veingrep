@@ -113,3 +113,14 @@ priv fn count_literal(data: [u8], needle: [u8]) -> u64 {
         let hit: u64 = std.bytes.find(data, pos, data.len(), needle)
         if hit == data.len() { break }
         // Advance one line at a time until the hit is in the
+        // current line (scan..end); monotonic, each newline once.
+        while hit >= end && end < data.len() {
+            scan = end + 1
+            let nl: u64 = std.bytes.find_byte(data, scan, data.len(), 10u8)
+            end = if nl == data.len() { data.len() } else { nl }
+            counted = false
+        }
+        if hit < end && !counted { count += 1; counted = true }
+        pos = hit + 1
+    }
+    count
