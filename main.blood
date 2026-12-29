@@ -658,3 +658,8 @@ test "literal search finds matching lines once each" {
     assert out.to_str()? == "a.blood:1:fn main() {}\na.blood:2:fn helper() {}\n"
 }
 
+test "count_lines counts lines, not occurrences" {
+    let data: Vec<u8> = std.bytes.of_str("fn fn fn\nnope\nfn\n")
+    assert count_lines(data, std.bytes.of_str("fn"), .None, false) == 2
+}
+
