@@ -575,3 +575,5 @@ priv fn search_file_parallel(data: [u8], pattern: str, needle: [u8], fixed: bool
         std.sys.Stdio.write_out(out)?
     }
     found
+}
+
