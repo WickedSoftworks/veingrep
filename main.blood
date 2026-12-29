@@ -610,3 +610,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc 
         }
         if !opts.has_path {
             let data: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+            let out = std.bytes.Bytes.new()
+            return if search_file(mut out, data.view_of(), needle, re, use_regex, opts.mode, false, true, "")? { 0 } else { 1 }
+        }
+        let stat: std.sys.Stat = std.sys.Fs.stat(opts.path)?
+        if stat.kind == std.sys.FileKind.Dir {
+            return if search_tree(opts.path, opts.pattern, needle, opts.fixed, opts.regex, opts.mode)? { 0 } else { 1 }
+        }
+        if stat.len >= 8 * 1024 * 1024 {
+            // Large file: memory-map it (no read copy) and search in
+            // parallel chunks. Fall back to reading if mmap fails.
+            let map_opt: Option<std.ReadMap> = try {
