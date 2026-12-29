@@ -335,3 +335,13 @@ priv fn search_one(path: str, pattern: str, needle: [u8], fixed: bool, regex_fla
     (found, out)
 }
 
+/// Search one top-level entry (a file or a whole subtree) and
+/// return its output; workers run these in parallel.
+priv fn search_tree_entry(path: str, kind: std.sys.FileKind, pattern: str, needle: [u8], fixed: bool, regex_flag: bool, mode: Mode, rules: Vec<IgnoreRule>) -> (bool, std.bytes.Bytes) needs { std.sys.Fs, std.os.Libc } {
+    match kind {
+        std.sys.FileKind.Dir => walk_search(path, pattern, needle, fixed, regex_flag, mode, rules),
+        std.sys.FileKind.File => search_one(path, pattern, needle, fixed, regex_flag, mode),
+        _ => (false, std.bytes.Bytes.new()),
+    }
+}
+
