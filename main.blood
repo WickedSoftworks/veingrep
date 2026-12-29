@@ -438,3 +438,14 @@ priv fn search_tree(dir: str, pattern: str, needle: [u8], fixed: bool, regex_fla
     found
 }
 
+/// Count `\n` bytes in `data` (SIMD find_byte loop).
+priv fn count_newlines(data: [u8]) -> u64 {
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos < data.len() {
+        let nl: u64 = std.bytes.find_byte(data, pos, data.len(), 10u8)
+        if nl == data.len() { break }
+        n += 1
+        pos = nl + 1
+    }
+    n
