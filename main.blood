@@ -599,3 +599,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc 
         let use_regex: bool = opts.regex || (!opts.fixed && has_meta(opts.pattern))
         let re: Option<Regex> = if use_regex {
             match try compile(opts.pattern) {
+                .Ok(r) => .Some(r),
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("veingrep: bad pattern")
+                    return 2
+                },
+            }
+        } else {
+            .None
+        }
+        if !opts.has_path {
+            let data: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
