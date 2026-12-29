@@ -411,3 +411,14 @@ priv fn search_tree(dir: str, pattern: str, needle: [u8], fixed: bool, regex_fla
                 if is_ignored(sub_rules, sub_full.clone(), s.kind == std.sys.FileKind.Dir) { continue }
                 if s.kind == std.sys.FileKind.Dir || s.kind == std.sys.FileKind.File { jobs.push((sub_full, s.kind)) }
             }
+        }
+    }
+    if jobs.len() < 4 {
+        let out = std.bytes.Bytes.new()
+        let found: bool = false
+        for (path, kind) in jobs {
+            let (hit, sub) = search_tree_entry(path, kind, pattern, needle, fixed, regex_flag, mode, rules.clone())
+            if hit { found = true }
+            if !sub.is_empty() { std.bytes.Bytes.push_bytes(mut out, sub.view_of()) }
+        }
+        if !out.is_empty() { std.sys.Stdio.write_out(out)? }
