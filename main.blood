@@ -367,3 +367,14 @@ priv fn walk_search(dir: str, pattern: str, needle: [u8], fixed: bool, regex_fla
                 if hit { found = true }
                 if !sub.is_empty() { std.bytes.Bytes.push_bytes(mut out, sub.view_of()) }
             },
+            std.sys.FileKind.File => {
+                let (hit, sub) = search_one(full, pattern, needle, fixed, regex_flag, mode)
+                if hit { found = true }
+                if !sub.is_empty() { std.bytes.Bytes.push_bytes(mut out, sub.view_of()) }
+            },
+            _ => {},
+        }
+    }
+    (found, out)
+}
+
