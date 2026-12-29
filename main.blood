@@ -400,3 +400,14 @@ priv fn search_tree(dir: str, pattern: str, needle: [u8], fixed: bool, regex_fla
             } catch {
                 std.os.Errno { .. } => {
                     jobs.push((full, e.kind))
+                    continue
+                }
+            }
+            let sub_rules: Vec<IgnoreRule> = rules.clone()
+            for r in load_ignore_if_present(full, sub.view_of()) { sub_rules.push(r.clone()) }
+            for s in sub {
+                if !s.name.is_empty() && s.name.byte(0) == 46u8 { continue }
+                let sub_full: str = std.path.join(full, s.name)
+                if is_ignored(sub_rules, sub_full.clone(), s.kind == std.sys.FileKind.Dir) { continue }
+                if s.kind == std.sys.FileKind.Dir || s.kind == std.sys.FileKind.File { jobs.push((sub_full, s.kind)) }
+            }
