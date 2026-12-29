@@ -577,3 +577,14 @@ priv fn search_file_parallel(data: [u8], pattern: str, needle: [u8], fixed: bool
     found
 }
 
+/// Entry point. Exit 0 = match found, 1 = no match, 2 = bad usage.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        try {
+        let argv: Vec<str> = std.os.args()
+        let rest: Vec<str> = argv
+        let opts: Options = parse_args(rest)
+        if opts.mode == .ListFiles {
+            let dir: str = if opts.has_path { opts.path } else { "." }
+            let list_buf = std.bytes.Bytes.new()
+            let found: bool = walk(dir, [], .None, false, .ListFiles, [], mut list_buf)?
