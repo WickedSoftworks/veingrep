@@ -651,3 +651,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc 
     }
 }
 
+test "literal search finds matching lines once each" {
+    let data: Vec<u8> = std.bytes.of_str("fn main() {}\nfn helper() {}\nlet x = 1\n")
+    let out = std.bytes.Bytes.new()
+    emit_matches(mut out, data, std.bytes.of_str("fn "), .None, false, true, "a.blood", 1)
+    assert out.to_str()? == "a.blood:1:fn main() {}\na.blood:2:fn helper() {}\n"
+}
+
