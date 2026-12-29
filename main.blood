@@ -531,3 +531,14 @@ priv fn search_file_parallel(data: [u8], pattern: str, needle: [u8], fixed: bool
         let val_end: u64 = if chunk.1 + 3 < data.len() { chunk.1 + 3 } else { data.len() }
         scan_chunk(data, chunk, val_end)
     })
+    let base: u64 = 1
+    let any_invalid: bool = false
+    for (newlines, valid) in scanned {
+        if !valid { any_invalid = true }
+        base += newlines
+    }
+    if any_invalid { return false }
+    // Phase 2 (parallel): search each chunk with its base line number.
+    let jobs: Vec<(u64, u64, u64)> = []
+    base = 1
+    let idx: u64 = 0
