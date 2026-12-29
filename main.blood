@@ -498,3 +498,14 @@ priv fn search_chunk(data: [u8], chunk: (u64, u64), base_line: u64, pattern: str
     let use_regex: bool = regex_flag || (!fixed && has_meta(pattern))
     let re: Option<Regex> = if use_regex {
         match try { compile(pattern)? } {
+            .Ok(r) => .Some(r),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    match mode {
+        .FilesWithMatches => (any_match(slice, needle, re, use_regex), std.bytes.Bytes.new(), 0),
+        .Count => {
+            let n: u64 = count_lines(slice, needle, re, use_regex)
+            (n > 0, std.bytes.Bytes.new(), n)
