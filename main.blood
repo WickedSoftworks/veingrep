@@ -553,3 +553,14 @@ priv fn search_file_parallel(data: [u8], pattern: str, needle: [u8], fixed: bool
     })
     let total: u64 = 0
     let printed: bool = false
+    let found: bool = false
+    for (hit, out, chunk_count) in results {
+        if hit { found = true }
+        total += chunk_count
+        if mode == .FilesWithMatches && hit && !printed {
+            printed = true
+            let out = std.bytes.Bytes.new()
+            std.bytes.Bytes.push_str(mut out, path)
+            std.bytes.Bytes.push_byte(mut out, 10u8)
+            std.sys.Stdio.write_out(out)?
+        } else if !out.is_empty() {
