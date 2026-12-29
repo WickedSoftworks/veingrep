@@ -345,3 +345,14 @@ priv fn search_tree_entry(path: str, kind: std.sys.FileKind, pattern: str, needl
     }
 }
 
+/// Recursively search a subtree, accumulating output in one
+/// buffer (no writes until the top-level parent collects results).
+priv fn walk_search(dir: str, pattern: str, needle: [u8], fixed: bool, regex_flag: bool, mode: Mode, rules: Vec<IgnoreRule>) -> (bool, std.bytes.Bytes) needs { std.sys.Fs, std.os.Libc } {
+    let all_rules: Vec<IgnoreRule> = rules.clone()
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.os.list_dir(dir)?
+    } catch {
+        std.os.Errno { .. } => return (false, std.bytes.Bytes.new()),
+    }
+    for r in load_ignore_if_present(dir, entries.view_of()) { all_rules.push(r.clone()) }
+    let out = std.bytes.Bytes.new()
