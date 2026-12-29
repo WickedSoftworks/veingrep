@@ -683,3 +683,11 @@ test "parse_args handles --files with a path" {
     assert !o.has_pattern
 }
 
+test "search_file count mode reports per-file count" {
+    provide { std.sys.Stdio.Capture } {
+        let out = std.bytes.Bytes.new()
+        let data: Vec<u8> = std.bytes.of_str("fn a\nx\nfn b\n")
+        assert search_file(mut out, data, std.bytes.of_str("fn"), .None, false, .Count, true, false, "f")?
+        assert std.sys.Stdio.Capture.stdout_text()? == "f:2\n"
+    }
+}
