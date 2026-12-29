@@ -449,3 +449,5 @@ priv fn count_newlines(data: [u8]) -> u64 {
         pos = nl + 1
     }
     n
+}
+
