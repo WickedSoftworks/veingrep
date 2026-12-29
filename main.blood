@@ -621,3 +621,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc 
             // Large file: memory-map it (no read copy) and search in
             // parallel chunks. Fall back to reading if mmap fails.
             let map_opt: Option<std.ReadMap> = try {
+                .Some(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(opts.path))?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match map_opt {
+                .Some(map) => {
+                    defer { let _ = try std.ReadMap.close(move map); () }
+                    let data: [u8] = std.ReadMap.view_of(map)
+                    if binary_offset(data) is .Some(_) {
+                        let out = std.bytes.Bytes.new()
+                        return if search_file_into(mut out, data, needle, re, use_regex, opts.mode, true, true, opts.path) { 0 } else { 1 }
