@@ -542,3 +542,14 @@ priv fn search_file_parallel(data: [u8], pattern: str, needle: [u8], fixed: bool
     let jobs: Vec<(u64, u64, u64)> = []
     base = 1
     let idx: u64 = 0
+    for (start, end) in raw {
+        jobs.push((start, end, base))
+        base += scanned[idx].0
+        idx += 1
+    }
+    let results: Vec<(bool, std.bytes.Bytes, u64)> = std.tasks.par_map_dynamic(jobs.view_of(), 2, |job: (u64, u64, u64)| -> (bool, std.bytes.Bytes, u64) {
+        let (start, end, base_line) = job
+        search_chunk(data, (start, end), base_line, pattern, needle, fixed, regex_flag, mode, show_path, path)
+    })
+    let total: u64 = 0
+    let printed: bool = false
