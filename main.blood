@@ -356,3 +356,14 @@ priv fn walk_search(dir: str, pattern: str, needle: [u8], fixed: bool, regex_fla
     }
     for r in load_ignore_if_present(dir, entries.view_of()) { all_rules.push(r.clone()) }
     let out = std.bytes.Bytes.new()
+    let found: bool = false
+    for e in entries {
+        if !e.name.is_empty() && e.name.byte(0) == 46u8 { continue }
+        let full: str = std.path.join(dir, e.name)
+        if is_ignored(all_rules, full.clone(), e.kind == std.sys.FileKind.Dir) { continue }
+        match e.kind {
+            std.sys.FileKind.Dir => {
+                let (hit, sub) = walk_search(full, pattern, needle, fixed, regex_flag, mode, all_rules)
+                if hit { found = true }
+                if !sub.is_empty() { std.bytes.Bytes.push_bytes(mut out, sub.view_of()) }
+            },
