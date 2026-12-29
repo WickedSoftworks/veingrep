@@ -663,3 +663,8 @@ test "count_lines counts lines, not occurrences" {
     assert count_lines(data, std.bytes.of_str("fn"), .None, false) == 2
 }
 
+test "is_binary detects NUL" {
+    assert is_binary([65u8, 0u8, 66u8])
+    assert !is_binary(std.bytes.of_str("hello\n"))
+}
+
