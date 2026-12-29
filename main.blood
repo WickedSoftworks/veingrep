@@ -668,3 +668,10 @@ test "is_binary detects NUL" {
     assert !is_binary(std.bytes.of_str("hello\n"))
 }
 
+test "parse_args handles flags and positionals" {
+    let o: Options = parse_args(["-l", "fn ", "."])
+    assert o.mode == .FilesWithMatches
+    assert o.pattern == "fn "
+    assert o.path == "."
+}
+
