@@ -632,3 +632,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc 
                     if binary_offset(data) is .Some(_) {
                         let out = std.bytes.Bytes.new()
                         return if search_file_into(mut out, data, needle, re, use_regex, opts.mode, true, true, opts.path) { 0 } else { 1 }
+                    }
+                    return if search_file_parallel(data, opts.pattern, needle, opts.fixed, opts.regex, opts.mode, true, opts.path)? { 0 } else { 1 }
+                },
+                .None => {},
+            }
+        }
+        let data: Vec<u8> = std.sys.Fs.read(opts.path)?
+        let out = std.bytes.Bytes.new()
+        if data.len() >= 8 * 1024 * 1024 && binary_offset(data) is .None && is_valid_utf8(data) {
+            return if search_file_parallel(data.view_of(), opts.pattern, needle, opts.fixed, opts.regex, opts.mode, true, opts.path)? { 0 } else { 1 }
+        }
