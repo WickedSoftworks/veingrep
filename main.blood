@@ -487,3 +487,14 @@ priv fn scan_chunk(data: [u8], chunk: (u64, u64), val_end: u64) -> (u64, bool) {
     (count_newlines(data[start..end]), valid)
 }
 
+/// One chunk of a parallel single-file search. `base_line` is the
+/// global line number of the chunk's first line, precomputed by the
+/// parent from phase 1, so workers emit correct line numbers
+/// directly (no renumbering pass). No binary/UTF-8 checks here: the
+/// parent validated the whole file before splitting.
+priv fn search_chunk(data: [u8], chunk: (u64, u64), base_line: u64, pattern: str, needle: [u8], fixed: bool, regex_flag: bool, mode: Mode, show_path: bool, path: str) -> (bool, std.bytes.Bytes, u64) {
+    let (start, end) = chunk
+    let slice: [u8] = data[start..end]
+    let use_regex: bool = regex_flag || (!fixed && has_meta(pattern))
+    let re: Option<Regex> = if use_regex {
+        match try { compile(pattern)? } {
