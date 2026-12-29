@@ -23,3 +23,16 @@ dir-only); explicitly named files bypass gitignore. Parent
 `.gitignore` files above the search root, `.git/info/exclude`, and
 global gitignore files are not read.
 
+## Regex
+
+`regex.blood` is a small backtracking engine (recursive-descent parser
+into an AST, `match_all` enumerating end positions greedy-first, line
+prefix jump via `std.bytes.find`). Supported: literals, `.`, classes
+`[...]` with ranges/negation, `\d \w \s` (and negated), escapes, `* + ?`,
+`{n} {n,} {n,m}`, alternation `|`, groups `(...)`, anchors `^ $`.
+Not supported: backreferences, lookaround, `\b`, lazy quantifiers,
+multiline patterns. `-F` forces literal, `-E` forces regex; otherwise
+regex is auto-detected from metacharacters. A literal prefix jump is
+used when safe (a quantified byte is excluded from the prefix — see
+`literal_prefix`).
+
