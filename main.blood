@@ -389,3 +389,14 @@ priv fn search_tree(dir: str, pattern: str, needle: [u8], fixed: bool, regex_fla
     for e in entries {
         if !e.name.is_empty() && e.name.byte(0) == 46u8 { continue }
         let full: str = std.path.join(dir, e.name)
+        if is_ignored(rules, full.clone(), e.kind == std.sys.FileKind.Dir) { continue }
+        if e.kind == std.sys.FileKind.File {
+            jobs.push((full, e.kind))
+        } else if e.kind == std.sys.FileKind.Dir {
+            // Subdivide one level so jobs are fine-grained enough
+            // for load balancing (top-level dirs vary wildly in size).
+            let sub: Vec<std.sys.DirEntry> = try {
+                std.os.list_dir(full)?
+            } catch {
+                std.os.Errno { .. } => {
+                    jobs.push((full, e.kind))
