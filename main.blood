@@ -422,3 +422,14 @@ priv fn search_tree(dir: str, pattern: str, needle: [u8], fixed: bool, regex_fla
             if !sub.is_empty() { std.bytes.Bytes.push_bytes(mut out, sub.view_of()) }
         }
         if !out.is_empty() { std.sys.Stdio.write_out(out)? }
+        return found
+    }
+    let results: Vec<(bool, std.bytes.Bytes)> = std.tasks.par_map_dynamic(jobs.view_of(), 4, |job: (str, std.sys.FileKind)| -> (bool, std.bytes.Bytes) {
+        let (path, kind) = job
+        search_tree_entry(path, kind, pattern, needle, fixed, regex_flag, mode, rules.clone())
+    })
+    let found: bool = false
+    let combined = std.bytes.Bytes.new()
+    for (hit, out) in results {
+        if hit { found = true }
+        if !out.is_empty() { std.bytes.Bytes.push_bytes(mut combined, out.view_of()) }
