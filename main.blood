@@ -643,3 +643,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc 
         if data.len() >= 8 * 1024 * 1024 && binary_offset(data) is .None && is_valid_utf8(data) {
             return if search_file_parallel(data.view_of(), opts.pattern, needle, opts.fixed, opts.regex, opts.mode, true, opts.path)? { 0 } else { 1 }
         }
+        return if search_file(mut out, data, needle, re, use_regex, opts.mode, true, true, opts.path)? { 0 } else { 1 }
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.os.Errno { .. } => 1,
+    }
+    }
+}
+
