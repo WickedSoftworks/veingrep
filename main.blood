@@ -462,3 +462,9 @@ priv fn split_chunks(data: [u8], target: u64) -> Vec<(u64, u64)> {
             if nl == data.len() { data.len() } else { nl + 1 }
         }
         if end <= start { end = data.len() }
+        chunks.push((start, end))
+        start = end
+    }
+    chunks
+}
+
