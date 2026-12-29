@@ -433,3 +433,8 @@ priv fn search_tree(dir: str, pattern: str, needle: [u8], fixed: bool, regex_fla
     for (hit, out) in results {
         if hit { found = true }
         if !out.is_empty() { std.bytes.Bytes.push_bytes(mut combined, out.view_of()) }
+    }
+    if !combined.is_empty() { std.sys.Stdio.write_out(combined)? }
+    found
+}
+
