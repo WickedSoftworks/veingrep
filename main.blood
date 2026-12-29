@@ -451,3 +451,14 @@ priv fn count_newlines(data: [u8]) -> u64 {
     n
 }
 
+/// Split `data` into chunks aligned to line boundaries, aiming for
+/// `target` bytes each (a chunk ends just after a newline).
+priv fn split_chunks(data: [u8], target: u64) -> Vec<(u64, u64)> {
+    let chunks: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    while start < data.len() {
+        let end: u64 = if start + target >= data.len() { data.len() } else {
+            let nl: u64 = std.bytes.find_byte(data, start + target, data.len(), 10u8)
+            if nl == data.len() { data.len() } else { nl + 1 }
+        }
+        if end <= start { end = data.len() }
