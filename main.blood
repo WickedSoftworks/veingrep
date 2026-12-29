@@ -378,3 +378,14 @@ priv fn walk_search(dir: str, pattern: str, needle: [u8], fixed: bool, regex_fla
     (found, out)
 }
 
+/// Search a directory in parallel over its top-level entries:
+/// each worker walks one subtree inline, so listing overlaps
+/// searching and no separate collect pass is needed.
+priv fn search_tree(dir: str, pattern: str, needle: [u8], fixed: bool, regex_flag: bool, mode: Mode) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+    let entries: Vec<std.sys.DirEntry> = std.os.list_dir(dir)?
+    let rules: Vec<IgnoreRule> = []
+    for r in load_ignore_if_present(dir, entries.view_of()) { rules.push(r.clone()) }
+    let jobs: Vec<(str, std.sys.FileKind)> = []
+    for e in entries {
+        if !e.name.is_empty() && e.name.byte(0) == 46u8 { continue }
+        let full: str = std.path.join(dir, e.name)
