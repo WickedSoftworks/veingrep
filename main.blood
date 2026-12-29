@@ -479,3 +479,11 @@ priv fn scan_chunk(data: [u8], chunk: (u64, u64), val_end: u64) -> (u64, bool) {
     } else {
         try {
             std.bytes.validate_utf8(data[start..val_end])?
+            true
+        } catch {
+            std.Malformed { at } => start + at >= end,
+        }
+    }
+    (count_newlines(data[start..end]), valid)
+}
+
