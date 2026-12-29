@@ -324,3 +324,14 @@ priv fn search_one(path: str, pattern: str, needle: [u8], fixed: bool, regex_fla
             .Err(_) => .None,
         }
     } else {
+        .None
+    }
+    let buf = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(path, mut buf)? } catch {
+        std.sys.IoError { .. } => return (false, std.bytes.Bytes.new()),
+    }
+    let out = std.bytes.Bytes.new()
+    let found: bool = search_file_into(mut out, buf.view_of(), needle, re, use_regex, mode, true, false, path)
+    (found, out)
+}
+
