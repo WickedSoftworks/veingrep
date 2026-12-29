@@ -468,3 +468,14 @@ priv fn split_chunks(data: [u8], target: u64) -> Vec<(u64, u64)> {
     chunks
 }
 
+/// Phase 1 of a parallel single-file search: count newlines and
+/// validate UTF-8 for one chunk. `val_end` extends up to 3 bytes past
+/// `end` so a multi-byte sequence split at the boundary still
+/// validates; a failure at or past `end` belongs to the next chunk.
+priv fn scan_chunk(data: [u8], chunk: (u64, u64), val_end: u64) -> (u64, bool) {
+    let (start, end) = chunk
+    let valid: bool = if std.bytes.find_non_ascii(data, start, val_end) == val_end {
+        true
+    } else {
+        try {
+            std.bytes.validate_utf8(data[start..val_end])?
