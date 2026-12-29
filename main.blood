@@ -588,3 +588,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc 
             let dir: str = if opts.has_path { opts.path } else { "." }
             let list_buf = std.bytes.Bytes.new()
             let found: bool = walk(dir, [], .None, false, .ListFiles, [], mut list_buf)?
+            if !list_buf.is_empty() { std.sys.Stdio.write_out(list_buf)? }
+            return if found { 0 } else { 1 }
+        }
+        if !opts.has_pattern || opts.pattern.is_empty() {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let needle: Vec<u8> = std.bytes.of_str(opts.pattern)
+        let use_regex: bool = opts.regex || (!opts.fixed && has_meta(opts.pattern))
+        let re: Option<Regex> = if use_regex {
+            match try compile(opts.pattern) {
