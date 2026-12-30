@@ -46,3 +46,15 @@ medians, same machine.
 - **`--files <path>` dropped the path** (first positional went into
   the pattern slot) and looked spuriously fast (1.8 ms "on the tree"
   = listing the current directory). Positional parsing is
+  mode-dependent; test every mode × positional combination, from a
+  neutral cwd.
+- **`line_matches` fell through to `return true`** when no start
+  matched — three test failures were actually bad test data
+  (`f.n` vs "fn x", `worker_1` vs `[a-z_]`), one was this bug.
+  Check the engine before blaming it.
+- **Literal-prefix jump:** the prefix must exclude a byte followed by
+  a quantifier (`ab*c` has prefix `a`, not `ab`) or quantified bytes
+  are wrongly required contiguously.
+- **`[a-z]{10,100}` was 11 s** before fast-pathing: enumerating one
+  end-set per repetition count is O(n²). Single-byte atoms need a
+  one-pass run scan; a lone atomic repeat at the root needs a run
