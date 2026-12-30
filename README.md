@@ -87,3 +87,17 @@ on the tree. That was a bug — `--files <path>` dropped the path and
 listed the current directory. Found by the three-way parity check
 above; fixed, regression test added.
 
+## Parallelism
+
+Directory searches with >= 32 files run via `std.tasks.par_map_dynamic`
+(workers read + search, parent writes output in walk order, so output
+is deterministic); smaller trees and single files stay sequential.
+`-c` omits zero-count files in path searches, like rg.
+
+Measured on the Blood tree (321 MB, 8,002 files; medians, this machine
+shows high run-to-run variance): literal `fn ` 83–94 ms vs rg
+106–116 / bgrep 98–137; `-c fn` 86 ms vs rg ~85; regex
+`fn [a-z_]+\(` 134 ms vs rg ~102; `[a-z]{10,100}` 284 ms vs rg
+~167. Single-file searches (e.g. the 53.7 MB log) are unchanged —
+parallelism only helps multi-file trees.
+
