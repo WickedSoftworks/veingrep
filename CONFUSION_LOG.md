@@ -58,3 +58,15 @@ medians, same machine.
 - **`[a-z]{10,100}` was 11 s** before fast-pathing: enumerating one
   end-set per repetition count is O(n²). Single-byte atoms need a
   one-pass run scan; a lone atomic repeat at the root needs a run
+  scan per line, not a trial at every start.
+- **Forward-only line tracking:** the first version of the
+  boundary-advance loop set `end` to the newline it just crossed,
+  lagging one line behind `scan`, and `end` was initialized to EOF
+  instead of the first newline. Both silently corrupted output
+  (wrong line numbers, merged rows) — the tests caught them only
+  because fixtures included skipped lines and a final line without
+  a newline.
+- **Parallel search needs care:** `par_map_dynamic` workers return
+  `(found, output)` buffers and the parent writes in order (else
+  output is nondeterministic). `main` must
+  `provide { std.tasks.Tasks = std.tasks.PoolTasks }`. Chunk 64 beat
