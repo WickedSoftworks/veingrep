@@ -51,3 +51,15 @@ there is no prefilter to stand out with. PCRE (`-P`) is not
 implemented and bgrep's own `-P` backreference run errored here
 (exit 2) — not a place to compete.
 
+## Design (learned from `apps/bgrep` in the Blood repo)
+
+- Byte-level search with `std.bytes.find` (returns `to` as not-found),
+  never decoding the file to `str`.
+- Line numbers counted incrementally, O(n) total — an earlier version
+  rescanned from byte 0 per hit and took 60s on a 50 MB log; the fix
+  brought it to ~16 ms.
+- Output batched into one `std.bytes.Bytes` buffer per file, one
+  `write_out` per file.
+- `needs` effects kept on `main`/I/O helpers so tests can use
+  `std.sys.Stdio.Capture`; zero `unsafe` (Blood has none).
+
