@@ -101,3 +101,13 @@ shows high run-to-run variance): literal `fn ` 83–94 ms vs rg
 ~167. Single-file searches (e.g. the 53.7 MB log) are unchanged —
 parallelism only helps multi-file trees.
 
+Measured on this machine (Apple M5 Pro, medians of 15, Python `subprocess`
+timing, stdout to `/dev/null`):
+
+| Workload | veingrep (LTO) | bgrep 0.1.9 | rg 15.2.0 |
+|---|---|---|---|
+| empty stdin, no match | 1.7–1.9 ms | 2.9 ms | 3.4 ms |
+| `--files`, 2-file dir | 1.7 ms | 2.7 ms | 14.6 ms |
+| no-match, 2-file dir | 2.3 ms | 2.6 ms | 14.4 ms |
+| literal `fn `, 53.7 MB log | 11.7 ms | **5.5 ms** | 7.7 ms |
+
