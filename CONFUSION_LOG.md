@@ -22,3 +22,15 @@ medians, same machine.
   claiming an owned copy. The fix that finally worked: work on owned
   `Vec<u8>` and decode segments with `std.text.from_utf8_slice` (which
   *fails*, it is not a `Result`).
+- **`std.path.relative` returns `str` directly** (no `Option`/`Result`).
+  Guessing `.Ok`/`.Some` patterns cost two check cycles.
+- **Error types:** unit enums (`fail .BadPattern`) work; comparing a
+  `Result` with `==` requires `Eq` on the success type — assert
+  `.is_err()` instead. `try { f()? }` (block form) yields the
+  `Result`; bare `try f()` is rejected.
+- **Recursive enums hold children directly** (no `Box` needed).
+- **Patch tools reintroduce `let mut`** and can apply a shifted edit
+  (block_anchor). Always re-check after patches.
+- **Default CPU target on Apple Silicon is `apple-m1`**, not native —
+  `BLOOD_CPU=native` made no difference here, but worth knowing.
+- **`blood profile` sample attribution often yields 0 samples** on
