@@ -1,0 +1,80 @@
+diff --git a/std/bytes/ops.blood b/std/bytes/ops.blood
+index ba333b0e0..1a01c2d78 100644
+--- a/std/bytes/ops.blood
++++ b/std/bytes/ops.blood
+@@ -930,12 +930,29 @@ pub fn std.bytes.find(buf: [u8], from: u64, to: u64, needle: [u8]) -> u64 requir
+     from + find_in_slice(buf[from..to], needle)
+ }
+ 
++/// [[std.bytes.find]] with the pair-probe offsets precomputed once
++/// by [[std.bytes.find_pair_offsets]] and reused across calls, for
++/// loops that search the same needle repeatedly. Returns `to` when
++/// not found, like [[std.bytes.find]].
++@inline
++@overflow(wrap)
++pub fn std.bytes.find_with_offsets(buf: [u8], from: u64, to: u64, needle: [u8], k1: u64, k2: u64) -> u64 requires from <= to && to <= buf.len && needle.len >= 2 && k1 < needle.len && k2 < needle.len ensures { r => r >= from && r <= to } {
++    from + find_in_slice_off(buf[from..to], needle, .Some((k1, k2)))
++}
++
+ /// Contract-free core of [[std.bytes.find]], shared with [[std.text.find_sub_in]] and
+ /// [[std.text.contains]] so internal callers avoid duplicate `requires`/`ensures` checks and
+ /// stack-passed blame arguments. Returns the first offset of `needle` in `sub`, or `sub.len()`.
+ @inline(never)
+ @overflow(wrap)
+ priv fn find_in_slice(sub: [u8], needle: [u8]) -> u64 {
++    find_in_slice_off(sub, needle, .None)
++}
++
++/// [[find_in_slice]] with optional precomputed pair-probe offsets.
++@inline(never)
++@overflow(wrap)
++priv fn find_in_slice_off(sub: [u8], needle: [u8], offs: Option<(u64, u64)>) -> u64 {
+     let m: u64 = needle.len()
+     if m == 0u64 { return 0u64 }
+     let n: u64 = sub.len()
+@@ -952,9 +969,9 @@ priv fn find_in_slice(sub: [u8], needle: [u8]) -> u64 {
+             let w1: u32 = std.bytes.load_u32_le(needle, tail)
+             return find_u32_tail(sub, 0u64, tail, w0, w1)
+         }
+-        return find_pair_u32(sub, needle)
++        return find_pair_u32_off(sub, needle, offs)
+     }
+-    if starts >= 32u64 { return find_pair_slice(sub, needle) }
++    if starts >= 32u64 { return find_pair_slice_off(sub, needle, offs) }
+     if m <= 3u64 { return find_tiny_short(sub, needle) }
+     if starts == 1u64 { return if std.bytes.eq(sub, needle) { 0u64 } else { n } }
+     find_slice_short(sub, needle)
+@@ -1100,11 +1117,14 @@ priv fn scan_pair128(a: [u8], b: [u8], at0: u64, starts: u64, c1: u8, c2: u8) ->
+ /// `(' ', ' ')`); otherwise it enters `k1` and the prior `k1` shifts into `k2`.
+ @inline(never)
+ @overflow(wrap)
+-priv fn find_pair_u32(sub: [u8], needle: [u8]) -> u64 {
++priv fn find_pair_u32_off(sub: [u8], needle: [u8], offs: Option<(u64, u64)>) -> u64 {
+     let m: u64 = needle.len()
+     let n: u64 = sub.len()
+     if m < 4u64 || m > 8u64 || n < m { return n }
+-    let (k1_0, k2_0) = std.bytes.find_pair_offsets(needle)
++    let (k1_0, k2_0) = match offs {
++        .Some((a, b)) => (a, b),
++        .None => std.bytes.find_pair_offsets(needle),
++    }
+     if k1_0 >= m || k2_0 >= m { return n }
+     let tail: u64 = m - 4u64
+     let w0: u32 = std.bytes.load_u32_le(needle, 0u64)
+@@ -1353,11 +1373,14 @@ priv fn find_two_way_with(sub: [u8], needle: [u8], mode: ByteCase) -> u64 {
+ /// with [[find_two_way]] at `cand + 1` preserves the earliest match.
+ @inline(never)
+ @overflow(wrap)
+-priv fn find_pair_slice(sub: [u8], needle: [u8]) -> u64 {
++priv fn find_pair_slice_off(sub: [u8], needle: [u8], offs: Option<(u64, u64)>) -> u64 {
+     let m: u64 = needle.len;
+     let n: u64 = sub.len;
+     if m < 2u64 || n < m { return n };
+-    let (k1, k2) = std.bytes.find_pair_offsets(needle);
++    let (k1, k2) = match offs {
++        .Some((a, b)) => (a, b),
++        .None => std.bytes.find_pair_offsets(needle),
++    };
+     if k1 >= m || k2 >= m { return n };
+     let starts: u64 = n - m + 1u64;
+     let c1: u8 = needle[k1];
