@@ -121,3 +121,10 @@ The shipped build is therefore `--opt=3 --lto=full`. Claims that bgrep
 startup is 4× rg's do not reproduce here — bgrep is faster than rg on
 every startup test above (and on the 50 MB literal scan).
 
+## Build
+
+```
+export PATH="$HOME/.blood/bin:$PATH"
+blood check && blood test && blood lint
+blood build veingrep.main -o ./veingrep-bin --opt=3 --lto=full
+```
