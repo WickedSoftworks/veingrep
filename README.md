@@ -36,3 +36,18 @@ regex is auto-detected from metacharacters. A literal prefix jump is
 used when safe (a quantified byte is excluded from the prefix — see
 `literal_prefix`).
 
+Measured (same corpora, medians of 7): 50 MB log regex 19.3 ms vs
+bgrep 8.6 / rg 8.9; Blood tree regex `fn [a-z_]+\(` 290 ms vs bgrep
+83 / rg 102. Output is byte-identical in content to both on both
+regex workloads.
+
+Hard cases (measured after the atomic-repeat fast path): `struct
+[a-z_]+ \{` on the tree 217 ms vs bgrep 83 / rg 98 (counts identical,
+117); `[a-z]{10,100}` 771 ms vs bgrep 112 / rg 167 (counts identical,
+233,236) — the fast path took this from 11 s. Plain-word `-F`
+searches on the 50 MB log (`worker`: veingrep 60 ms vs bgrep 11 /
+rg 27) remain a bgrep strength: `std.bytes.find` costs per hit, and
+there is no prefilter to stand out with. PCRE (`-P`) is not
+implemented and bgrep's own `-P` backreference run errored here
+(exit 2) — not a place to compete.
+
