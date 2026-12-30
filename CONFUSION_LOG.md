@@ -82,3 +82,15 @@ medians, same machine.
 - **Measure against answer keys** (rg + bgrep), not vendor numbers.
   Several second-hand claims did not reproduce here: bgrep startup
   is *faster* than rg's, not 4× slower; the 2.37× ripgrep headline
+  does not reproduce on this machine.
+- **Plain-word single-file searches remain the weak spot** (veingrep
+  ~41 ms vs bgrep ~16 ms on a 53 MB log): per-hit `find` call cost
+  dominates when every line matches. A 128-byte block prefilter with
+  a precomputed probe (bgrep's `LitScanProbe`) is the known fix and
+  was not attempted.
+- **`.gitignore` semantics**: last matching rule wins, deeper files
+  override shallower ones, basename patterns match at any depth,
+  dir-only patterns prune (negations under a pruned dir do not
+  re-include — a documented simplification). Explicitly-named files
+  bypass gitignore entirely in all three tools. Parent `.gitignore`
+  files above the search root are not loaded (veingrep only loads
