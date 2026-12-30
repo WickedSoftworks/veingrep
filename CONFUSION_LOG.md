@@ -70,3 +70,15 @@ medians, same machine.
   `(found, output)` buffers and the parent writes in order (else
   output is nondeterministic). `main` must
   `provide { std.tasks.Tasks = std.tasks.PoolTasks }`. Chunk 64 beat
+  chunk 8 for `-c` (86 ms vs 146 ms); the machine shows high
+  run-to-run variance, so medians of >= 7 and interleaved runs matter.
+
+## What mattered most (in hindsight)
+
+- **Design beats language**: bgrep's plan-once + precomputed
+  rare-pair probe + sink streaming is the same algorithm `std.bytes.find`
+  already implements; the wins came from streaming forward-only and
+  parallel file search, not from Blood-specific tricks.
+- **Measure against answer keys** (rg + bgrep), not vendor numbers.
+  Several second-hand claims did not reproduce here: bgrep startup
+  is *faster* than rg's, not 4× slower; the 2.37× ripgrep headline
