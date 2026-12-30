@@ -34,3 +34,15 @@ medians, same machine.
 - **Default CPU target on Apple Silicon is `apple-m1`**, not native —
   `BLOOD_CPU=native` made no difference here, but worth knowing.
 - **`blood profile` sample attribution often yields 0 samples** on
+  short runs; static findings (spills/traps) are still useful.
+
+## Design traps (found by differential testing, not by reading)
+
+- **rg/bgrep omit the filename for single-file searches and omit line
+  numbers when piped.** Any harness comparing raw output "finds"
+  false diffs everywhere. Normalize by stripping an optional `path:`
+  and optional `:N:` separately, and compare multisets, not sets
+  (duplicate lines collapse in a set and hide misses).
+- **`--files <path>` dropped the path** (first positional went into
+  the pattern slot) and looked spuriously fast (1.8 ms "on the tree"
+  = listing the current directory). Positional parsing is
