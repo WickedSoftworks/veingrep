@@ -94,3 +94,11 @@ medians, same machine.
   re-include — a documented simplification). Explicitly-named files
   bypass gitignore entirely in all three tools. Parent `.gitignore`
   files above the search root are not loaded (veingrep only loads
+  `.gitignore` at or below the search root); `.git/info/exclude` and
+  global gitignore files are not read.
+- **Binary/UTF-8**: keys detect binary by a NUL in the first 64 KiB
+  and skip non-UTF-8 files silently. Explicit single-file Matches
+  mode prints `binary file matches (found "\0" byte around offset N)`
+  and exits 0; `-l`/`-c` still report binary files; walks skip both
+  silently. Veingrep now matches all of this (verified 14/14 in the
+  differential harness at `/tmp/diff_test.py`).
