@@ -73,3 +73,17 @@ implemented and bgrep's own `-P` backreference run errored here
 | `-c 'fn'`, Blood repo tree | 117 ms | 85 ms | ~1.4x slower |
 | `--files`, Blood repo tree | 14.6 ms | 12.4 ms (bgrep) | 24.5 ms |
 
+Output parity: on the Blood repo tree, all three produce the identical
+set of 190,018 unique match lines for literal `fn ` (194,184 rows with
+duplicates), and identical `-l` and `--files` file lists (8,072 files).
+Regex counts also match (bgrep vs rg: 6,702 on the 50 MB log,
+151,305 on the tree). Their promoted headline (bgrep 36.3 ms vs
+rg 86.2 ms on a 50 MB regex search, M5 Max) is not reproduced here —
+on this machine bgrep and rg tie on regex, and veingrep is a literal
+scanner, not a regex engine.
+
+Note: an earlier version of this README claimed `--files` took 1.8 ms
+on the tree. That was a bug — `--files <path>` dropped the path and
+listed the current directory. Found by the three-way parity check
+above; fixed, regression test added.
+
