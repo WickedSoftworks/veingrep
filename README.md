@@ -111,3 +111,13 @@ timing, stdout to `/dev/null`):
 | no-match, 2-file dir | 2.3 ms | 2.6 ms | 14.4 ms |
 | literal `fn `, 53.7 MB log | 11.7 ms | **5.5 ms** | 7.7 ms |
 
+Startup is at the process-spawn floor: `/usr/bin/true` measured the same
+way takes 1.34 ms, so veingrep's ~0.4 ms above that is not worth chasing
+with code changes. `--opt=2/3` did not move startup; `--opt=3 --lto=full`
+cut throughput time ~23% on the 50 MB log (15.9 → 12.2 ms) and ~12% on
+the tree walk, with no startup change. PGO (generate → `xcrun
+llvm-profdata` merge → use) was a wash on both startup and throughput.
+The shipped build is therefore `--opt=3 --lto=full`. Claims that bgrep
+startup is 4× rg's do not reproduce here — bgrep is faster than rg on
+every startup test above (and on the 50 MB literal scan).
+
