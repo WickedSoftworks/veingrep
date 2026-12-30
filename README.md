@@ -63,3 +63,13 @@ implemented and bgrep's own `-P` backreference run errored here
 - `needs` effects kept on `main`/I/O helpers so tests can use
   `std.sys.Stdio.Capture`; zero `unsafe` (Blood has none).
 
+## Measured (Apple M5 Pro, medians of 7, warm cache, vs rg 15.2.0)
+
+| Workload | veingrep | rg | Note |
+|---|---|---|---|
+| literal `fn `, 53.7 MB log | 11.1 ms | 7.7 ms | ~1.4x slower |
+| literal `fn `, Blood repo tree | 163 ms | 86 ms | ~1.9x slower |
+| `-l 'fn'`, Blood repo tree | 117 ms | 85 ms | ~1.4x slower |
+| `-c 'fn'`, Blood repo tree | 117 ms | 85 ms | ~1.4x slower |
+| `--files`, Blood repo tree | 14.6 ms | 12.4 ms (bgrep) | 24.5 ms |
+
