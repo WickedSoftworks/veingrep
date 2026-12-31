@@ -94,7 +94,9 @@ priv fn reason(kind: std.sys.IoKind) -> str {
         .Other { code } => code,
         _ => 0,
     }
-    if code == 0 { kind.message() } else { "${kind.message()} (os error $code)" }
+    // Blood reports a file that another program has locked as denied, too.
+    let text: str = if std.os.windows() && kind == .Denied { "Permission denied, or in use by another program" } else { kind.message() }
+    if code == 0 { text } else { "$text (os error $code)" }
 }
 
 priv fn Walk.verdict(w: Walk, r: Rules, l: Listing, sets: [IgnoreSet], path: str, name: str, is_dir: bool) -> Skip {

@@ -3,7 +3,7 @@
 import os, random, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-VG, RG = sys.argv[1], sys.argv[2]
+VG, RG = (os.path.abspath(p) for p in sys.argv[1:3])
 SEED = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 FUZZ = int(sys.argv[4]) if len(sys.argv) > 4 else 400
 ROOT = os.path.realpath(tempfile.mkdtemp(prefix="vgparity"))
@@ -40,17 +40,22 @@ big = "".join(f"line {i} foo{i%7} bar\n" for i in range(400000))
 put("big.txt", big + "tail bar")
 put("big16.txt", b"\xff\xfe" + (big + "tail bar").encode("utf-16-le")); put("big8.txt", b"\xef\xbb\xbf" + (big + "tail bar").encode())
 
-def run(argv):
+# names that mean something to cmd.exe
+for f in ("a b.txt", "a&echo foo&.txt", "100%.txt", "%PATH%.txt", "a^b.txt", "!x!.txt"): put("pre/" + f, "foo " + f)
+put("pre.cmd", "@type %1\r\n")
+
+def run(argv, cwd=None):
     try:
-        r = subprocess.run(argv, capture_output=True, timeout=4, stdin=subprocess.DEVNULL)
+        r = subprocess.run(argv, capture_output=True, timeout=4, stdin=subprocess.DEVNULL, cwd=cwd)
         return r.returncode, r.stdout
     except subprocess.TimeoutExpired:
         return "TIMEOUT", b""
 
 def check(name, args, path, rgx=None):
-    p = os.path.join(ROOT, path)
-    v = run([VG, *args, p])
-    r = run([RG, "--no-config", "-nH", "--no-heading", "--color=never", "--path-separator=/", *(rgx or args), p])
+    # Without a path, the current folder is searched.
+    p, cwd = ([os.path.join(ROOT, path)], None) if path else ([], os.path.join(ROOT, "t"))
+    v = run([VG, *args, *p], cwd)
+    r = run([RG, "--no-config", "-nH", "--no-heading", "--color=never", "--path-separator=/", *(rgx or args), *p], cwd)
     norm = lambda o: sorted(x.rstrip(b"\r") for x in o.splitlines() if b"binary file matches" not in x)
     ok = v[0] == r[0] and norm(v[1]) == norm(r[1])
     return ok, name, args, path, v, r, norm
@@ -75,7 +80,7 @@ cases = [
  ("subfolder uses parent rules", ["foo"], "g/p"), ("no repo, no .gitignore", ["foo"], "n"), ("subfolder --files", ["--files"], "g/p/sub"),
  ("latin-1 dot", ["caf. foo"], "t"), ("invert + ignore case", ["-iv", "BAR"], "t"), ("invert count", ["-vc", "foo"], "t"), ("invert list", ["-vl", "foo"], "t"),
  ("empty pattern", [""], "t"), ("big file invert", ["-v", "foo[0-5]"], "big.txt"), ("lazy repeat", ["fo+?o"], "t"), ("-w regex", ["-w", "ba[rz]|one"], "t"), ("\\B", [r"\Bbar"], "t"),
- ("missing file is an error", ["foo"], "does-not-exist"),
+ ("no path, no standard input", ["foo"], None), ("missing file is an error", ["foo"], "does-not-exist"),
  ("bad pattern is an error", ["(foo"], "t"),
  ("count", ["-c", "foo"], "t"), ("list", ["-l", "foo"], "t"), ("fixed", ["-F", "a.b"], "t"),
  ("big file literal", ["foo3 bar"], "big.txt"), ("big file alternation", ["foo3 bar$|^tail"], "big.txt"),
@@ -83,6 +88,7 @@ cases = [
  *[(f"marks {a}", a, "e") for a in (["foo"], ["^foo"], ["-v", "foo"], ["-c", "foo"], ["-l", "foo"], ["é foo ."], ["foo$"], ["-v", "zzz"], ["-vc", "zzz"], ["-c", ""])],
  *[(f"named {f}", ["foo"], f"e/{f}.txt") for f in ("le", "be", "odd", "nomark", "lone", "nul", "utf8", "only16", "only8", "fffe")],
  ("big UTF-16 file", ["foo3 bar"], "big16.txt"), ("big UTF-16 anchors", ["^line 0 |^tail"], "big16.txt"), ("big UTF-8 mark", ["-c", "^line 0 "], "big8.txt"),
+ *([("--pre with a batch file", ["--pre", os.path.join(ROOT, "pre.cmd"), "foo"], "pre")] if os.name == "nt" else []),
 ]
 fails = 0
 for c in cases:
@@ -91,7 +97,16 @@ for c in cases:
         fails += 1
         a, b = norm(v[1]), norm(r[1])
         print(f"FAIL {name}: {args} exit {v[0]} vs {r[0]}, rows {len(a)} vs {len(b)}")
-print(f"CASES {len(cases)-fails}/{len(cases)} match ripgrep")
+# Like `vg foo | head -1`. Elsewhere a signal may end it.
+for f in ("big.txt", "big16.txt", "t"):
+    if f == "t": put("t/long.txt", "foo line\n" * 500000)
+    p = subprocess.Popen([VG, "foo", os.path.join(ROOT, f)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.stdout.read(10); p.stdout.close(); err = p.stderr.read()
+    if p.wait() not in (0, -13) or err:
+        fails += 1
+        print(f"FAIL closed pipe, {f}: exit {p.returncode}, {err}")
+total = len(cases) + 3
+print(f"CASES {total-fails}/{total} match ripgrep")
 
 # catastrophic backtracking
 put("evil.txt", "a" * 40 + "!\n")
