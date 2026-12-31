@@ -43,6 +43,7 @@
     <a href="#patterns">patterns</a>
     <a href="#files">files</a>
     <a href="#output">output</a>
+    <a href="#looks">looks</a>
     <a href="#accuracy">accuracy</a>
     <a href="#colors">colors</a>
     <a href="#install">install</a>
@@ -159,6 +160,26 @@
         </fieldset>
         <p class="shell__command" id="output-command"></p>
         <pre class="shell__output" id="output-output" tabindex="0" role="region" aria-label="The output in this format"></pre>
+      </div>
+    </div>
+  </section>
+
+  <section class="chapter" id="looks" tabindex="-1">
+    <div class="dock">
+      <div class="copy-block" data-quiet>
+        <h2>Put some color in its cheeks</h2>
+        <p><code>--fancy</code> colors names by file type, counts the matches in each file and lines up the line numbers. <code>--tree</code> shows which folders the matches are in. Both are <code>vg</code>’s own.</p>
+        <p>They’re off until you ask for them, and they don’t slow <code>vg</code> down: searching a folder takes as long with them as without.</p>
+        <p class="fine">Add <code>--icons</code> if your terminal uses a <a href="https://www.nerdfonts.com">Nerd Font</a>. The idea comes from <a href="https://eza.rocks">eza</a>, which does this for <code>ls</code>.</p>
+      </div>
+      <div class="hole"></div>
+      <div class="panel shell">
+        <fieldset class="picks">
+          <legend>Pick a look</legend>
+          <div class="picks__list" id="look-picks"></div>
+        </fieldset>
+        <p class="shell__command" id="look-command"></p>
+        <pre class="shell__output" id="look-output" tabindex="0" role="region" aria-label="The output with these options"></pre>
       </div>
     </div>
   </section>

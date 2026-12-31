@@ -75,6 +75,12 @@ OUTPUTS = [
     ("For scripts", ["--json"]),
     ("With totals", ["--stats"]),
 ]
+LOOKS = [
+    ("Fancy", ["--fancy", "TODO"]),
+    ("With context", ["--fancy", "-C1", "TODO"]),
+    ("Tree", ["--tree", "TODO"]),
+    ("Tree of files", ["--tree", "--files"]),
+]
 FILTERS = ["-t py", "-g '!tests'", "--hidden", "--no-ignore"]
 FILTER_ARGS = [["-t", "py"], ["-g", "!tests"], ["--hidden"], ["--no-ignore"]]
 
@@ -95,16 +101,17 @@ def run(folder, args):
 
 
 def parts(text):
-    """Colour codes to [class, text] pairs: p = path, l = line number, m = match."""
+    """Colour codes to [class, text] pairs: p = path, l = line number, m = match.
+    With --fancy also d = dim, and y (yellow) and g (green) for kinds of files."""
     out, kind = [], ""
-    for code, plain in re.findall(r"\x1b\[(\d*)m|([^\x1b]+)", text):
+    for code, plain in re.findall(r"\x1b\[([\d;]*)m|([^\x1b]+)", text):
         if plain:
             if out and out[-1][0] == kind:
                 out[-1][1] += plain
             else:
                 out.append([kind, plain])
         else:
-            kind = {"35": "p", "32": "l", "31": "m", "1": kind}.get(code, "")
+            kind = {"35": "p", "32": "l", "31": "m", "1": kind, "34": "p", "1;34": "p", "2": "d", "1;33": "y", "1;32": "g"}.get(code, "")
     return out
 
 
@@ -129,6 +136,8 @@ with tempfile.TemporaryDirectory() as top:
         look = [] if "--json" in args else ["--color", "always"] if "--vimgrep" in args else ["-p"]
         outputs.append([name, shown([*args, "TODO"]), parts(run(heart, [*look, "--sort", "path", *args, "TODO"]))])
 
+    looks = [[name, shown(args), parts(run(heart, ["--color", "always", "--sort", "path", *args]))] for name, args in LOOKS]
+
     with gzip.open(os.path.join(heart, "docs/visit.txt.gz"), "wt") as f:
         f.write("Heard a murmur on Tuesday.\nGone by Friday.\n")
     with open(os.path.join(heart, "docs/chart.txt"), "wb") as f:
@@ -137,7 +146,7 @@ with tempfile.TemporaryDirectory() as top:
 
 with open(os.path.join(OUT, "recorded.js"), "w") as f:
     f.write("// Written by record.py.\n")
-    for name, value in dict(patterns=patterns, outputs=outputs, filters=FILTERS, files=every, kept=kept).items():
+    for name, value in dict(patterns=patterns, outputs=outputs, looks=looks, filters=FILTERS, files=every, kept=kept).items():
         f.write(f"export const {name} = {json.dumps(value, ensure_ascii=False)};\n")
 
 with open(os.path.join(OUT, "source.txt"), "w") as f:

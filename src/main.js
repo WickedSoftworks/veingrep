@@ -1,6 +1,6 @@
 import { inject } from "@vercel/analytics";
 import { decode, textOf } from "./decode.js";
-import { files, filters, kept, outputs, patterns } from "./recorded.js";
+import { files, filters, kept, looks, outputs, patterns } from "./recorded.js";
 import sourceUrl from "./source.txt?url";
 
 const root = document.documentElement;
@@ -134,6 +134,7 @@ function shell(name, recordings) {
 }
 shell("pattern", patterns);
 shell("output", outputs);
+shell("look", looks);
 
 // ---- Files ----
 
