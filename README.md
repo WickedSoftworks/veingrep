@@ -37,9 +37,9 @@ file of bash, zsh, fish or PowerShell. Scripts still get the real `grep`, except
 ripgrep's options, not grep's: `-r` means replace, for example. Set `VG_ALIAS_GREP` to `yes` or `no` to
 not be asked.
 
-In bash, zsh and fish, `install.sh` also asks whether `vg` should use `--fancy` or `--icons`
-([below](#nicer-output)). They are left out when another program reads the output. Set `VG_ALIAS_VG` to
-`fancy`, `icons` or `no` to not be asked.
+They also ask whether `vg` should always use `--fancy` or `--icons` ([below](#nicer-output)). In bash,
+zsh and fish that is an alias too. On Windows it is a settings file next to `vg.exe`, which
+`VG_CONFIG_PATH` then names. Set `VG_ALIAS_VG` to `fancy`, `icons` or `no` to not be asked.
 
 ## Usage
 

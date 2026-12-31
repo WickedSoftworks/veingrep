@@ -6,7 +6,41 @@
 #   VG_INSTALL_DIR  folder to put vg.exe in (default: %LOCALAPPDATA%\Programs\vg)
 #   VG_ALIAS_GREP   yes or no: whether `grep` should run vg in this PowerShell
 #                   (default: ask, or no if there is nobody to ask)
+#   VG_ALIAS_VG     fancy, icons or no: which of vg's options for nicer output it
+#                   should use from now on (default: the same)
 #   VG_BASE_URL     where to download from; only for testing this script
+
+# Offers --fancy or --icons for the vg in $Dir. They go in a settings file next
+# to it: an alias cannot have options, and a function changes some arguments.
+function Add-VgLook($Dir) {
+    $ErrorActionPreference = 'Continue'
+    $look = "$env:VG_ALIAS_VG"
+    if ($look -eq 'no') { return }
+    # Older versions do not have them, or do not leave them out for other programs.
+    if ("$('x' | & "$Dir\vg.exe" --no-config --icons x 2>$null)" -ne '1:x') { return }
+    $file = Join-Path (Convert-Path -LiteralPath $Dir) 'vg.conf'
+    $now = if ($env:VG_CONFIG_PATH) { $env:VG_CONFIG_PATH } else { [Environment]::GetEnvironmentVariable('VG_CONFIG_PATH', 'User') }
+    if ($look -notin 'fancy', 'icons') {
+        if ($now -or [Console]::IsInputRedirected) { return }
+        Write-Host "`nvg can print nicer output. With 'fancy', names are colored by file type and"
+        Write-Host "matches are counted. 'icons' also puts an icon before each name. That needs a"
+        Write-Host "Nerd Font: if this is not a small page, choose another: $([char]0xF15B)"
+        # Fails if nobody can answer, as with -NonInteractive.
+        try { $answer = Read-Host 'Should vg use fancy, icons or neither? [f/i/N]' -ErrorAction Stop } catch { return }
+        $look = switch -Regex ($answer) { '^\s*f' { 'fancy' } '^\s*i' { 'icons' } }
+        if (-not $look) { return }
+    }
+    if ($now -and $now -ne $file) {
+        Write-Host "vg reads its settings from $now. To use --$look, add it there on a line of its own."
+        return
+    }
+    $lines = @(Get-Content -LiteralPath $file -ErrorAction Ignore | Where-Object { $_.Trim() -notin '--fancy', '--icons' }) + "--$look"
+    # Not with Set-Content, which can add a mark that vg would read as text.
+    try { [IO.File]::WriteAllLines($file, [string[]]$lines) } catch { Write-Host "Cannot write to $file."; return }
+    [Environment]::SetEnvironmentVariable('VG_CONFIG_PATH', $file, 'User')
+    $env:VG_CONFIG_PATH = $file
+    Write-Host "vg now uses --$look in every terminal. To undo that, delete that line from $file"
+}
 
 # Offers `grep` as another name for vg, in this PowerShell's profile.
 function Add-VgAlias($File = $PROFILE.CurrentUserAllHosts) {
@@ -110,6 +144,7 @@ function Install-Vg {
         Write-Host 'Added that folder to your PATH. New terminal windows will find vg.'
     }
     if (($env:PATH -split ';') -notcontains $dir) { $env:PATH = "$dir;$env:PATH" }
+    Add-VgLook $dir
     Add-VgAlias
 }
 

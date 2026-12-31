@@ -39,9 +39,9 @@ find_startup_file() {
     esac
 }
 
-# Set $old to the line for the vg at $1 that an earlier install added, marked $2.
+# Set $old to the alias $1 for the vg at $2 that an earlier install added.
 find_old_line() {
-    old=$(grep -F "\"$1\"" "$file" 2> /dev/null | grep -F "$2" | tail -n 1) || true
+    old=$(grep -F "\"$2\"" "$file" 2> /dev/null | grep -F "# $1, from vg's install.sh" | tail -n 1) || true
 }
 
 # Read $answer from the terminal, as standard input is this script. Fails if
@@ -52,44 +52,32 @@ ask() {
     read -r answer < /dev/tty
 }
 
-# Add the line $1, marked $2, to the startup file. $3 is what it does.
-add_line() {
-    if mkdir -p "$(dirname "$file")" && { [ -z "$(tail -c 1 "$file" 2> /dev/null)" ] || echo >> "$file"; } && printf '%s\n' "$1 $2" >> "$file"; then
-        echo "In new terminals, $3."
-        echo "To undo that, delete the line ending with \"$2\" from $file"
+# Make $1 an alias of the vg at $2, with the option $3 if there is one. It turns
+# itself off if vg is deleted.
+add_alias() {
+    command="\"$2\"${3:+ $3}"
+    case $file in
+        *.fish) line="if status is-interactive; and test -x \"$2\"; alias $1 '$command'; end" ;;
+        *) line="if [ -x \"$2\" ]; then alias $1='$command'; fi" ;;
+    esac
+    line="$line # $1, from vg's install.sh"
+    if [ "$old" = "$line" ]; then return 0; fi
+    if mkdir -p "$(dirname "$file")" && { [ -z "$(tail -c 1 "$file" 2> /dev/null)" ] || echo >> "$file"; } && printf '%s\n' "$line" >> "$file"; then
+        echo "In new terminals, '$1' runs 'vg${3:+ $3}'."
+        echo "To undo that, delete the line ending with \"# $1, from vg's install.sh\" from $file"
     else
         echo "Cannot write to $file. The line to add is:"
-        echo "  $1 $2"
+        echo "  $line"
     fi
-}
-
-# Offer `grep` as another name for the vg at $1.
-offer_grep() {
-    [ "${VG_ALIAS_GREP:-}" != no ] || return 0
-    mark="# grep, from vg's install.sh"
-    find_old_line "$1" "$mark"
-    if [ -n "$old" ]; then return 0; fi
-    if [ "${VG_ALIAS_GREP:-}" != yes ]; then
-        ask "vg can also run when you type 'grep'. It takes ripgrep's options, not grep's:
-it searches folders without -r, and -r means replace. Scripts still get the
-real grep, and so do you with 'command grep'." "Run vg when you type 'grep'? [y/N]" || return 0
-        case $answer in [Yy]*) ;; *) return 0 ;; esac
-    fi
-    # The alias turns itself off if vg is deleted.
-    case $file in
-        *.fish) line="if status is-interactive; and test -x \"$1\"; alias grep '\"$1\"'; end" ;;
-        *) line="if [ -x \"$1\" ]; then alias grep='\"$1\"'; fi" ;;
-    esac
-    add_line "$line" "$mark" "'grep' runs vg"
 }
 
 # Offer to run the vg at $1 with --fancy or --icons.
 offer_look() {
     look=${VG_ALIAS_VG:-}
-    # Older versions do not have them.
-    if [ "$look" = no ] || ! "$1" --icons --version > /dev/null 2>&1; then return 0; fi
-    mark="# vg, from vg's install.sh"
-    find_old_line "$1" "$mark"
+    if [ "$look" = no ]; then return 0; fi
+    # Older versions do not have them, or do not leave them out for other programs.
+    if [ "$(echo x | "$1" --no-config --icons x 2> /dev/null)" != 1:x ]; then return 0; fi
+    find_old_line vg "$1"
     if [ "$look" != fancy ] && [ "$look" != icons ]; then
         if [ -n "$old" ]; then return 0; fi
         ask "vg can print nicer output. With 'fancy', names are colored by file type and
@@ -97,12 +85,21 @@ matches are counted. 'icons' also puts an icon before each name. That needs a
 Nerd Font: if this is not a small page, choose another: $(printf '\357\205\233')" "Use fancy, icons or neither when you type 'vg'? [f/i/N]" || return 0
         case $answer in [Ff]*) look=fancy ;; [Ii]*) look=icons ;; *) return 0 ;; esac
     fi
-    # Not an alias, as other programs should not get icons in the names of files.
-    case $file in
-        *.fish) line="if status is-interactive; and test -x \"$1\"; function vg; if isatty stdout; \"$1\" --$look \$argv; else; \"$1\" \$argv; end; end; end" ;;
-        *) line="if [ -x \"$1\" ]; then vg() { if [ -t 1 ]; then \"$1\" --$look \"\$@\"; else \"$1\" \"\$@\"; fi; }; fi" ;;
-    esac
-    if [ "$old" != "$line $mark" ]; then add_line "$line" "$mark" "'vg' runs 'vg --$look', except when another program reads the output"; fi
+    add_alias vg "$1" "--$look"
+}
+
+# Offer `grep` as another name for the vg at $1.
+offer_grep() {
+    if [ "${VG_ALIAS_GREP:-}" = no ]; then return 0; fi
+    find_old_line grep "$1"
+    if [ "${VG_ALIAS_GREP:-}" != yes ]; then
+        if [ -n "$old" ]; then return 0; fi
+        ask "vg can also run when you type 'grep'. It takes ripgrep's options, not grep's:
+it searches folders without -r, and -r means replace. Scripts still get the
+real grep, and so do you with 'command grep'." "Run vg when you type 'grep'? [y/N]" || return 0
+        case $answer in [Yy]*) ;; *) return 0 ;; esac
+    fi
+    add_alias grep "$1"
 }
 
 # Everything is in a function, so a download that is cut off runs nothing.
