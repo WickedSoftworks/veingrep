@@ -316,8 +316,14 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
     }
     if mixed { for f in sort_files(move flat, opts.sort, opts.sort_reverse) { add_file(mut tasks, f, named.contains(f)) } }
 
-    let colors: bool = tty && std.sys.Env.var_non_empty("NO_COLOR").is_none() && (std.sys.Env.var_non_empty("TERM") ?? (if std.os.windows() { "xterm" } else { "dumb" })) != "dumb"
+    // A classic Windows console shows color codes as text until it is told not to.
+    let understood: bool = opts.color == .Never || std.sys.enable_vt_if_console(1)
+    let colors: bool = tty && understood && std.sys.Env.var_non_empty("NO_COLOR").is_none() && (std.sys.Env.var_non_empty("TERM") ?? (if std.os.windows() { "xterm" } else { "dumb" })) != "dumb"
     let place = Setting { tty, colors, link: link_of(opts, cwd), one_file, only_stdin: paths.len() == 1 && paths[0] == "-", threads }
+    if std.os.windows() && std.sys.win_is_batch_extension(opts.pre) {
+        // Found here once, so that `cmd.exe` does not look in the current folder.
+        opts.pre = std.sys.which(opts.pre, .AllowScripts) ?? { fail UsageError { message: "${opts.pre}: could not find executable in PATH" } }
+    }
     let job: Job = job_of(opts, patterns, place)?
     if implicit { job.m.print.strip = true }
     if opts.debug {
@@ -355,7 +361,10 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
             listed += seen
         } else if t.files.is_empty() { search_stdin(job, mut all)? } else if t.large is .Some(size) {
             let r = try { search_named(job, t.files[0], size, mut all)? }
-            if r is .Err(e) { job.complain(mut all, "${t.files[0]}: ${why(e)}") }
+            if r is .Err(e) {
+                if e.kind == .BrokenPipe { fail e }
+                job.complain(mut all, "${t.files[0]}: ${why(e)}")
+            }
         } else { search_files(job, t.files, t.explicit, mut all)? }
     }
     if implicit && (tasks.is_empty() || (tasks[0].folder.is_some() && listed == 0)) {
@@ -370,11 +379,10 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
 }
 
 /// Whether something may come in on standard input: a file, a pipe or a
-/// socket, but not a terminal or `/dev/null`.
+/// socket, but not a terminal, `/dev/null` or `NUL`.
 priv fn stdin_has_data() -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if std.sys.Stdio.is_tty(0) { return false }
     let st: std.sys.Stat = std.sys.Stdio.stdin_stat() ?? { return false }
-    if std.os.windows() { return st.kind != .Dir }
     let kind: u16 = st.mode & 0xF000u16
     kind == 0x8000 || kind == 0x1000 || kind == 0xC000
 }
@@ -415,7 +423,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdi
             0
         } catch {
             UsageError { message } => { std.sys.Stdio.eprintln("vg: $message"); 2 },
-            std.sys.IoError { .. } => 2,
+            // Whoever read the output has seen enough, like `head`.
+            std.sys.IoError { kind, .. } => if kind == .BrokenPipe { 0 } else { 2 },
         }
     }
 }
@@ -465,6 +474,11 @@ test "binary files are skipped, other encodings are not" {
     let out = std.bytes.Bytes.new()
     assert !search_text(job.m, mut t, b"foo\0", "f", false, mut out).found
     assert search_text(job.m, mut t, b"caf\xE9 foo", "f", false, mut out).found
+}
+
+test "batch files get any file name as it is" {
+    assert batch("C:\\my tools\\pre.cmd", "a/100% & b.txt").raw_win_args
+        == .Some("/d /e:ON /v:OFF /s /c \"\"C:\\my tools\\pre.cmd\" \"a\\100%%cd:~,% & b.txt\"\"")
 }
 
 test "context" {
