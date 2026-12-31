@@ -58,7 +58,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          # Its compiler is newer than that of macos-15, where `check` tries the builds.
+          - runner: macos-26
             platforms: macos-arm64 macos-x86_64
           - runner: ubuntu-24.04
             platforms: linux-x86_64 linux-x86_64-musl
@@ -117,12 +118,12 @@ jobs:
         include:
           - platform: macos-arm64
             runner: macos-15
-            built_on: macos-15
+            built_on: macos-26
             rg: ripgrep-15.2.0-aarch64-apple-darwin
             rg_sha256: 3750b2e93f37e0c692657da574d7019a101c0084da05a790c83fd335bad973e4
           - platform: macos-x86_64
             runner: macos-15-intel
-            built_on: macos-15
+            built_on: macos-26
             rg: ripgrep-15.2.0-x86_64-apple-darwin
             rg_sha256: af7825fcc69a2afc7a7aea55fc9af90e26421d8f20fe59df32e233c0b8a231c1
           - platform: linux-x86_64
