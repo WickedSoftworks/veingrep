@@ -69,6 +69,9 @@ pub struct Syntax {
     /// Keep track of groups, for replacements.
     pub captures: bool = false,
     pub dialect: Dialect = .Rust,
+    /// How large a compiled pattern and its table of states may get.
+    pub max_insts: u64 = 1000000,
+    pub max_states: u64 = 4096,
 }
 
 @derive(Copy, Eq)

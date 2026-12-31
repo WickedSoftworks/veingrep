@@ -1,0 +1,378 @@
+namespace veingrep
+
+// Finding the files to search.
+
+/// Threads that open files or list folders at once on macOS. More of them
+/// only slow each other down inside the kernel: on an M5 Pro, 5 or 6 were
+/// fastest and 18 were no faster than 2.
+const MAC_READERS: u64 = 5
+
+/// Which files to take. Read-only, shared by all workers.
+pub struct Walk {
+    /// `--glob` rules. They go before anything else.
+    pub globs: Vec<IgnoreRule> = [],
+    pub types: Option<TypeFilter> = .None,
+    /// Rules for all repositories, and those of each `--ignore-file`.
+    pub global: Vec<IgnoreRule> = [],
+    pub files: Vec<Vec<IgnoreRule>> = [],
+    /// Which kinds of ignore file count.
+    pub kinds: [bool; 4] = [true, true, true, true],
+    pub parents: bool = true,
+    /// `.gitignore` only counts inside a repository.
+    pub needs_git: bool = true,
+    /// Ignore files do not care about upper and lower case.
+    pub fold: bool = false,
+    pub hidden: bool = false,
+    pub follow: bool = false,
+    pub one_file_system: bool = false,
+    pub max_depth: Option<u64> = .None,
+    pub max_filesize: Option<u64> = .None,
+    /// Say why each file was left out.
+    pub debug: bool = false,
+    pub threads: u64 = 1,
+    pub cwd: str = "",
+}
+
+/// `Walk` rules made ready for one starting point.
+priv struct Rules {
+    globs: Option<IgnoreSet>,
+    /// Files that no glob names are left out.
+    picky: bool,
+    global: Option<IgnoreSet>,
+    files: Vec<IgnoreSet>,
+    dev: u64,
+}
+
+/// A folder that was entered, for finding symlinks that lead back to it.
+priv struct Step { dev: u64, inode: u64, path: str, parent: Option<u64> }
+
+/// A directory waiting to be listed.
+priv struct Dir {
+    path: str,
+    /// Innermost ignore sets above this directory.
+    above: Chains,
+    in_repo: bool,
+    /// Where it is among the steps, when symlinks are followed.
+    step: Option<u64>,
+}
+
+priv struct Listing {
+    files: Vec<str>,
+    dirs: Vec<(str, u64, u64)>,
+    /// This directory's own rules.
+    own: Vec<(u64, IgnoreSet)>,
+    above: Chains,
+    in_repo: bool,
+    errors: Vec<str>,
+    notes: Vec<str>,
+}
+
+/// Why a file is left out.
+@derive(Copy, Eq)
+priv enum Skip { No, Glob, Ignored, Type, Hidden, Size }
+
+/// `path` with `/` between folders, which the ignore rules expect. Windows
+/// accepts it as well as `\`; elsewhere `\` can be part of a name.
+pub fn slashes(path: str) -> str {
+    if std.os.windows() { std.text.replace(path, "\\", "/") } else { path.clone() }
+}
+
+pub fn why(e: std.sys.IoError) -> str { reason(e.kind) }
+
+priv fn reason(kind: std.sys.IoKind) -> str {
+    let code: i32 = match kind {
+        .NotFound => 2, .Denied => 13, .NotPermitted => 1, .Exists => 17, .NotDir => 20, .IsDir => 21, .Invalid => 22,
+        .Other { code } => code,
+        _ => 0,
+    }
+    if code == 0 { kind.message() } else { "${kind.message()} (os error $code)" }
+}
+
+priv fn Walk.verdict(w: Walk, r: Rules, l: Listing, sets: [IgnoreSet], path: str, name: str, is_dir: bool) -> Skip {
+    let bytes: [u8] = std.bytes.of_str(path)
+    let last: [u8] = std.bytes.of_str(name)
+    if r.globs is .Some(set) {
+        if verdict(set, bytes, last, is_dir) is .Some(named) { return if named { .No } else { .Glob } }
+        if r.picky && !is_dir { return .Glob }
+    }
+    let said: Option<bool> = ignored_by(l.own, sets, l.above, bytes, last, is_dir)
+    if said.is_none() && l.in_repo { if r.global is .Some(set) { said = verdict(set, bytes, last, is_dir) } }
+    let i: u64 = r.files.len()
+    while said.is_none() && i > 0 { i -= 1; said = verdict(r.files[i], bytes, last, is_dir) }
+    if said == .Some(true) { return .Ignored }
+    // What a rule asks for is taken even if it is hidden.
+    let wanted: bool = said.is_some()
+    if !is_dir { if w.types is .Some(types) { if types.verdict(name) is .Some(out) { if out { return .Type }; wanted = true } } }
+    if !wanted && !w.hidden && last[0] == '.' { .Hidden } else { .No }
+}
+
+/// What is at `path`, behind any symlinks.
+pub fn stat_of(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+/// List one directory, dropping what is not to be searched.
+priv fn list(w: Walk, r: Rules, dir: Dir, sets: [IgnoreSet], steps: [Step]) -> Listing needs { std.sys.Fs, std.os.Libc } {
+    let l = Listing { files: [], dirs: [], own: [], above: dir.above, in_repo: dir.in_repo, errors: [], notes: [] }
+    let entries: Vec<std.sys.DirEntry> = try { std.os.list_dir(dir.path)? } catch {
+        std.os.Errno { code } => { l.errors.push("${dir.path}: ${reason(std.sys.io_of(code, "").kind)}"); return l }
+    }
+    let base: str = if dir.path.ends_with("/") { dir.path.clone() } else { "${dir.path}/" }
+    let has: [bool; 3] = [false, false, false]
+    for e in entries {
+        if !e.name.starts_with(".") { continue }
+        for k in 0..3 { if w.kinds[k] && e.name == KINDS[k] { has[k] = true } }
+        if e.name == ".git" {
+            // A repository inside another one does not use the outer rules.
+            l.in_repo = true
+            l.above.heads[2] = .None
+            l.above.heads[3] = .None
+            if w.kinds[3] {
+                let rules: Vec<IgnoreRule> = load_ignore("${git_folder("$base.git")}/info/exclude", w.fold)
+                if !rules.is_empty() { l.own.push((3, IgnoreSet { rules, skip: base.len(), prefix: [], parent: .None })) }
+            }
+        }
+    }
+    for k in 0..3 {
+        if !has[k] || (k == 2 && !l.in_repo) { continue }
+        l.own.push((k, IgnoreSet { rules: load_ignore("$base${KINDS[k]}", w.fold), skip: base.len(), prefix: [], parent: l.above.heads[k] }))
+    }
+    for e in entries {
+        let kind: std.sys.FileKind = e.kind
+        let is_link: bool = kind == .Symlink
+        if is_link && !w.follow { continue }
+        let path: str = "$base${e.name}"
+        let dev: u64 = 0
+        let inode: u64 = 0
+        if is_link || (kind == .Dir && (w.follow || w.one_file_system)) || (kind == .File && w.max_filesize.is_some()) {
+            let stat: std.sys.Stat = try { stat_of(path)? } catch {
+                std.sys.IoError { kind, .. } => { l.errors.push("$path: ${reason(kind)}"); continue }
+            }
+            kind = stat.kind
+            dev = stat.dev
+            inode = stat.inode
+            if kind == .File { if w.max_filesize is .Some(most) { if stat.len > most { l.note(w, path, .Size); continue } } }
+        }
+        let is_dir: bool = kind == .Dir
+        if !is_dir && kind != .File { continue }
+        let skip: Skip = w.verdict(r, l, sets, path, e.name, is_dir)
+        if skip != .No { l.note(w, path, skip); continue }
+        if !is_dir { l.files.push(path); continue }
+        if w.one_file_system && dev != r.dev { continue }
+        if is_link {
+            let at: Option<u64> = dir.step
+            let back: Option<str> = .None
+            while at is .Some(i) {
+                if steps[i].inode == inode && steps[i].dev == dev { back = .Some(steps[i].path.clone()); break }
+                at = steps[i].parent
+            }
+            if back is .Some(ancestor) { l.errors.push("File system loop found: $path points to an ancestor $ancestor"); continue }
+        }
+        l.dirs.push((path, dev, inode))
+    }
+    l
+}
+
+priv fn Listing.note(mut l: Listing, w: Walk, path: str, skip: Skip) {
+    if !w.debug { return }
+    l.notes.push("ignoring $path: ${match skip { .Glob => "a --glob", .Ignored => "an ignore file", .Type => "its type", .Hidden => "it is hidden", _ => "its size" }}")
+}
+
+/// Where Git keeps its files: `.git`, or what it points to in a worktree.
+priv fn git_folder(path: str) -> str needs { std.sys.Fs } {
+    let text: str = try { std.text.from_utf8(std.sys.Fs.read(path)?)? } catch {
+        std.sys.IoError { .. } => return path.clone(),
+        std.Malformed { .. } => return path.clone(),
+    }
+    if !text.starts_with("gitdir: ") { return path.clone() }
+    let up: str = path[..path.len() - 4].clone()
+    let dir: str = text[8..].trim().clone()
+    let full: str = if std.path.is_abs(dir) { dir } else { std.path.join(up, dir) }
+    let common: str = try { std.text.from_utf8(std.sys.Fs.read("$full/commondir")?)?.trim().clone() } catch {
+        std.sys.IoError { .. } => return full,
+        std.Malformed { .. } => return full,
+    }
+    if std.path.is_abs(common) { common } else { std.path.join(full, common) }
+}
+
+/// Ignore sets that apply to `root` from the folders above it, and whether
+/// one of those is a repository.
+priv fn sets_above(w: Walk, root: str, mut steps: Vec<Step>) -> (Vec<IgnoreSet>, Chains, bool) needs { std.sys.Fs } {
+    let chains = Chains { heads: [.None, .None, .None, .None] }
+    let sets: Vec<IgnoreSet> = []
+    if w.cwd.is_empty() || (!w.parents && !w.follow) { return (sets, chains, false) }
+    let full: str = slashes(std.path.normalize(if std.path.is_abs(root) { root.clone() } else { std.path.join(w.cwd, root) }))
+    // The folders above `full`, innermost first.
+    let chain: Vec<str> = []
+    let at: str = full.clone()
+    while true {
+        let up: str = try { slashes(std.path.parent(at)?) } catch { std.NotFound => break }
+        if up == at || up.is_empty() { break }
+        chain.push(up.clone())
+        at = up
+    }
+    // Rules of a repository count from its own folder down.
+    let repo: Option<u64> = .None
+    if w.parents { for i in 0..chain.len() { if std.sys.Fs.exists(std.path.join(chain[i], ".git")) ?? false { repo = .Some(i); break } } }
+    let skip: u64 = if root.ends_with("/") { root.len() } else { root.len() + 1 }
+    let i: u64 = chain.len()
+    while i > 0 {
+        i -= 1
+        let dir: str = chain[i].clone()
+        if w.follow {
+            let id: Option<std.sys.Stat> = try { .Some(stat_of(dir)?) } catch { std.sys.IoError { .. } => .None }
+            if id is .Some(st) { steps.push(Step { dev: st.dev, inode: st.inode, path: dir.clone(), parent: if steps.is_empty() { .None } else { .Some(steps.len() - 1) } }) }
+        }
+        if !w.parents { continue }
+        let slash: str = if dir.ends_with("/") { "" } else { "/" }
+        let inside: bool = if repo is .Some(top) { i <= top } else { !w.needs_git }
+        for k in 0..4 {
+            if !w.kinds[k] || (k >= 2 && !inside) || (k == 3 && repo != .Some(i)) { continue }
+            let file: str = if k == 3 { "${git_folder("$dir$slash.git")}/info/exclude" } else { "$dir$slash${KINDS[k]}" }
+            let rules: Vec<IgnoreRule> = load_ignore(file, w.fold)
+            if rules.is_empty() { continue }
+            let prefix: Vec<u8> = std.bytes.of_str("${full[dir.len() + slash.len()..]}/")
+            sets.push(IgnoreSet { rules, skip, prefix, parent: chains.heads[k] })
+            chains.heads[k] = .Some(sets.len() - 1)
+        }
+    }
+    (sets, chains, repo.is_some())
+}
+
+/// Every file to search under the folder `root`, in a repeatable order.
+/// Each round lists one level of the tree in parallel.
+pub fn collect(w: Walk, root: str, mut errors: Vec<str>, mut notes: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let files: Vec<str> = []
+    if w.max_depth == .Some(0) { return files }
+    let steps: Vec<Step> = []
+    let (sets, above, repo) = sets_above(w, root, mut steps)
+    // Globs and the like are about paths from the current folder.
+    let skip: u64 = if root == "." || root.starts_with("./") { 2 }
+        else if std.path.is_abs(root) && !w.cwd.is_empty() && root.starts_with(w.cwd) && (root.len() == w.cwd.len() || root.byte(w.cwd.len()) == '/') { w.cwd.len() + 1 }
+        else { 0 }
+    let r = Rules { globs: .None, picky: false, global: .None, files: [], dev: 0 }
+    if !w.globs.is_empty() {
+        for g in w.globs { if !g.negated { r.picky = true } }
+        r.globs = .Some(IgnoreSet { rules: w.globs.clone(), skip, prefix: [], parent: .None })
+    }
+    if !w.global.is_empty() { r.global = .Some(IgnoreSet { rules: w.global.clone(), skip, prefix: [], parent: .None }) }
+    for f in w.files { r.files.push(IgnoreSet { rules: f.clone(), skip, prefix: [], parent: .None }) }
+    let start: Option<u64> = .None
+    if w.follow || w.one_file_system {
+        let id: Option<std.sys.Stat> = try { .Some(stat_of(root)?) } catch { std.sys.IoError { .. } => .None }
+        if id is .Some(st) {
+            r.dev = st.dev
+            steps.push(Step { dev: st.dev, inode: st.inode, path: root.clone(), parent: if steps.is_empty() { .None } else { .Some(steps.len() - 1) } })
+            start = .Some(steps.len() - 1)
+        }
+    }
+    let level: Vec<Dir> = [Dir { path: root.clone(), above, in_repo: repo || !w.needs_git, step: start }]
+    let depth: u64 = 1
+    let readers: u64 = reader_count(w.threads)
+    while !level.is_empty() {
+        let listed: Vec<Listing> = std.tasks.for_n_bounded(level.len(), readers, |i: u64| -> Listing { list(w, r, level[i], sets, steps) })
+        let next: Vec<Dir> = []
+        let i: u64 = 0
+        let deeper: bool = w.max_depth.is_none() || depth < (w.max_depth ?? 0)
+        for l in move listed {
+            let parent: Option<u64> = level[i].step
+            i += 1
+            let Listing { files: found, dirs, own, above: chains, in_repo, errors: bad, notes: said } = move l
+            for e in move bad { errors.push(move e) }
+            for n in move said { notes.push(move n) }
+            for (k, set) in move own { sets.push(move set); chains.heads[k] = .Some(sets.len() - 1) }
+            for f in move found { files.push(move f) }
+            if !deeper { continue }
+            for (path, dev, inode) in move dirs {
+                let step: Option<u64> = .None
+                if w.follow { steps.push(Step { dev, inode, path: path.clone(), parent }); step = .Some(steps.len() - 1) }
+                next.push(Dir { path: move path, above: chains, in_repo, step })
+            }
+        }
+        level = next
+        depth += 1
+    }
+    files
+}
+
+pub fn reader_count(threads: u64) -> u64 { if std.os.macos() { std.num.min(threads, MAC_READERS) } else { threads } }
+
+/// Compare paths folder by folder: what is in `a` comes before `a.txt`.
+pub fn path_order(a: str, b: str) -> std.Ordering {
+    let n: u64 = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let x: u8 = a.byte(i)
+        let y: u8 = b.byte(i)
+        if x == y { continue }
+        if x == '/' { return .Less }
+        if y == '/' { return .Greater }
+        return x.cmp(y)
+    }
+    a.len().cmp(b.len())
+}
+
+/// Put `files` in the order that `--sort` asks for.
+pub fn sort_files(move files: Vec<str>, key: SortKey, reverse: bool) -> Vec<str> needs { std.os.Libc } {
+    if key == .None { return files }
+    let keyed: Vec<(Option<(i64, i64)>, str)> = []
+    for f in move files {
+        let time: Option<(i64, i64)> = .None
+        if key != .Path {
+            time = try {
+                let st: std.sys.CStat = std.os.stat_bytes(std.bytes.of_str(f))?
+                let t: Option<std.os.Timespec> = match key { .Modified => .Some(std.sys.stat_mtime(st)), .Accessed => .Some(std.sys.stat_atime(st)), _ => std.sys.stat_birth(st) }
+                if t is .Some(at) { .Some((at.sec, at.nsec)) } else { .None }
+            } catch { std.os.Errno { .. } => .None }
+        }
+        keyed.push((time, move f))
+    }
+    keyed.sort_by { (a: (Option<(i64, i64)>, str), b: (Option<(i64, i64)>, str)) -> std.Ordering =>
+        // Files without a time come last either way.
+        if a.0.is_some() != b.0.is_some() { return if a.0.is_some() { .Less } else { .Greater } }
+        let order: std.Ordering = if key == .Path { path_order(a.1, b.1) } else {
+            let x: (i64, i64) = a.0 ?? (0, 0)
+            let y: (i64, i64) = b.0 ?? (0, 0)
+            if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) }
+        }
+        if !reverse { order } else { match order { .Less => .Greater, .Greater => .Less, _ => order } }
+    }
+    let out: Vec<str> = []
+    for (_, f) in move keyed { out.push(move f) }
+    out
+}
+
+test "paths sort folder by folder" {
+    assert path_order("a/z", "a.txt") == .Less
+    assert path_order("a", "a/b") == .Less
+    assert path_order("b", "a/b") == .Greater
+}
+
+test "walking a tree" {
+    provide { std.sys.Env = std.sys.SystemEnv, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: std.test.TempDir = std.test.TempDir.new()?
+        defer { let _ = try std.test.TempDir.close(move dir); () }
+        let root: str = dir.path().clone()
+        let put = [(".git/info/exclude", "*.ex\n"), (".gitignore", "*.log\n!keep.log\n"), (".ignore", "!b.log\n"), ("a.txt", ""), ("a.log", ""), ("b.log", ""),
+            ("keep.log", ""), ("x.ex", ""), (".hidden", ""), ("sub/.gitignore", "/only.txt\n"), ("sub/only.txt", ""), ("sub/deep/only.txt", ""), ("sub/c.rs", ""),
+            ("inner/.git/HEAD", ""), ("inner/d.log", "")]
+        for (name, text) in put {
+            let path: str = "$root/$name"
+            std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+            std.sys.Fs.write(path, std.bytes.of_str(text))?
+        }
+        let names = "a.txt b.log inner/d.log keep.log sub/c.rs sub/deep/only.txt"
+        assert walked(Walk { threads: 2 }, root) == names
+        assert walked(Walk { max_depth: .Some(1) }, root) == "a.txt b.log keep.log"
+        assert walked(Walk { globs: [IgnoreRule { segs: [b"*.rs".to_vec()], negated: false, dir_only: false, anchored: false }] }, root) == "sub/c.rs"
+        assert walked(Walk { types: TypeFilter.of([TypeChange { action: .Select, text: "rust" }])? }, root) == "sub/c.rs"
+    }
+}
+
+priv fn walked(w: Walk, root: str) -> str needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let errors: Vec<str> = []
+    let notes: Vec<str> = []
+    let files: Vec<str> = sort_files(collect(w, root, mut errors, mut notes), .Path, false)
+    let out: str = ""
+    for f in files { if !out.is_empty() { out.push(" ") }; out.push(f[root.len() + 1..]) }
+    out
+}

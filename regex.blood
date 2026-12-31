@@ -15,7 +15,6 @@ namespace veingrep
 const INVALID: u32 = 0x110001
 /// `Regex.eol` when lines mean nothing to the pattern.
 const NO_EOL: u32 = 0x110002
-const MAX_INSTS: u64 = 1000000
 
 @derive(Copy)
 pub enum Inst {
@@ -64,6 +63,8 @@ pub struct Regex {
     pub filter: Option<Filter>,
     pub groups: u32,
     pub names: Vec<(str, u32)>,
+    /// States to remember at most.
+    max_states: u64,
 }
 
 /// Compile `patterns`; a match of any of them counts, earlier ones first.
@@ -90,11 +91,11 @@ pub fn compile(patterns: [str], s: Syntax) -> Regex fails { BadPattern } {
     let re = Regex {
         insts: [.Match], start: 0, back: [.Match], back_start: 0, sets: [], eol: if multiline { NO_EOL } else { eol }, multiline,
         bytes: has_bytes(root), facts: 0, words: [], needle, literal: whole, width: fixed_width(root), filter: .None,
-        groups: parser.groups, names: parser.names.clone(),
+        groups: parser.groups, names: parser.names.clone(), max_states: s.max_states,
     }
-    let code = Code { insts: [.Match], sets: [], bytes: re.bytes, back: false, captures: s.captures }
+    let code = Code { insts: [.Match], sets: [], bytes: re.bytes, back: false, captures: s.captures, limit: s.max_insts }
     re.start = emit(mut code, root, 0)?
-    let back = Code { insts: [.Match], sets: code.sets.clone(), bytes: re.bytes, back: true, captures: false }
+    let back = Code { insts: [.Match], sets: code.sets.clone(), bytes: re.bytes, back: true, captures: false, limit: s.max_insts }
     re.back_start = emit(mut back, root, 0)?
     re.insts = code.insts.clone()
     re.back = back.insts.clone()
@@ -216,10 +217,11 @@ priv struct Code {
     /// Write the pattern from right to left.
     back: bool,
     captures: bool,
+    limit: u64,
 }
 
 priv fn push_inst(mut re: Code, inst: Inst) -> u32 fails { BadPattern } {
-    if re.insts.len() >= MAX_INSTS { fail BadPattern { why: "the pattern is too large" } }
+    if re.insts.len() >= re.limit { fail BadPattern { why: "the pattern is too large" } }
     re.insts.push(inst)
     (re.insts.len() - 1).to_u32()
 }
@@ -452,12 +454,15 @@ const NL: u32 = 2
 const CR: u32 = 4
 const WORD: u32 = 8
 const ASCII_WORD: u32 = 16
+/// Not UTF-8.
+const BROKEN: u32 = 32
 
 priv fn facts_for(look: Look, mask: u32) -> u32 {
     match look {
         .LineStart | .LineEnd => EDGE | NL,
         .CrlfStart | .CrlfEnd => EDGE | NL | CR,
         .TextStart | .TextEnd => EDGE,
+        .NotBoundary | .HalfStart | .HalfEnd if mask == WORD => WORD | BROKEN,
         _ => mask,
     }
 }
@@ -469,6 +474,7 @@ priv fn facts_of(re: Regex, c: u32) -> u32 {
     if c == 13 { return CR }
     if c == re.eol { return EDGE }
     if c < 128 { return if c == '_' || std.text.is_ascii_alpha(c.to_u8()) || (c >= '0' && c <= '9') { WORD | ASCII_WORD } else { 0 } }
+    if c == INVALID { return BROKEN }
     if re.facts & WORD != 0 && c < END && has(re.words, c) { WORD } else { 0 }
 }
 
@@ -484,11 +490,12 @@ priv fn holds(look: Look, mask: u32, left: u32, right: u32) -> bool {
         .TextStart => left & EDGE != 0,
         .TextEnd => right & EDGE != 0,
         .Boundary => before != after,
-        .NotBoundary => before == after,
+        // Next to a broken character, only a word character says anything.
+        .NotBoundary => before == after && (mask != WORD || (left | right) & BROKEN == 0),
         .WordStart => !before && after,
         .WordEnd => before && !after,
-        .HalfStart => !before,
-        .HalfEnd => !after,
+        .HalfStart => !before && (mask != WORD || left & BROKEN == 0),
+        .HalfEnd => !after && (mask != WORD || right & BROKEN == 0),
     }
 }
 
@@ -503,7 +510,6 @@ const ENDS: u32 = 1
 const DEAD: u32 = 2
 /// One table row per state, one entry per byte value.
 const ROW: u64 = 256
-const MAX_STATES: u64 = 4096
 /// Stands in a state for "a match may also begin here".
 const RESTART: u32 = 0xFFFFFFFF
 
@@ -529,7 +535,7 @@ pub struct Dfa {
     first: u32,
     /// For `End` and `Start`: the first state for each set of facts about
     /// what is already behind.
-    firsts: [u32; 32],
+    firsts: [u32; 64],
     // Scratch space for `step`.
     mark: Vec<u32>,
     round: u32,
@@ -540,7 +546,7 @@ pub fn Dfa.new(re: Regex) -> Dfa { Dfa.aim(re, .Lines) }
 
 priv fn Dfa.aim(re: Regex, goal: Goal) -> Dfa {
     let d = Dfa {
-        goal, table: [], states: [], ids: Map.new(), wide: Map.new(), first: 0, firsts: [0u32; 32],
+        goal, table: [], states: [], ids: Map.new(), wide: Map.new(), first: 0, firsts: [0u32; 64],
         mark: Vec.filled<u32>(std.num.max(re.insts.len(), re.back.len()) * 2, 0), round: 0, stack: [],
     }
     reset(mut d, re)
@@ -552,7 +558,7 @@ priv fn reset(mut d: Dfa, re: Regex) {
     d.states.clear()
     d.ids.clear()
     d.wide.clear()
-    d.firsts = [0u32; 32]
+    d.firsts = [0u32; 64]
     for _ in 0..ROW { d.table.push(UNKNOWN) }
     d.states.push([])
     if d.goal == .Lines { d.first = state_id(mut d, [re.start, EDGE & re.facts]) }
@@ -645,7 +651,7 @@ pub fn Dfa.scan(mut d: Dfa, re: Regex, data: [u8], from: u64, to: u64) -> Option
             continue
         }
         if next == MATCHED { return .Some(at) }
-        if d.states.len() > MAX_STATES {
+        if d.states.len() > re.max_states {
             // Start the table again, keeping only the current state.
             let key: Vec<u32> = d.states[row.to_u64() / ROW].clone()
             reset(mut d, re)
@@ -707,7 +713,7 @@ pub fn Dfa.matching_lines(mut d: Dfa, re: Regex, data: [u8]) -> Vec<(u64, u64)> 
             a3 += 1
             continue
         }
-        if d.states.len() > MAX_STATES {
+        if d.states.len() > re.max_states {
             let keys: Vec<Vec<u32>> = [d.key(r0), d.key(r1), d.key(r2), d.key(r3)]
             reset(mut d, re)
             r0 = state_id(mut d, keys[0].clone())
@@ -788,7 +794,7 @@ priv fn Dfa.finish(mut d: Dfa, re: Regex, data: [u8], floor: u64, from: u64, to:
             at += 1
             continue
         }
-        if d.states.len() > MAX_STATES {
+        if d.states.len() > re.max_states {
             let key: Vec<u32> = d.key(row)
             reset(mut d, re)
             row = state_id(mut d, key)
@@ -820,8 +826,12 @@ priv fn wide_step(mut d: Dfa, re: Regex, row: u32, c: u32) -> u32 {
 
 /// Decode one scalar; a malformed byte comes back as `INVALID`, width 1.
 priv fn decode(re: Regex, data: [u8], at: u64, to: u64) -> (u32, u64) {
+    if re.bytes { (data[at].to_u32(), 1) } else { decode_utf8(data, at, to) }
+}
+
+priv fn decode_utf8(data: [u8], at: u64, to: u64) -> (u32, u64) {
     let b0: u32 = data[at].to_u32()
-    if b0 < 128 || re.bytes { return (b0, 1) }
+    if b0 < 128 { return (b0, 1) }
     let width: u64 = if b0 >= 0xF0 { 4 } else if b0 >= 0xE0 { 3 } else { 2 }
     if b0 < 0xC2 || b0 > 0xF4 || at + width > to { return (INVALID, 1) }
     let c: u32 = b0 & (if width == 2 { 0x1F } else if width == 3 { 0x0F } else { 0x07 })
@@ -874,7 +884,7 @@ priv fn first_row(mut d: Dfa, re: Regex, behind: u32) -> u32 {
 /// start again, so the row to go on from is part of the answer.
 priv fn entry(mut d: Dfa, re: Regex, row: u32, c: u32) -> u32 {
     let from: u32 = row
-    if d.states.len() > MAX_STATES {
+    if d.states.len() > re.max_states {
         let key: Vec<u32> = d.key(row)
         reset(mut d, re)
         from = state_id(mut d, key)

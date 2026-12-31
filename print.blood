@@ -1,0 +1,452 @@
+namespace veingrep
+
+// What a match looks like: paths, line numbers, columns, colors, `-o`,
+// `-r`, `-M` and JSON. The rules are ripgrep's. Plain rows do not come
+// through here; `emit_lines` in `search.blood` writes those faster.
+
+/// How to print. Read-only, shared by all workers.
+pub struct Print {
+    pub color: Option<Palette> = .None,
+    pub link: Option<Link> = .None,
+    pub path: bool = true,
+    pub heading: bool = false,
+    pub line_number: bool = true,
+    pub column: bool = false,
+    pub byte_offset: bool = false,
+    /// A NUL byte after each path.
+    pub null: bool = false,
+    pub field_match: Vec<u8> = [58u8],
+    pub field_context: Vec<u8> = [45u8],
+    pub context_separator: Option<Vec<u8>> = .None,
+    pub before: u64 = 0,
+    pub after: u64 = 0,
+    pub passthru: bool = false,
+    pub max_columns: Option<u64> = .None,
+    pub preview: bool = false,
+    pub trim: bool = false,
+    pub only_matching: bool = false,
+    /// One row for every match (`--vimgrep`).
+    pub each: bool = false,
+    pub replace: Option<Vec<Part>> = .None,
+    pub max_count: Option<u64> = .None,
+    pub stop_on_nonmatch: bool = false,
+    pub include_zero: bool = false,
+    pub stats: bool = false,
+    pub path_separator: Option<u8> = .None,
+    /// Leave out the "./" of paths that nobody asked for.
+    pub strip: bool = false,
+    /// The byte that ends a line.
+    pub eol: u8 = 10,
+    /// Matches may span lines.
+    pub multiline: bool = false,
+    /// Lines end with `\r\n`.
+    pub crlf: bool = false,
+}
+
+pub fn Print.shows_context(p: Print) -> bool { p.before > 0 || p.after > 0 }
+
+/// A piece of a replacement: text, or the group to put there.
+pub struct Part { pub text: Vec<u8>, pub group: Option<u32> }
+
+pub struct Link {
+    pub format: str,
+    pub host: str,
+    pub wsl: str,
+    pub cwd: str,
+}
+
+/// The parts of `--replace`: `$1`, `$name`, `${name}` and `$$`.
+pub fn parse_replacement(text: str, index: |str| -> Option<u32> from { index }) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let plain: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let c: u8 = text.byte(at)
+        at += 1
+        if c != '$' || at == text.len() { plain.push(c); continue }
+        if text.byte(at) == '$' { plain.push(c); at += 1; continue }
+        let braced: bool = text.byte(at) == '{'
+        let from: u64 = if braced { at + 1 } else { at }
+        let to: u64 = from
+        if braced { to = text.find_from("}", from) ?? from } else {
+            while to < text.len() && (std.text.is_ascii_alnum(text.byte(to)) || text.byte(to) == '_') { to += 1 }
+        }
+        if to == from { plain.push(c); continue }
+        let name: str = text[from..to].clone()
+        at = if braced { to + 1 } else { to }
+        if !plain.is_empty() { parts.push(Part { text: plain.clone(), group: .None }); plain.clear() }
+        let number: Option<u32> = try { .Some(std.num.parse_u64(name)?.to_u32()) } catch { std.Malformed { .. } => .None, std.Overflow => .Some(std.u32.MAX) }
+        // An unknown group is empty.
+        parts.push(Part { text: [], group: .Some(if number is .Some(n) { n } else { index(name) ?? std.u32.MAX }) })
+    }
+    if !plain.is_empty() { parts.push(Part { text: plain, group: .None }) }
+    parts
+}
+
+/// The path as it is printed.
+pub fn Print.shown(p: Print, path: str) -> str {
+    let text: str = if p.strip && path.starts_with("./") { path[2..].clone() } else { path.clone() }
+    if p.path_separator is .Some(sep) {
+        let out = std.bytes.Bytes.new()
+        for i in 0..text.len() { out.push_byte(if text.byte(i) == '/' { sep } else { text.byte(i) }) }
+        return out.to_str() ?? text
+    }
+    text
+}
+
+/// Write `text` in a color; `codes` may be empty.
+priv fn painted(mut out: std.bytes.Bytes, p: Print, codes: str, text: [u8]) {
+    if p.color.is_none() { out.push_bytes(text); return }
+    out.push_str(RESET)
+    out.push_str(codes)
+    out.push_bytes(text)
+    out.push_str(RESET)
+}
+
+priv fn path_codes(p: Print) -> str { if p.color is .Some(c) { c.path.clone() } else { "" } }
+
+/// Start a hyperlink to `path`; `close_link` ends it.
+priv fn open_link(mut out: std.bytes.Bytes, p: Print, path: str, line: Option<u64>, column: Option<u64>) -> bool {
+    let .Some(link) = p.link else { return false }
+    if p.color.is_none() || path == STDIN_NAME { return false }
+    let full: str = std.path.normalize(if std.path.is_abs(path) { path.clone() } else { std.path.join(link.cwd, path) })
+    out.push_str("\u{1B}]8;;")
+    let at: u64 = 0
+    while at < link.format.len() {
+        if link.format.byte(at) != '{' { out.push_byte(link.format.byte(at)); at += 1; continue }
+        let end: u64 = link.format.find_from("}", at) ?? at
+        match link.format[at + 1..end] {
+            "path" => out.push_bytes(url_path(full)),
+            "host" => out.push_str(link.host),
+            "wslprefix" => out.push_str(link.wsl),
+            "line" => out.push_u64(line ?? 1),
+            _ => out.push_u64(column ?? 1),
+        }
+        at = end + 1
+    }
+    out.push_str("\u{1B}\\")
+    true
+}
+
+priv fn close_link(mut out: std.bytes.Bytes) { out.push_str("\u{1B}]8;;\u{1B}\\") }
+
+/// A path on a line of its own, for `--files`, `-l` and headings.
+pub fn push_path_line(mut out: std.bytes.Bytes, p: Print, path: str) {
+    push_path(mut out, p, path)
+    out.push_byte(if p.null { 0 } else { 10 })
+}
+
+pub fn push_path(mut out: std.bytes.Bytes, p: Print, path: str) {
+    let linked: bool = open_link(mut out, p, path, .None, .None)
+    painted(mut out, p, path_codes(p), std.bytes.of_str(p.shown(path)))
+    if linked { close_link(mut out) }
+}
+
+/// Everything on a row before the text.
+priv fn push_fields(mut out: std.bytes.Bytes, p: Print, path: str, matched: bool, line: u64, column: Option<u64>, offset: u64) {
+    let sep: [u8] = if matched { p.field_match } else { p.field_context }
+    let line_shown: Option<u64> = if p.line_number { .Some(line) } else { .None }
+    let with_path: bool = p.path && !p.heading
+    // Under a heading, only links to a line are worth repeating.
+    let linked: bool = p.path && (with_path || (if p.link is .Some(l) { l.format.contains("{line}") } else { false })) && open_link(mut out, p, path, line_shown, column)
+    // What goes before the next field.
+    let any: bool = false
+    if with_path {
+        painted(mut out, p, path_codes(p), std.bytes.of_str(p.shown(path)))
+        if p.null { out.push_byte(0) } else { any = true }
+    }
+    let digits = std.bytes.Bytes.new()
+    if p.line_number {
+        if any { out.push_bytes(sep) }
+        digits.push_u64(line)
+        painted(mut out, p, if p.color is .Some(c) { c.line.clone() } else { "" }, digits.view_of())
+        any = true
+    }
+    if p.column { if column is .Some(n) {
+        if any { out.push_bytes(sep) }
+        digits.clear()
+        digits.push_u64(n)
+        painted(mut out, p, if p.color is .Some(c) { c.column.clone() } else { "" }, digits.view_of())
+        any = true
+    } }
+    if p.byte_offset {
+        if any { out.push_bytes(sep) }
+        digits.clear()
+        digits.push_u64(offset)
+        painted(mut out, p, "", digits.view_of())
+        any = true
+    }
+    if linked { close_link(mut out) }
+    if any { out.push_bytes(sep) }
+}
+
+/// The end of the line that starts at `from`, with and without what ends
+/// it.
+priv fn line_ends(p: Print, bytes: [u8], from: u64) -> (u64, u64) {
+    let stop: u64 = std.bytes.find_byte(bytes, from, bytes.len(), p.eol)
+    let next: u64 = std.num.min(stop + 1, bytes.len())
+    if p.crlf && stop > from && stop < bytes.len() && bytes[stop - 1] == 13 { stop -= 1 }
+    (next, stop)
+}
+
+pub fn end_line(mut out: std.bytes.Bytes, p: Print) {
+    if p.crlf { out.push_byte(13) }
+    out.push_byte(p.eol)
+}
+
+/// Rows for one block of lines: a matching line, several that a match
+/// spans, or a line of context. `spans` are the matches in it, if they
+/// were asked for, and `count` how many there were before replacing.
+pub fn push_block(mut out: std.bytes.Bytes, p: Print, path: str, bytes: [u8], spans: [Span], count: u64, matched: bool, first_line: u64, offset: u64) {
+    let line: u64 = first_line
+    let one_line: bool = line_ends(p, bytes, 0).0 == bytes.len()
+    if !spans.is_empty() && p.only_matching && !p.multiline {
+        for s in spans {
+            push_fields(mut out, p, path, matched, line, .Some(s.start + 1), offset + s.start)
+            let whole = Span { start: 0, end: s.end - s.start }
+            let at: u64 = 0
+            push_text(mut out, p, bytes[s.start..s.end], 0, whole.end, whole.end, [whole], count, matched, mut at)
+        }
+        return
+    }
+    if !spans.is_empty() && p.each && !p.only_matching {
+        for s in spans {
+            // Only the first line of the match, with all of it numbered.
+            let from: u64 = 0
+            let row: u64 = first_line
+            while true {
+                let (next, stop) = line_ends(p, bytes, from)
+                if next <= s.start && next < bytes.len() { from = next; row += 1; continue }
+                push_fields(mut out, p, path, matched, row, .Some(s.start - from + 1), offset + from)
+                let at: u64 = 0
+                push_text(mut out, p, bytes, from, stop, next, [s], count, matched, mut at)
+                break
+            }
+        }
+        return
+    }
+    let at: u64 = 0
+    let from: u64 = 0
+    while from < bytes.len() || (one_line && from == 0) {
+        let (next, stop) = line_ends(p, bytes, from)
+        if spans.is_empty() || !p.only_matching {
+            push_fields(mut out, p, path, matched, line, if spans.is_empty() { .None } else { .Some(spans[0].start + 1) }, offset + from)
+            push_text(mut out, p, bytes, from, stop, next, spans, count, matched, mut at)
+        } else {
+            // `-o` across lines: the part of each match on this line.
+            let left: u64 = from
+            // An empty match has no part on it.
+            while left < stop {
+                if spans[at].end <= left { if at + 1 < spans.len() { at += 1; continue }; break }
+                if left < spans[at].start { left = std.num.min(stop, spans[at].start); continue }
+                let upto: u64 = std.num.min(stop, spans[at].end)
+                push_fields(mut out, p, path, matched, line, .Some(spans[at].start + 1), offset + spans[at].start)
+                let here: u64 = at
+                push_text(mut out, p, bytes, left, upto, upto, spans, count, matched, mut here)
+                left = upto
+            }
+        }
+        line += 1
+        if next == from { break }
+        from = next
+    }
+}
+
+/// The text of one row, `bytes[start..stop]`, and the end of the line.
+/// `full` counts what ends it too, as `-M` does.
+priv fn push_text(mut out: std.bytes.Bytes, p: Print, bytes: [u8], start: u64, stop: u64, full: u64, spans: [Span], count: u64, matched: bool, mut at: u64) {
+    let from: u64 = start
+    if p.trim { while from < stop && std.text.is_ascii_space(bytes[from]) { from += 1 } }
+    if p.max_columns is .Some(most) {
+        if full > from && full - from > most {
+            if p.preview {
+                let cut: u64 = std.num.min(cut_at(bytes, from, full, most), stop)
+                push_colored(mut out, p, bytes, from, cut, spans, mut at)
+                if spans.is_empty() { out.push_str(" [... omitted end of long line]") } else {
+                    let left: u64 = 0
+                    for s in spans { if s.start >= cut && s.start < full { left += 1 } }
+                    out.push_str(" [... ")
+                    out.push_u64(left)
+                    out.push_str(if left == 1 { " more match]" } else { " more matches]" })
+                }
+            } else if spans.is_empty() || p.only_matching {
+                out.push_str(if matched { "[Omitted long matching line]" } else { "[Omitted long context line]" })
+            } else {
+                out.push_str("[Omitted long line with ")
+                out.push_u64(count)
+                out.push_str(" matches]")
+            }
+            end_line(mut out, p)
+            return
+        }
+    }
+    push_colored(mut out, p, bytes, from, stop, spans, mut at)
+    // A line that is not changed keeps the end it has.
+    let colored: bool = !spans.is_empty() && (if p.color is .Some(c) { !c.matched.is_empty() } else { false })
+    if full > stop && !colored { out.push_bytes(bytes[stop..full]) } else { end_line(mut out, p) }
+}
+
+/// Where the first `most` characters after `from` end. An accent belongs
+/// to the letter before it.
+priv fn cut_at(bytes: [u8], from: u64, to: u64, most: u64) -> u64 {
+    let at: u64 = from
+    let n: u64 = 0
+    while at < to {
+        let (c, width) = decode_utf8(bytes, at, to)
+        let kind: u8 = if c < 0x300 { 0 } else { regex.ucd.gcb_kind(c) }
+        let joins: bool = at > from && (kind == 4 || kind == 6 || kind == 7)
+        if !joins { if n == most { break }; n += 1 }
+        at += width
+    }
+    at
+}
+
+/// `bytes[start..stop]` with the matches colored. `at` is the first match
+/// that may reach this far, and is moved on.
+priv fn push_colored(mut out: std.bytes.Bytes, p: Print, bytes: [u8], start: u64, stop: u64, spans: [Span], mut at: u64) {
+    let .Some(colors) = p.color else { out.push_bytes(bytes[start..stop]); return }
+    if spans.is_empty() || colors.matched.is_empty() { out.push_bytes(bytes[start..stop]); return }
+    let lit: bool = !colors.highlight.is_empty()
+    if lit { out.push_str(RESET); out.push_str(colors.highlight) }
+    let from: u64 = start
+    let inside: bool = false
+    while from < stop {
+        let s: Span = spans[at]
+        let over: bool = s.end <= from
+        if over && at + 1 < spans.len() { at += 1; continue }
+        let hit: bool = !over && s.start <= from
+        let upto: u64 = std.num.min(stop, if over { stop } else if hit { s.end } else { s.start })
+        if hit != inside {
+            out.push_str(RESET)
+            if hit { out.push_str(colors.matched) } else if lit { out.push_str(colors.highlight) }
+            inside = hit
+        }
+        out.push_bytes(bytes[from..upto])
+        from = upto
+    }
+    if inside { out.push_str(RESET); if lit { out.push_str(colors.highlight) } }
+    if lit { out.push_str(RESET) }
+}
+
+// ---- JSON ------------------------------------------------------------
+
+/// `{"text":..}`, or `{"bytes":..}` in Base64 for what is not UTF-8.
+priv fn push_data(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let ok: bool = try { std.bytes.validate_utf8(bytes)?; true } catch { std.Malformed { .. } => false }
+    if !ok {
+        out.push_str("{\"bytes\":\"")
+        out.push_str(std.enc.base64_str(bytes, .Standard))
+        out.push_str("\"}")
+        return
+    }
+    out.push_str("{\"text\":\"")
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b >= 32 && b != '"' && b != '\\' { continue }
+        out.push_bytes(bytes[from..i])
+        from = i + 1
+        if b == '"' { out.push_str("\\\"") } else if b == '\\' { out.push_str("\\\\") } else if b == 10 { out.push_str("\\n") }
+        else if b == 13 { out.push_str("\\r") } else if b == 9 { out.push_str("\\t") } else if b == 8 { out.push_str("\\b") } else if b == 12 { out.push_str("\\f") }
+        else { out.push_str("\\u00"); out.push_str(std.text.ascii_lower_str(std.text.fmt_hex_u64_upper(b.to_u64(), 2))) }
+    }
+    out.push_bytes(bytes[from..])
+    out.push_str("\"}")
+}
+
+priv fn push_json_path(mut out: std.bytes.Bytes, p: Print, path: str) {
+    if path == STDIN_NAME { out.push_str("{\"text\":\"<stdin>\"}") } else { push_data(mut out, std.bytes.of_str(p.shown(path))) }
+}
+
+pub fn push_begin(mut out: std.bytes.Bytes, p: Print, path: str) {
+    out.push_str("{\"type\":\"begin\",\"data\":{\"path\":")
+    push_json_path(mut out, p, path)
+    out.push_str("}}\n")
+}
+
+/// A `match` or `context` message. `replaced` holds the replacement of each
+/// match when there is one.
+pub fn push_json_block(mut out: std.bytes.Bytes, p: Print, path: str, bytes: [u8], spans: [Span], replaced: [Vec<u8>], matched: bool, line: u64, offset: u64) {
+    out.push_str(if matched { "{\"type\":\"match\",\"data\":{\"path\":" } else { "{\"type\":\"context\",\"data\":{\"path\":" })
+    push_json_path(mut out, p, path)
+    out.push_str(",\"lines\":")
+    push_data(mut out, bytes)
+    out.push_str(",\"line_number\":")
+    if p.line_number { out.push_u64(line) } else { out.push_str("null") }
+    out.push_str(",\"absolute_offset\":")
+    out.push_u64(offset)
+    out.push_str(",\"submatches\":[")
+    for i in 0..spans.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"match\":")
+        push_data(mut out, bytes[spans[i].start..spans[i].end])
+        if i < replaced.len() {
+            out.push_str(",\"replacement\":")
+            push_data(mut out, replaced[i])
+        }
+        out.push_str(",\"start\":")
+        out.push_u64(spans[i].start)
+        out.push_str(",\"end\":")
+        out.push_u64(spans[i].end)
+        out.push_byte('}')
+    }
+    out.push_str("]}}\n")
+}
+
+/// Totals, for `--stats` and JSON.
+@derive(Copy)
+pub struct Tally {
+    pub matches: u64 = 0,
+    pub lines: u64 = 0,
+    pub files: u64 = 0,
+    pub files_matched: u64 = 0,
+    pub searched: u64 = 0,
+    pub printed: u64 = 0,
+    pub nanos: u64 = 0,
+}
+
+pub fn Tally.add(mut t: Tally, more: Tally) {
+    t.matches += more.matches
+    t.lines += more.lines
+    t.files += more.files
+    t.files_matched += more.files_matched
+    t.searched += more.searched
+    t.printed += more.printed
+    t.nanos += more.nanos
+}
+
+/// Seconds with six decimals.
+priv fn seconds(nanos: u64) -> str {
+    let micros: str = "${nanos / 1000 % 1000000}"
+    let out: str = "${nanos / 1000000000}."
+    for _ in micros.len()..6 { out.push("0") }
+    out.push(micros)
+    out
+}
+
+pub fn push_end(mut out: std.bytes.Bytes, p: Print, path: str, t: Tally, binary: Option<u64>) {
+    out.push_str("{\"type\":\"end\",\"data\":{\"path\":")
+    push_json_path(mut out, p, path)
+    out.push_str(",\"binary_offset\":${if binary is .Some(at) { "$at" } else { "null" }},\"stats\":{\"elapsed\":{\"secs\":${t.nanos / 1000000000},\"nanos\":${t.nanos % 1000000000},\"human\":\"${seconds(t.nanos)}s\"},\"searches\":${t.files},\"searches_with_match\":${t.files_matched},\"bytes_searched\":${t.searched},\"bytes_printed\":${t.printed},\"matched_lines\":${t.lines},\"matches\":${t.matches}}}}\n")
+}
+
+pub fn summary(t: Tally, total: u64, json: bool) -> str {
+    if json {
+        return "{\"data\":{\"elapsed_total\":{\"human\":\"${seconds(total)}s\",\"nanos\":${total % 1000000000},\"secs\":${total / 1000000000}},\"stats\":{\"bytes_printed\":${t.printed},\"bytes_searched\":${t.searched},\"elapsed\":{\"human\":\"${seconds(t.nanos)}s\",\"nanos\":${t.nanos % 1000000000},\"secs\":${t.nanos / 1000000000}},\"matched_lines\":${t.lines},\"matches\":${t.matches},\"searches\":${t.files},\"searches_with_match\":${t.files_matched}}},\"type\":\"summary\"}\n"
+    }
+    "\n${t.matches} matches\n${t.lines} matched lines\n${t.files_matched} files contained matches\n${t.files} files searched\n${t.printed} bytes printed\n${t.searched} bytes searched\n${seconds(t.nanos)} seconds spent searching\n${seconds(total)} seconds total\n"
+}
+
+test "replacements" {
+    let parts: Vec<Part> = parse_replacement("a$$1-$${name}$$$$x $$nope$$", |n: str| -> Option<u32> { if n == "name" { .Some(2u32) } else { .None } })
+    let shown: str = ""
+    for p in parts { if p.group is .Some(g) { shown.push(if g == std.u32.MAX { "<>" } else { "<$g>" }) } else { shown.push(std.text.from_utf8(p.text.clone())?) } }
+    assert shown == "a<1>-<2>$$x <>$$"
+}
+
+test "JSON strings" {
+    let out = std.bytes.Bytes.new()
+    push_data(mut out, b"a\"\\\n\x01")
+    push_data(mut out, b"\xFF")
+    assert out.to_str()? == "{\"text\":\"a\\\"\\\\\\n\\u0001\"}{\"bytes\":\"/w==\"}"
+}
