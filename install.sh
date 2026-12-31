@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install vg on macOS (Apple silicon) or Linux (x86-64):
+# Install vg on macOS or Linux:
 #   curl -fsSL https://raw.githubusercontent.com/WickedSoftworks/veingrep/main/install.sh | sh
 # Optional settings, as environment variables:
 #   VG_VERSION      version to install, such as 0.1.0 (default: the newest full
@@ -19,18 +19,24 @@ sha256() {
 # Everything is in a function, so a download that is cut off runs nothing.
 main() {
     command -v curl > /dev/null || die "curl is needed"
-    needs="macOS 15 or newer"
+    needs=
     case "$(uname -s) $(uname -m)" in
         "Darwin arm64") platform=macos-arm64 ;;
         "Darwin x86_64")
+            platform=macos-x86_64
             # Apple silicon says this too when the terminal runs under Rosetta.
-            [ "$(sysctl -n hw.optional.arm64 2> /dev/null)" = 1 ] || die "there is no build for Intel Macs"
-            platform=macos-arm64 ;;
+            if [ "$(sysctl -n hw.optional.arm64 2> /dev/null)" = 1 ]; then platform=macos-arm64; fi ;;
         "Linux x86_64")
-            needs="glibc 2.34 or newer, such as Ubuntu 22.04"
             grep -qw avx2 /proc/cpuinfo || die "this processor is too old: vg needs AVX2"
             platform=linux-x86_64 ;;
+        "Linux aarch64") platform=linux-arm64 ;;
         *) die "there is no build for $(uname -s) $(uname -m)" ;;
+    esac
+    case "$platform $(getconf GNU_LIBC_VERSION 2> /dev/null)" in
+        macos-*) needs=" (it needs macOS 15 or newer)" ;;
+        *" glibc 2.3"[4-9] | *" glibc 2."[4-9][0-9]) ;;
+        # This build brings its own C library, for Alpine and for older systems.
+        *) platform=$platform-musl ;;
     esac
 
     version=${VG_VERSION:-}
@@ -57,7 +63,7 @@ main() {
     want=$(awk -v file="$name.tar.gz" '$2 == file { print $1 }' "$work/sums")
     [ -n "$want" ] && [ "$(sha256 "$work/$name.tar.gz")" = "$want" ] || die "the download does not match its checksum; nothing was installed"
     tar -xzf "$work/$name.tar.gz" -C "$work"
-    "$work/$name/vg" --version > /dev/null 2>&1 || die "vg does not run on this system (it needs $needs); nothing was installed"
+    "$work/$name/vg" --version > /dev/null 2>&1 || die "vg does not run on this system$needs; nothing was installed"
 
     dir=${VG_INSTALL_DIR:-$HOME/.local/bin}
     mkdir -p "$dir"
