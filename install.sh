@@ -7,6 +7,8 @@
 #   VG_INSTALL_DIR  folder to put vg in (default: ~/.local/bin)
 #   VG_ALIAS_GREP   yes or no: whether `grep` should run vg in new terminals
 #                   (default: ask, or no if there is nobody to ask)
+#   VG_ALIAS_VG     fancy, icons or no: which of vg's options for nicer output
+#                   `vg` should use in new terminals (default: the same)
 #   VG_BASE_URL     where to download from; only for testing this script
 set -eu
 
@@ -18,11 +20,11 @@ sha256() {
     if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d ' ' -f 1
 }
 
-# Offer `grep` as another name for the vg at $1, in the shell's startup file.
-offer_alias() {
-    [ "${VG_ALIAS_GREP:-}" != no ] || return 0
-    # The alias turns itself off if vg is deleted.
-    line="if [ -x \"$1\" ]; then alias grep='\"$1\"'; fi # from vg's install.sh"
+# Set $file to the startup file of the user's shell. It stays empty if the shell
+# is another one, or if the path of vg, $1, would need quoting there.
+find_startup_file() {
+    file=
+    case $1 in *[\"\'\$\`\\]*) return 0 ;; esac
     case ${SHELL:-} in
         */bash)
             file=$HOME/.bashrc
@@ -33,37 +35,74 @@ offer_alias() {
                 done
             fi ;;
         */zsh) file=${ZDOTDIR:-$HOME}/.zshrc ;;
-        */fish)
-            file=${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/vg.fish
-            line="if status is-interactive; and test -x \"$1\"; alias grep '\"$1\"'; end # from vg's install.sh" ;;
-        *) file= ;;
+        */fish) file=${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/vg.fish ;;
     esac
-    # These would need quoting in that line.
-    case $1 in *[\"\'\$\`\\]*) file= ;; esac
-    if [ -z "$file" ]; then
-        if [ "${VG_ALIAS_GREP:-}" = yes ]; then echo "Cannot set up 'grep' for this shell. Make it an alias of $1"; fi
-        return 0
-    fi
-    if grep -qxF "$line" "$file" 2> /dev/null; then return 0; fi
-    if [ "${VG_ALIAS_GREP:-}" != yes ]; then
-        # Standard input is this script, so ask on the terminal, if there is one.
-        (: < /dev/tty) 2> /dev/null || return 0
-        cat > /dev/tty << 'EOF'
+}
 
-vg can also run when you type 'grep'. It takes ripgrep's options, not grep's:
-it searches folders without -r, and -r means replace. Scripts still get the
-real grep, and so do you with 'command grep'.
-EOF
-        printf "Run vg when you type 'grep'? [y/N] " > /dev/tty
-        read -r answer < /dev/tty || return 0
-        case $answer in [Yy]*) ;; *) return 0 ;; esac
-    fi
-    if mkdir -p "$(dirname "$file")" && { [ -z "$(tail -c 1 "$file" 2> /dev/null)" ] || echo >> "$file"; } && printf '%s\n' "$line" >> "$file"; then
-        echo "In new terminals, 'grep' runs vg. To undo that, delete the last line of $file"
+# Set $old to the line for the vg at $1 that an earlier install added, marked $2.
+find_old_line() {
+    old=$(grep -F "\"$1\"" "$file" 2> /dev/null | grep -F "$2" | tail -n 1) || true
+}
+
+# Read $answer from the terminal, as standard input is this script. Fails if
+# there is no terminal. $1 explains the question $2.
+ask() {
+    (: < /dev/tty) 2> /dev/null || return 1
+    printf '\n%s\n%s ' "$1" "$2" > /dev/tty
+    read -r answer < /dev/tty
+}
+
+# Add the line $1, marked $2, to the startup file. $3 is what it does.
+add_line() {
+    if mkdir -p "$(dirname "$file")" && { [ -z "$(tail -c 1 "$file" 2> /dev/null)" ] || echo >> "$file"; } && printf '%s\n' "$1 $2" >> "$file"; then
+        echo "In new terminals, $3."
+        echo "To undo that, delete the line ending with \"$2\" from $file"
     else
         echo "Cannot write to $file. The line to add is:"
-        echo "  $line"
+        echo "  $1 $2"
     fi
+}
+
+# Offer `grep` as another name for the vg at $1.
+offer_grep() {
+    [ "${VG_ALIAS_GREP:-}" != no ] || return 0
+    mark="# grep, from vg's install.sh"
+    find_old_line "$1" "$mark"
+    if [ -n "$old" ]; then return 0; fi
+    if [ "${VG_ALIAS_GREP:-}" != yes ]; then
+        ask "vg can also run when you type 'grep'. It takes ripgrep's options, not grep's:
+it searches folders without -r, and -r means replace. Scripts still get the
+real grep, and so do you with 'command grep'." "Run vg when you type 'grep'? [y/N]" || return 0
+        case $answer in [Yy]*) ;; *) return 0 ;; esac
+    fi
+    # The alias turns itself off if vg is deleted.
+    case $file in
+        *.fish) line="if status is-interactive; and test -x \"$1\"; alias grep '\"$1\"'; end" ;;
+        *) line="if [ -x \"$1\" ]; then alias grep='\"$1\"'; fi" ;;
+    esac
+    add_line "$line" "$mark" "'grep' runs vg"
+}
+
+# Offer to run the vg at $1 with --fancy or --icons.
+offer_look() {
+    look=${VG_ALIAS_VG:-}
+    # Older versions do not have them.
+    if [ "$look" = no ] || ! "$1" --icons --version > /dev/null 2>&1; then return 0; fi
+    mark="# vg, from vg's install.sh"
+    find_old_line "$1" "$mark"
+    if [ "$look" != fancy ] && [ "$look" != icons ]; then
+        if [ -n "$old" ]; then return 0; fi
+        ask "vg can print nicer output. With 'fancy', names are colored by file type and
+matches are counted. 'icons' also puts an icon before each name. That needs a
+Nerd Font: if this is not a small page, choose another: $(printf '\357\205\233')" "Use fancy, icons or neither when you type 'vg'? [f/i/N]" || return 0
+        case $answer in [Ff]*) look=fancy ;; [Ii]*) look=icons ;; *) return 0 ;; esac
+    fi
+    # Not an alias, as other programs should not get icons in the names of files.
+    case $file in
+        *.fish) line="if status is-interactive; and test -x \"$1\"; function vg; if isatty stdout; \"$1\" --$look \$argv; else; \"$1\" \$argv; end; end; end" ;;
+        *) line="if [ -x \"$1\" ]; then vg() { if [ -t 1 ]; then \"$1\" --$look \"\$@\"; else \"$1\" \"\$@\"; fi; }; fi" ;;
+    esac
+    if [ "$old" != "$line $mark" ]; then add_line "$line" "$mark" "'vg' runs 'vg --$look', except when another program reads the output"; fi
 }
 
 # Everything is in a function, so a download that is cut off runs nothing.
@@ -126,7 +165,14 @@ main() {
         *) echo "To run it as 'vg', add this line to your shell's startup file:"
            echo "  export PATH=\"$dir:\$PATH\"" ;;
     esac
-    offer_alias "$(cd "$dir" && pwd)/vg"
+    vg=$(cd "$dir" && pwd)/vg
+    find_startup_file "$vg"
+    if [ -n "$file" ]; then
+        offer_look "$vg"
+        offer_grep "$vg"
+    elif [ "${VG_ALIAS_GREP:-no}${VG_ALIAS_VG:-no}" != nono ]; then
+        echo "Cannot set up 'grep' or 'vg' for this shell. The program is $vg"
+    fi
 }
 
 main

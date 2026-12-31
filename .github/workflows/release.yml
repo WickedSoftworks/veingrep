@@ -234,8 +234,12 @@ jobs:
             $env:VG_ALIAS_GREP = 'yes'
             foreach ($i in 1, 2) { & $shell -NoProfile -Command 'Get-Content -Raw install.ps1 | Invoke-Expression' }
             $env:VG_ALIAS_GREP = ''
+            # A new window gets its PATH from the registry.
+            $old = $env:PATH
+            $env:PATH = "$([Environment]::GetEnvironmentVariable('Path', 'Machine'));$([Environment]::GetEnvironmentVariable('Path', 'User'))"
             & $shell -Command "if ((grep --version) -ne 'vg $env:VERSION') { throw 'grep is not vg' }; if (@(Get-Content `$PROFILE.CurrentUserAllHosts).Count -ne 1) { throw 'the profile should have one line' }"
             if ($LASTEXITCODE -ne 0) { throw "the alias failed in $shell" }
+            $env:PATH = $old
           }
           Stop-Process $server
           $path = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'
