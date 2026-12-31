@@ -1,7 +1,8 @@
 # veingrep
 
-A line search tool written in [Blood](https://blood-lang.org). It gives the same results as
-ripgrep for the features it has, and is measured against ripgrep and bgrep.
+A command-line tool that searches files for lines matching a pattern, written in
+[Blood](https://blood-lang.org). It covers the everyday part of ripgrep: far fewer options, results
+checked against ripgrep, and the fastest times in the searches measured below on an Apple M5 Pro.
 
 ## Usage
 
@@ -10,32 +11,101 @@ veingrep [-FivwlcnE] [-e] PATTERN [PATH...]
 veingrep --files [PATH...]
 ```
 
-`veingrep --help` lists the flags. Unknown flags are errors. Without a PATH it reads standard
-input. Output is always `path:line:content` (no path for standard input).
-Exit codes: 0 = found, 1 = not found, 2 = bad usage, bad pattern, or something could not be read.
+| Option | Meaning |
+|---|---|
+| `-F` | the pattern is plain text, not a regex |
+| `-i` | ignore upper and lower case |
+| `-v` | select lines that do not match |
+| `-w` | match whole words only |
+| `-l` | print only the names of matching files |
+| `-c` | print the number of matching lines per file |
+| `-e PATTERN` | use a pattern that starts with `-` |
+| `--files` | list the files that would be searched |
 
-Folder searches skip hidden files, symlinks and binary files (a NUL in the first 64 KiB), and,
-inside a Git repository, whatever `.gitignore` and `.git/info/exclude` ignore. Rules above the
-searched folder count too.
+`--help` lists the long names, such as `--ignore-case`. `-n` and `-E` are accepted but change nothing.
+Any other option is an error. Without a path,
+veingrep reads standard input, and `--files` lists the current folder.
 
-Files that start with a UTF-16 byte-order mark are converted to UTF-8 before searching, and a UTF-8
-mark is skipped. Matching lines are always printed as UTF-8.
+Matches print as `path:line:content`, or `line:content` for standard input. The path and line number
+are always there, while ripgrep leaves them out in some cases.
+
+Exit codes: 0 = found, 1 = not found, 2 = bad option, bad pattern, or something could not be read.
 
 ## Patterns
 
-Literals, `.`, `[...]`, `\d \w \s \D \W \S`, `\b \B`, `^ $`, `* + ? {n,m}`, `|`, `(...)`, `(?:...)`
-and `\xHH`. Characters are Unicode, not bytes. No backreferences, lookaround, inline flags,
-`\p{...}` or `[[:alpha:]]`: these are errors, never silent mismatches.
+Supported: plain characters, `.`, `[...]`, `\d \w \s \D \W \S`, `\b \B`, `^ $`, `* + ? {n,m}`, `|`,
+`(...)`, `(?:...)` and `\xHH`. Patterns work on Unicode characters, not bytes.
+
+Not supported: backreferences, lookaround, inline flags such as `(?i)`, `\p{...}` and `[[:alpha:]]`.
+These stop with an error instead of giving wrong results.
+
+## Which files are searched
+
+- Folder searches skip hidden files, symlinks and binary files (a zero byte in the first 64 KiB).
+- Inside a Git repository they also follow `.gitignore` and `.git/info/exclude`, including rules
+  from folders above the one being searched.
+- A binary file that you name directly is searched, but only reported as matching.
+- UTF-16 files that start with a byte-order mark are converted, and matches print as UTF-8.
+
+## Accuracy
+
+Last run on 2026-12-30 against ripgrep 15.2.0:
+
+| Check | Matches ripgrep |
+|---|---|
+| Targeted cases (`bench/parity.py`) | 73 of 73 |
+| Random patterns (`bench/parity.py`, three runs of 500) | 1,500 of 1,500 |
+| Muse's result checks (`diff_test.py`) | 14 of 14 |
+
+These compare the selected lines and exit codes, not the exact text of messages. Known differences:
+
+- `\d` matches only 0-9, and `\w` differs for a few unusual characters.
+- `.ignore`, `.rgignore` and the global gitignore file are not read.
+- There are no context lines, match limits, file filters, replacements or colour.
+
+[IMPROVEMENTS.md](IMPROVEMENTS.md) has the full list.
+
+## Speed
+
+Median of 7 runs in milliseconds, on an Apple M5 Pro with files already in memory and output thrown
+away. "Log" is one generated 53.7 MB file. "Tree" is the Blood repository, about 8,000 files. "Muse"
+is the version on `main`, written by the Muse Glimmer model. The fastest time in each row is bold.
+
+| Search | Muse | veingrep | bgrep 0.1.9 | ripgrep 15.2.0 |
+|---|---|---|---|---|
+| log, plain text `fn ` | 6.5 | **5.0** | 6.6 | 10.5 |
+| log, plain text `worker` (every line) | 13.2 | **11.4** | 11.8 | 27.4 |
+| log, `fn worker_[0-9]+` | 7.3 | **5.8** | 9.0 | 8.7 |
+| log, `[a-z]{10,100}` (no matches) | 15.8 | **6.4** | 12.1 | 71.8 |
+| tree, plain text `fn ` | 83.7 | **58.3** | 79.9 | 77.2 |
+| tree, `-l fn` | 76.3 | **54.5** | 79.1 | 76.5 |
+| tree, `-c fn` | 79.2 | **56.4** | 79.1 | 75.7 |
+| tree, `fn [a-z_]+\(` | 85.3 | **59.6** | 79.6 | 76.6 |
+| tree, `[a-z]{10,100}` | 121.6 | **71.1** | 76.3 | 83.1 |
+| tree, `--files` | 21.9 | **9.8** | 13.0 | 14.6 |
+
+- Treat gaps of a few percent as ties, such as log `worker` against bgrep.
+- The "Muse" column is from an earlier run the same day.
+- Most of a tree search goes on opening and reading files, not on matching. veingrep is ahead there
+  mainly because it reads with fewer threads (see below). That number was tuned on this one Mac.
+  Other computers are untested.
+- Startup is about 2 ms.
+- Searching large UTF-16 files has not been timed.
+
+[bench/MUSE_BENCHMARKS.md](bench/MUSE_BENCHMARKS.md) has every search, the raw output and the
+caveats.
 
 ## How it works
 
-- `regex.blood`: the pattern becomes a small instruction list, and a table of states is built from
-  it only as the input needs it (a lazy DFA). Each byte costs one table step, so no pattern can
-  hang. If every matching line must contain some text, that text is found first with SIMD.
-- `ignore.blood`: `.gitignore` parsing and matching.
-- `main.blood`: arguments, output and files. Folders are listed one level at a time in parallel,
-  then searched in batches of 16 files. Files of 8 MiB or more that are named directly are mapped
-  and searched in pieces. Output order is repeatable.
+- `regex.blood` turns a pattern into a table of states, built only as the input needs it (a lazy
+  DFA). It never backtracks, so patterns like `(a+)+b` cannot make it hang. When every match must
+  contain some fixed text, it looks for that text first. Otherwise it scans four parts of the data
+  in step, which keeps the processor busy while it waits for table lookups.
+- `ignore.blood` reads and applies `.gitignore` rules.
+- `main.blood` handles options, files and output. Folders are listed and searched in parallel. On
+  macOS at most five threads open files at once, because more of them slow each other down inside
+  the system. A file of 8 MiB or more that you name directly is split up and searched in parallel
+  too. Output order stays the same between runs.
 
 ## Build and test
 
@@ -43,29 +113,14 @@ and `\xHH`. Characters are Unicode, not bytes. No backreferences, lookaround, in
 export PATH="$HOME/.blood/bin:$PATH"
 blood check && blood test
 blood build veingrep.main -o ./veingrep-bin --opt=3 --lto=full
-python3 bench/parity.py ./veingrep-bin /path/to/rg                  # results vs ripgrep
-python3 bench/bench.py LOG TREE 15 new=./veingrep-bin rg=/path/to/rg  # interleaved timing
 ```
 
-## Measured
+Compare with ripgrep, using the path to your own copy:
 
-Apple M5 Pro, median of 15 interleaved runs, warm cache, output to `/dev/null`, milliseconds.
-"Before" is the `main` branch. The log is 53.7 MB; the tree is the Blood repository.
+```
+python3 bench/parity.py ./veingrep-bin /path/to/rg
+python3 bench/bench.py LOGFILE FOLDER 15 veingrep=./veingrep-bin rg=/path/to/rg
+```
 
-| Search | before | now | bgrep 0.1.9 | rg 15.2.0 |
-|---|---|---|---|---|
-| log, literal `fn ` | 6.3 | 5.1 | 7.7 | 9.4 |
-| log, literal `worker` (650k hits) | 13.2 | 10.4 | 13.5 | 52.8 |
-| log, `fn worker_[0-9]+` | 6.9 | 5.5 | 9.7 | 9.5 |
-| log, `[a-z]{10,100}` | 15.7 | 10.3 | 11.5 | 70.1 |
-| log, no match | 5.4 | 4.8 | 5.1 | 8.4 |
-| tree, literal `fn ` | 83.9 | 77.8 | 79.6 | 77.9 |
-| tree, `-l fn` | 76.3 | 76.6 | 78.8 | 77.7 |
-| tree, `-c fn` | 78.6 | 76.9 | 78.6 | 77.7 |
-| tree, `fn [a-z_]+\(` | 85.8 | 77.7 | 79.8 | 77.3 |
-| tree, `[a-z]{10,100}` | 121.6 | 78.3 | 77.4 | 85.6 |
-| tree, `--files` | 22.3 | 12.8 | 12.6 | 14.6 |
-| tree, no match | 76.4 | 76.5 | 79.5 | 78.9 |
-
-Tree searches all sit near 77 ms whatever the tool or pattern, which suggests that opening and
-reading 8,000 files is the limit there. Treat differences of a few percent as ties.
+Muse's benchmark scripts and the test log are not in this repository. Muse's development notes, with
+corrections, are in [CONFUSION_LOG.md](CONFUSION_LOG.md).
