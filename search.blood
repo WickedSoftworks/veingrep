@@ -625,11 +625,23 @@ pub struct Outcome {
     pub tally: Tally = Tally {},
 }
 
+/// How far a search with `--max-count` can get in `data`, and what may be
+/// read ahead of that.
+priv fn reach(m: Matcher, mut t: Tools, data: [u8]) -> u64 {
+    let .Some(most) = m.print.max_count else { return data.len() }
+    if data.len() < PIECE || m.print.multiline || m.invert || m.print.passthru { return data.len() }
+    let f = Finder.new(0)
+    let to: u64 = 0
+    for _ in 0..most { to = (f.step(m, mut t, data) ?? { return data.len() }).1 + 1 }
+    for _ in 0..m.print.after { to = std.bytes.find_byte(data, std.num.min(to, data.len()), data.len(), m.print.eol) + 1 }
+    std.num.min(std.bytes.find_byte(data, std.num.min(to + 131072, data.len()), data.len(), m.print.eol) + 1, data.len())
+}
+
 /// Search one file's bytes into `out`. `explicit` marks a file named by the
 /// user (or stdin), which is reported even when binary.
 pub fn search_text(m: Matcher, mut t: Tools, whole: [u8], path: str, explicit: bool, mut out: std.bytes.Bytes) -> Outcome {
     let o = Outcome {}
-    let data: [u8] = whole
+    let data: [u8] = whole[..reach(m, mut t, whole)]
     let nul: Option<u64> = .None
     if m.binary != .Text && m.print.eol != 0 {
         nul = binary_offset(data)
@@ -659,8 +671,18 @@ pub fn search_text(m: Matcher, mut t: Tools, whole: [u8], path: str, explicit: b
         g.quits = !explicit && m.binary == .Skip
         g.wary = m.print.multiline && m.binary != .Text && m.print.eol != 0 && nul.is_none()
         if nul.is_some() && m.mode == .Matches { g.hush = clean }
-        let lines: Vec<u8> = if nul.is_some() && !skip && !m.print.multiline { nul_as_newline(data) } else { [] }
-        g.run(m, mut t, if lines.is_empty() { data } else { lines.view_of() }, path, 0, true, mut out)
+        if nul.is_none() || skip || m.print.multiline { g.run(m, mut t, data, path, 0, true, mut out) } else {
+            // In a binary file, the first match may end it. So take more and
+            // more of it.
+            let lines: Vec<u8> = []
+            let from: u64 = 0
+            while from < data.len() && !g.hushed && !g.finished(m) {
+                let to: u64 = std.num.min(std.bytes.find_byte(data, std.num.min(clean + from * 2 + PIECE, data.len()), data.len(), m.print.eol) + 1, data.len())
+                lines.append_move(nul_as_newline(data[from..to]))
+                g.run(m, mut t, lines, path, from, to == data.len(), mut out)
+                from = to
+            }
+        }
         if g.nul.is_some() { nul = g.nul; o.binary = nul }
         if nul is .Some(at) { if m.mode == .Matches && g.blocks > 0 {
             // Past the limit, nobody looks at the rest.

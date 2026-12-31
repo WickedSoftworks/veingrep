@@ -194,7 +194,6 @@ priv fn walk_of(opts: Options, cwd: str, threads: u64, mut warnings: Vec<str>) -
         one_file_system: opts.one_file_system, max_depth: opts.max_depth, max_filesize: opts.max_filesize, debug: opts.debug, threads, cwd: cwd.clone(),
     }
     for g in opts.globs { add_glob(mut w.globs, g, opts.glob_ignore_case)? }
-    if !opts.no_vcs && !opts.no_global { if global_ignore_file() is .Some(path) { w.global = load_ignore(path, w.fold) } }
     if !opts.no_files {
         for f in opts.ignore_files {
             let data: Vec<u8> = try { std.sys.Fs.read(f)? } catch { e => { if !opts.no_ignore_messages { warnings.push("$f: ${why(e)}") }; continue } }
@@ -289,12 +288,18 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
     // One order for everything, not just within each folder.
     let mixed: bool = opts.sort != .None && (opts.sort != .Path || opts.sort_reverse)
     let one_file: bool = paths.len() == 1
+    // Git's global ignore file is still to be read, once there is a folder.
+    let git_wide: bool = !opts.no_vcs && !opts.no_global
     for given in paths {
         if given == "-" && opts.mode.searches() { tasks.push(Task {}); continue }
         let path: str = slashes(given)
         let stat: Result<std.sys.Stat, std.sys.IoError> = try { stat_of(path)? }
         let st: std.sys.Stat = match stat { .Ok(st) => st, .Err(e) => { warnings.push("$path: ${why(e)}"); continue } }
         if st.kind == .Dir {
+            if git_wide {
+                if global_ignore_file() is .Some(file) { walk.global = load_ignore(file, walk.fold) }
+                git_wide = false
+            }
             one_file = false
             let files: Vec<str> = collect(walk, path, mut warnings, mut notes)
             if mixed { flat.append_move(move files); continue }
