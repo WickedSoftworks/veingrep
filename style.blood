@@ -1,0 +1,195 @@
+namespace veingrep
+
+// Colors and hyperlinks.
+
+/// The colors of one part of the output, as `--colors` sets them.
+pub struct Style {
+    pub fg: str = "",
+    pub bg: str = "",
+    pub bold: bool = false,
+    pub intense: bool = false,
+    pub underline: bool = false,
+    pub italic: bool = false,
+}
+
+pub struct Palette {
+    pub path: str,
+    pub line: str,
+    pub column: str,
+    pub matched: str,
+    /// Text of a matching line outside the match; "" for none.
+    pub highlight: str,
+}
+
+/// Ends any color.
+const RESET: str = "\u{1B}[0m"
+
+/// Apply one `--colors` value if it is about `part`. It is checked
+/// whatever it is about.
+pub fn Style.change(s: Style, spec: str, part: str) -> Style fails { UsageError } {
+    let bits: Vec<str> = spec.split(":")
+    let out = Style { fg: s.fg.clone(), bg: s.bg.clone(), bold: s.bold, intense: s.intense, underline: s.underline, italic: s.italic }
+    if bits.len() < 2 || bits.len() > 3 || (bits.len() == 2 && bits[1] != "none") {
+        fail UsageError { message: "error parsing flag --colors: invalid color spec format: '$spec'. Valid format is '(path|line|column|match|highlight):(fg|bg|style):(value)'." }
+    }
+    if !(bits[0] is "path" | "line" | "column" | "match" | "highlight") {
+        fail UsageError { message: "error parsing flag --colors: unrecognized output type '${bits[0]}'. Choose from: path, line, column, match, highlight." }
+    }
+    if bits[1] == "none" { out = Style {} }
+    else if bits[1] == "fg" { out.fg = color_code(bits[2])? }
+    else if bits[1] == "bg" { out.bg = color_code(bits[2])? }
+    else if bits[1] == "style" {
+        match bits[2] {
+            "bold" => out.bold = true,
+            "nobold" => out.bold = false,
+            "intense" => out.intense = true,
+            "nointense" => out.intense = false,
+            "underline" => out.underline = true,
+            "nounderline" => out.underline = false,
+            "italic" => out.italic = true,
+            "noitalic" => out.italic = false,
+            _ => fail UsageError { message: "error parsing flag --colors: unrecognized style attribute '${bits[2]}'. Choose from: nobold, bold, nointense, intense, nounderline, underline, noitalic, italic." },
+        }
+    } else { fail UsageError { message: "error parsing flag --colors: unrecognized spec type '${bits[1]}'. Choose from: fg, bg, style, none." } }
+    if bits[0] == part { out } else { s.clone() }
+}
+
+/// A named color as its digit, others as the end of an escape code.
+priv fn color_code(value: str) -> str fails { UsageError } {
+    let names: [str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+    let low: str = std.text.ascii_lower_str(value)
+    for i in 0..8 { if names[i] == low { return "$i" } }
+    let parts: Vec<str> = value.split(",")
+    let numbers: Vec<u64> = []
+    for p in parts {
+        let n: u64 = 0
+        let digits: str = if p.starts_with("0x") { p[2..].clone() } else { p.clone() }
+        if digits.is_empty() { fail bad_color(value) }
+        for i in 0..digits.len() {
+            let d: u32 = hex_value(digits.byte(i).to_u32())
+            let base: u32 = if p.starts_with("0x") { 16 } else { 10 }
+            if d >= base { fail bad_color(value) }
+            n = n * base.to_u64() + d.to_u64()
+            if n > 255 { fail bad_color(value) }
+        }
+        numbers.push(n)
+    }
+    if numbers.len() == 1 { return "8;5;${numbers[0]}" }
+    if numbers.len() == 3 { return "8;2;${numbers[0]};${numbers[1]};${numbers[2]}" }
+    fail bad_color(value)
+}
+
+priv fn bad_color(value: str) -> UsageError {
+    UsageError { message: "error parsing flag --colors: unrecognized color name '$value'. Choose from: black, blue, green, red, cyan, magenta, yellow, white" }
+}
+
+/// The escape codes that turn this style on, without a reset first.
+pub fn Style.codes(s: Style) -> str {
+    let out: str = ""
+    if s.bold { out.push("\u{1B}[1m") }
+    if s.italic { out.push("\u{1B}[3m") }
+    if s.underline { out.push("\u{1B}[4m") }
+    for (code, digit) in [(s.fg.clone(), "3"), (s.bg.clone(), "4")] {
+        if code.is_empty() { continue }
+        out.push(if s.intense && code.len() == 1 { "\u{1B}[${digit}8;5;${code.byte(0) - 40u8}m" } else { "\u{1B}[$digit${code}m" })
+    }
+    out
+}
+
+pub fn Palette.new(changes: [str]) -> Palette fails { UsageError } {
+    let path = Style { fg: if std.os.windows() { "6" } else { "5" } }
+    let line = Style { fg: "2" }
+    let column = Style {}
+    let matched = Style { fg: "1", bold: true }
+    let highlight = Style {}
+    for c in changes {
+        path = path.change(c, "path")?
+        line = line.change(c, "line")?
+        column = column.change(c, "column")?
+        matched = matched.change(c, "match")?
+        highlight = highlight.change(c, "highlight")?
+    }
+    Palette { path: path.codes(), line: line.codes(), column: column.codes(), matched: matched.codes(), highlight: highlight.codes() }
+}
+
+// ---- hyperlinks ------------------------------------------------------
+
+/// The names `--hyperlink-format` knows.
+priv const LINK_NAMES: [(str, str); 13] = [
+    ("default", ""),
+    ("none", ""),
+    ("cursor", "cursor://file{path}:{line}:{column}"),
+    ("file", "file://{host}{path}"),
+    ("grep+", "grep+://{path}:{line}"),
+    ("kitty", "file://{host}{path}#{line}"),
+    ("macvim", "mvim://open?url=file://{path}&line={line}&column={column}"),
+    ("textmate", "txmt://open?url=file://{path}&line={line}&column={column}"),
+    ("vscode", "vscode://file{path}:{line}:{column}"),
+    ("vscode-insiders", "vscode-insiders://file{path}:{line}:{column}"),
+    ("vscodium", "vscodium://file{path}:{line}:{column}"),
+    ("zed", "zed://file{path}:{line}:{column}"),
+    ("", ""),
+]
+
+/// The format with a name replaced by what it stands for.
+priv fn hyperlink_format(value: str) -> str fails { UsageError } {
+    if value == "default" { return if std.os.windows() { "file://{path}" } else { "file://{host}{path}" } }
+    for (name, format) in LINK_NAMES { if name == value { return format.clone() } }
+    let at: u64 = 0
+    let seen: Vec<str> = []
+    while at < value.len() {
+        let c: u8 = value.byte(at)
+        if c == '}' { fail bad_link("unopened variable") }
+        if c != '{' { at += 1; continue }
+        let end: u64 = value.find_from("}", at) ?? { fail bad_link("unclosed variable") }
+        let name: str = value[at + 1..end].clone()
+        if !(name is "path" | "line" | "column" | "host" | "wslprefix") {
+            fail bad_link("invalid hyperlink format variable: '$name', choose from: path, line, column, host, wslprefix")
+        }
+        seen.push(name)
+        at = end + 1
+    }
+    if seen.is_empty() { fail bad_link("at least a {path} variable is required in a hyperlink format, or otherwise use a valid alias: default, none, cursor, file, grep+, kitty, macvim, textmate, vscode, vscode-insiders, vscodium, zed") }
+    if !seen.contains("path") { fail bad_link("the {path} variable is required in a hyperlink format") }
+    if seen.contains("column") && !seen.contains("line") { fail bad_link("the hyperlink format contains a {column} variable, but no {line} variable is present") }
+    let scheme: u64 = 0
+    while scheme < value.len() && (std.text.is_ascii_alnum(value.byte(scheme)) || value.byte(scheme) is '+' | '-' | '.') { scheme += 1 }
+    if scheme == 0 || scheme == value.len() || value.byte(scheme) != ':' { fail bad_link("the hyperlink format must start with a valid URL scheme, i.e., [0-9A-Za-z+-.]+:") }
+    value.clone()
+}
+
+priv fn bad_link(why: str) -> UsageError { UsageError { message: "error parsing flag --hyperlink-format: invalid hyperlink format: $why" } }
+
+/// A path as part of a URL.
+pub fn url_path(path: str) -> str {
+    let out: str = if path.starts_with("/") { "" } else { "/" }
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if std.text.is_ascii_alnum(b) || b >= 128 || b is '/' | ':' | '-' | '.' | '_' | '~' {
+            // Text is cut into bytes here, so put it together afterwards.
+            if b < 128 { out.push_byte(b) } else { out.push("%${std.text.fmt_hex_u64_upper(b.to_u64(), 2)}") }
+        } else { out.push("%${std.text.fmt_hex_u64_upper(b.to_u64(), 2)}") }
+    }
+    out
+}
+
+test "colors" {
+    let p: Palette = Palette.new(["match:fg:0,128,255", "match:style:underline", "path:bg:0x0C", "line:none", "column:fg:Red", "column:style:intense"])?
+    assert p.matched == "\u{1B}[1m\u{1B}[4m\u{1B}[38;2;0;128;255m"
+    assert p.path == "${if std.os.windows() { "\u{1B}[36m" } else { "\u{1B}[35m" }}\u{1B}[48;5;12m"
+    assert p.line == ""
+    assert p.column == "\u{1B}[38;5;9m"
+    for bad in ["x", "path:fg", "path:fg:mauve", "path:fg:256", "path:style:loud", "text:none", "path:hue:red"] {
+        let r = try { Palette.new([bad.clone()])? }
+        assert r.is_err()
+    }
+}
+
+test "hyperlink formats" {
+    assert hyperlink_format("vscode")? == "vscode://file{path}:{line}:{column}"
+    for bad in ["nope", "x{path", "x:{file}", "x:{line}", "x:{path}{column}", "{path}"] {
+        let r = try { hyperlink_format(bad)? }
+        assert r.is_err()
+    }
+    assert url_path("/a b/é") == "/a%20b/%C3%A9"
+}

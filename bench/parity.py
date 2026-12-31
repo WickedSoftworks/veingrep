@@ -50,7 +50,7 @@ def run(argv):
 def check(name, args, path, rgx=None):
     p = os.path.join(ROOT, path)
     v = run([VG, *args, p])
-    r = run([RG, "--no-config", "-nH", "--no-heading", "--color=never", *(rgx or args), p])
+    r = run([RG, "--no-config", "-nH", "--no-heading", "--color=never", "--path-separator=/", *(rgx or args), p])
     norm = lambda o: sorted(x.rstrip(b"\r") for x in o.splitlines() if b"binary file matches" not in x)
     ok = v[0] == r[0] and norm(v[1]) == norm(r[1])
     return ok, name, args, path, v, r, norm
@@ -97,7 +97,7 @@ print(f"CASES {len(cases)-fails}/{len(cases)} match ripgrep")
 put("evil.txt", "a" * 40 + "!\n")
 import time
 for pat in ("(a+)+b", "(a|aa)+$", "(a|a)*b"):
-    t = time.time(); c, _ = run([VG, "-E", pat, os.path.join(ROOT, "evil.txt")])
+    t = time.time(); c, _ = run([VG, pat, os.path.join(ROOT, "evil.txt")])
     print(f"evil {pat!r}: exit {c}, {time.time()-t:.2f}s")
 
 # random regexes over random small-alphabet files
@@ -118,7 +118,7 @@ for i in range(8):
     put(f"f/{i}.txt", "\n".join("".join(rnd.choice("aabbcc 1é") for _ in range(rnd.randint(0, 9))) for _ in range(40)))
 pats = [alt(0) for _ in range(FUZZ)]
 with ThreadPoolExecutor(8) as ex:
-    res = list(ex.map(lambda p: check("fuzz", ["-E", p], "f", ["-e", p]), pats))
+    res = list(ex.map(lambda p: check("fuzz", ["-e", p], "f"), pats))
 bad = [x for x in res if not x[0]]
 print(f"FUZZ {len(res)-len(bad)}/{len(res)} random patterns match ripgrep")
 for _, _, args, _, v, r, norm in bad[:8]:

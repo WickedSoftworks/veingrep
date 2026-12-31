@@ -1,19 +1,21 @@
 # What to look at next
 
-The earlier list (regex engine, per-file compile, tree walk, `--files`, dense output, parent
-`.gitignore`, scripts outside the repo) is done. Run `bench/parity.py` after any
-change, and `bench/bench.py` before claiming a speedup.
+ripgrep's options are all there. Run `bench/options.py` and `bench/parity.py` after any change, and
+`bench/bench.py` before claiming a speedup.
 
 ## Known differences from ripgrep
 
-- `\d` matches ASCII digits only. `\w` uses Blood's alphanumeric table plus `_` and U+0300-036F, so
-  a few unusual characters differ (it accepts `²`, and rejects `‿`).
-- UTF-16 is recognised only by its byte-order mark, like ripgrep. There is no `-E ENCODING` option.
-- A UTF-16 file is converted whole, on one thread, before it is searched.
-- `.ignore`, `.rgignore` and the global gitignore file are not read.
-- The binary check looks at the first 64 KiB only.
+The README lists the ones that users may notice. The rest:
+
+- `-P` runs on the PCRE engine in Blood's `regex` package.
+- `--sort none` gives a fixed order, ripgrep's changes from run to run.
+- `-U --null-data` with `^` or `$` in a binary file can select other lines.
+- With `--crlf -C1`, ripgrep ends the line between two files with `\n` when it uses threads. `vg`
+  always ends it like the others.
+- With `-L`, a link to a folder above the first one is reported as a loop, as in ripgrep 16.
 - File names that are not UTF-8 are untested.
-- No context lines (`-A -B -C`), `-m`, `-o`, `-g`, replacement or colour.
+- `--sort created` is refused on Windows, because Blood's `stat` leaves out the creation time there.
+- `bench/options.py` does not run on Windows.
 
 ## Speed ideas
 
@@ -25,6 +27,9 @@ change, and `bench/bench.py` before claiming a speedup.
 - `MAC_READERS` (5) was tuned on one M5 Pro. Try other values on other Macs.
 - Files of 8 MiB or more found by a folder walk are searched by one worker. Only files named
   directly are split up.
+- One large file is searched on one thread with `-A -B -C`, `--json`, `-m`, `-P -U`, and `-U -v`.
+  `--json` on a 54 MB log takes 130 ms, more than anything else measured there.
+- A file in another encoding is converted whole, on one thread, before it is searched.
 - `filter.blood` skips most of the data for patterns with no required text. Patterns it judges too
   loose (`[a-z]{5}`, `a|e`, `\w+\s+\w+`) still step through every byte. Its two cutoffs were measured
   on the Blood repository only.

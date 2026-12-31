@@ -1,0 +1,522 @@
+namespace veingrep
+
+// Reading files, searching many at once and printing in order.
+
+/// Files at least this large are mapped and searched in parallel.
+const BIG_FILE: u64 = 8388608
+/// Files handed to a worker at a time.
+const BATCH: u64 = 16
+/// Output is written in pieces of about this size.
+const WRITE: u64 = 262144
+
+/// All there is to know about one run. Read-only, shared by all workers.
+pub struct Job {
+    pub m: Matcher,
+    pub decoder: Decoder,
+    pub zip: bool = false,
+    /// A command whose output is searched instead of the file.
+    pub pre: str = "",
+    pub pre_globs: Vec<IgnoreRule> = [],
+    pub max_bytes: Option<u64> = .None,
+    pub mmap: Option<bool> = .None,
+    /// What goes between the output of two files.
+    pub between: Vec<u8> = [],
+    pub quiet: bool = false,
+    /// One match anywhere is enough.
+    pub one_is_enough: bool = false,
+    /// Measure how long each file takes.
+    pub timed: bool = false,
+    pub messages: bool = true,
+    pub threads: u64 = 1,
+}
+
+/// What a batch of files, or the whole run, came to.
+pub struct Report {
+    batch: u64 = 0,
+    out: std.bytes.Bytes,
+    pub found: bool = false,
+    pub failed: bool = false,
+    errors: Vec<str> = [],
+    /// Something was printed.
+    printed: bool = false,
+    pub tally: Tally = Tally {},
+}
+
+pub fn Report.new(batch: u64) -> Report { Report { batch, out: std.bytes.Bytes.new() } }
+
+pub fn Job.complain(job: Job, mut r: Report, message: str) needs { std.sys.Stdio } {
+    r.failed = true
+    if job.messages { std.sys.Stdio.eprintln("vg: $message") }
+}
+
+/// Write one file's output, with what goes between files before it.
+priv fn Job.print(job: Job, mut r: Report, bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if bytes.is_empty() { return }
+    if !job.quiet {
+        if r.printed && !job.between.is_empty() { std.sys.Stdio.write_out(job.between)? }
+        std.sys.Stdio.write_out(bytes)?
+    }
+    r.printed = true
+}
+
+priv fn Report.add(mut r: Report, more: Report) {
+    if more.found { r.found = true }
+    if more.failed { r.failed = true }
+    r.tally.add(more.tally)
+}
+
+// ---- one file --------------------------------------------------------
+
+/// Search a file's bytes, `raw`, and add what comes out to `r`.
+priv fn Job.search(job: Job, mut t: Tools, path: str, raw: [u8], explicit: bool, mut r: Report) needs { std.sys.Process, std.sys.Clock } {
+    let timer: Option<std.time.Timer> = if job.timed { .Some(std.time.Timer.start()) } else { .None }
+    let before: u64 = r.out.len()
+    if before > 0 { r.out.push_bytes(job.between) }
+    let start: u64 = r.out.len()
+    let unpacked: Vec<u8> = []
+    let changed: bool = false
+    if !job.pre.is_empty() || job.zip {
+        let result: Option<Vec<u8>> = try { job.unpack(path, raw)? } catch { UsageError { message } => { r.errors.push(message); r.failed = true; r.out.truncate(before); return } }
+        if result is .Some(bytes) { unpacked = bytes.clone(); changed = true }
+    }
+    let data: [u8] = if changed { unpacked } else { raw }
+    if job.max_bytes is .Some(most) { data = data[..std.num.min(most, data.len())] }
+    let o: Outcome = match job.decoder.decode(data) {
+        .Some(text) => search_text(job.m, mut t, text.view_of(), path, explicit, mut r.out),
+        .None => search_text(job.m, mut t, data[job.decoder.mark(data)..], path, explicit, mut r.out),
+    }
+    if t.gave_up {
+        t.gave_up = false
+        r.failed = true
+        r.errors.push("$path: PCRE2: error matching: match limit exceeded")
+    }
+    if timer is .Some(clock) { o.tally.nanos = clock.elapsed_ns() }
+    if o.begun { push_end(mut r.out, job.m.print, path, o.tally, o.binary) }
+    if o.found { r.found = true }
+    r.tally.add(o.tally)
+    if r.out.len() == start { r.out.truncate(before) }
+}
+
+/// The bytes to search instead of `raw`, if there are any.
+priv fn Job.unpack(job: Job, path: str, raw: [u8]) -> Option<Vec<u8>> needs { std.sys.Process } fails { UsageError } {
+    if job.uses_pre(path) {
+        // The command also gets the file as its standard input.
+        let words: str = "\"${job.pre}\" \"$path\""
+        let run: std.sys.BytesOutput = try {
+            if std.os.windows() { std.sys.run_bytes(tool(job.pre, [path.clone()]), std.u64.MAX)? }
+            else { std.sys.run_bytes(tool("/bin/sh", ["-c", "command -v \"$$0\" >/dev/null || exit 127; exec \"$$0\" \"$$1\" <\"$$1\"", job.pre.clone(), path.clone()]), std.u64.MAX)? }
+        } catch { std.sys.IoError { kind, .. } => fail UsageError { message: "$path: preprocessor command could not start: '$words': ${reason(kind)}" } }
+        if run.status == .Code(127) && run.stderr.is_empty() { fail UsageError { message: "$path: preprocessor command could not start: '$words': ${reason(.NotFound)}" } }
+        if run.status != .Code(0) { fail UsageError { message: "$path: preprocessor command failed: '$words': ${stderr_of(run)}" } }
+        return .Some(run.stdout.clone())
+    }
+    if !job.zip { return .None }
+    let args: Vec<str> = []
+    if raw.starts_with(b"\x1F\x8B") {
+        return try { .Some(std.compress.gzip.decompress(raw, std.u64.MAX)?) } catch { e => fail UsageError { message: "$path: not a complete gzip file" } }
+    }
+    if raw.starts_with(b"\x28\xB5\x2F\xFD") {
+        return try { .Some(std.compress.zstd.decompress(raw, std.u64.MAX)?) } catch { e => fail UsageError { message: "$path: not a complete zstd file" } }
+    }
+    let program: str = if raw.starts_with(b"BZh") { "bzip2" }
+        else if raw.starts_with(b"\xFD7zXZ\0") { "xz" }
+        else if raw.starts_with(b"\x04\x22\x4D\x18") { "lz4" }
+        else if path.ends_with(".lzma") { args.push("--format=lzma"); "xz" }
+        else if path.ends_with(".br") { "brotli" }
+        else if raw.starts_with(b"\x1F\x9D") { "uncompress" }
+        else { return .None }
+    if program != "uncompress" { args.push("-d") }
+    args.push("-c")
+    args.push(path.clone())
+    let run: std.sys.BytesOutput = try { std.sys.run_bytes(tool(program, args), std.u64.MAX)? } catch {
+        // Without the program, the file is searched as it is.
+        std.sys.IoError { .. } => return .None,
+    }
+    if run.status != .Code(0) { fail UsageError { message: "$path: ${stderr_of(run)}" } }
+    .Some(run.stdout.clone())
+}
+
+priv fn tool(program: str, args: [str]) -> std.sys.Command {
+    let c: std.sys.Command = std.sys.command(program)
+    for a in args { c.args.push(a.clone()) }
+    c
+}
+
+priv fn Job.uses_pre(job: Job, path: str) -> bool {
+    if job.pre.is_empty() { return false }
+    if job.pre_globs.is_empty() { return true }
+    let bytes: [u8] = std.bytes.of_str(path)
+    let name: u64 = if std.bytes.rfind_byte(bytes, '/') is .Some(i) { i + 1 } else { 0 }
+    let set = IgnoreSet { rules: job.pre_globs.clone(), skip: if path.starts_with("./") { 2 } else { 0 }, prefix: [], parent: .None }
+    verdict(set, bytes, bytes[name..], false) == .Some(true)
+}
+
+priv fn stderr_of(run: std.sys.BytesOutput) -> str {
+    if run.stderr.is_empty() { return "<stderr is empty>" }
+    let line: str = "-------------------------------------------------------------------------------"
+    "\n$line\n${std.text.from_utf8_lossy(run.stderr).trim()}\n$line"
+}
+
+// ---- many files ------------------------------------------------------
+
+/// Batches that are done but wait for an earlier one.
+priv struct Desk {
+    ready: Vec<Option<Report>>,
+    next: u64,
+    /// Someone is writing.
+    busy: bool,
+}
+
+/// The batches that can be written now, unless someone else is at it.
+priv fn Desk.take(mut d: Desk) -> Vec<Report> {
+    let out: Vec<Report> = []
+    if d.busy { return out }
+    while d.next < d.ready.len() {
+        let .Some(r) = Option.take(mut d.ready[d.next]) else { break }
+        out.push(move r)
+        d.next += 1
+    }
+    d.busy = !out.is_empty()
+    out
+}
+
+/// Search files in parallel. Output keeps the order of `files` and is
+/// written as soon as everything before it is there. `explicit` means that
+/// the user named them.
+pub fn search_files(job: Job, files: [str], explicit: bool, mut all: Report) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let batches: u64 = (files.len() + BATCH - 1) / BATCH
+    if batches == 0 { return }
+    let readers: u64 = reader_count(job.threads)
+    // Jumping is so cheap that the readers can do it all. Otherwise the
+    // remaining threads search while the readers read.
+    let workers: u64 = std.num.min(batches, if job.is_cheap() { readers } else { job.threads })
+    let reading = std.sync.Semaphore.new(readers)
+    let next = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(false)
+    let ready: Vec<Option<Report>> = []
+    for _ in 0..batches { ready.push(.None) }
+    let desk = std.sync.Mutex.new(Desk { ready, next: 0, busy: false })
+    let printed_before: bool = all.printed
+    let done: Vec<Report> = std.tasks.for_n_bounded(workers, workers, |_: u64| -> Report {
+        // What this worker found and wrote.
+        let sum = Report.new(0)
+        sum.printed = printed_before
+        let t = Tools.new(job.m)
+        let data = std.bytes.Bytes.new()
+        // Where each file of the batch starts in `data`, then the end.
+        let starts: Vec<u64> = []
+        while !stop.load(std.sync.Ordering.Relaxed) {
+            let batch: u64 = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if batch >= batches { break }
+            let r = Report.new(batch)
+            let part: [str] = files[batch * BATCH..std.num.min((batch + 1) * BATCH, files.len())]
+            data.clear()
+            starts.clear()
+            // `.None` for a file that could not be read.
+            let maps: Vec<Option<Option<std.ReadMap>>> = []
+            reading.acquire(1)
+            for path in part {
+                let start: u64 = data.len()
+                starts.push(start)
+                if job.uses_pre(path) { maps.push(.Some(.None)); continue }
+                let map: Result<Option<std.ReadMap>, std.sys.IoError> = try { load(path, mut data)? }
+                match map {
+                    .Ok(m) => maps.push(.Some(move m)),
+                    .Err(e) => { maps.push(.None); data.truncate(start); r.failed = true; r.errors.push("$path: ${reason(e.kind)}") },
+                }
+            }
+            reading.release(1)
+            starts.push(data.len())
+            let i: u64 = 0
+            for file in move maps {
+                let at: u64 = i
+                i += 1
+                let .Some(map) = move file else { continue }
+                match move map {
+                    .Some(m) => {
+                        if !stop.load(std.sync.Ordering.Relaxed) { job.search(mut t, part[at], std.ReadMap.view_of(m), explicit, mut r) }
+                        let _ = try std.ReadMap.close(move m)
+                    },
+                    .None => if !stop.load(std.sync.Ordering.Relaxed) { job.search(mut t, part[at], data.view_range(starts[at], starts[at + 1]), explicit, mut r) },
+                }
+                if r.found && job.one_is_enough { stop.store(true, std.sync.Ordering.Relaxed) }
+            }
+            sum.add(r)
+            let mine: Vec<Report> = desk.with { mut d => d.ready[batch] = .Some(move r); d.take() }
+            while !mine.is_empty() {
+                let ok: bool = try { job.write_all(mut sum, mine)?; true } catch { std.sys.IoError { .. } => false }
+                if !ok { sum.failed = true; stop.store(true, std.sync.Ordering.Relaxed); break }
+                mine = desk.with { mut d => d.busy = false; d.take() }
+            }
+        }
+        sum
+    })
+    let _ = std.sync.Mutex.into_inner(move desk)
+    for r in done { all.add(r); if r.printed { all.printed = true } }
+}
+
+/// Write finished batches, small ones together.
+priv fn Job.write_all(job: Job, mut sum: Report, batches: [Report]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for r in batches { for e in r.errors { job.complain(mut sum, e) } }
+    if job.quiet { return }
+    let pending = std.bytes.Bytes.new()
+    for r in batches {
+        if r.out.is_empty() { continue }
+        if sum.printed { pending.push_bytes(job.between) }
+        sum.printed = true
+        if pending.len() + r.out.len() > WRITE && !pending.is_empty() {
+            std.sys.Stdio.write_out(pending)?
+            pending.clear()
+        }
+        if r.out.len() > WRITE { std.sys.Stdio.write_out(r.out)? } else { pending.push_bytes(r.out.view_of()) }
+    }
+    if !pending.is_empty() { std.sys.Stdio.write_out(pending)? }
+}
+
+/// Append a file to `data`, or map it into memory if it is a large one.
+priv fn load(path: str, mut data: std.bytes.Bytes) -> Option<std.ReadMap> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { let _ = try std.sys.Fs.close(move fd); () }
+    let start: u64 = data.len()
+    while true {
+        if data.cap() - data.len() < 65536 { data.reserve(std.num.max(data.len(), 1048576)) }
+        if std.sys.Fs.read_some_max(fd, mut data, std.u64.MAX)? == 0 { return .None }
+        if data.len() - start < BIG_FILE / 2 { continue }
+        let map: Option<std.ReadMap> = try { .Some(std.sys.Fs.mmap_ro_fd(fd)?) } catch { std.sys.IoError { .. } => .None }
+        match move map { .Some(m) => { data.truncate(start); return .Some(move m) }, .None => {} }
+    }
+    .None
+}
+
+/// Whether most of the data will be jumped over.
+priv fn Job.is_cheap(job: Job) -> bool { can_jump(job.m.re) && !job.zip && job.pre.is_empty() && !job.m.multiline && !job.m.invert && !job.m.spans && !job.m.print.passthru }
+
+// ---- one large file --------------------------------------------------
+
+/// Search a file the user named.
+pub fn search_named(job: Job, path: str, size: u64, mut all: Report) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let direct: bool = !job.uses_pre(path)
+    if direct && (size >= BIG_FILE || job.mmap == .Some(true)) && job.mmap != .Some(false) && size > 0 {
+        let mapped: Option<std.ReadMap> = try { .Some(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?) } catch { std.sys.IoError { .. } => .None }
+        match mapped {
+            .Some(map) => {
+                defer { let _ = try std.ReadMap.close(move map); () }
+                job.search_whole(std.ReadMap.view_of(map), path, mut all)?
+                return
+            },
+            .None => {},
+        }
+    }
+    let data = std.bytes.Bytes.new()
+    if direct { std.sys.Fs.read_into(path, mut data)? }
+    job.search_whole(data.view_of(), path, mut all)?
+}
+
+priv fn Job.search_whole(job: Job, data: [u8], path: str, mut all: Report) needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    if data.len() >= BIG_FILE && job.splits() {
+        if job.decoder.decode(data) is .Some(text) { if job.search_big(text.view_of(), path, mut all)? { return } }
+        else if job.search_big(data[job.decoder.mark(data)..], path, mut all)? { return }
+    }
+    let t = Tools.new(job.m)
+    if job.decoder.reads_as_is(data) && !job.zip && job.max_bytes.is_none() { job.look_ahead(mut t, data[job.decoder.mark(data)..]) }
+    let r = Report.new(0)
+    job.search(mut t, path, data, true, mut r)
+    for e in r.errors { job.complain(mut all, e) }
+    all.add(r)
+    job.print(mut all, r.out)?
+}
+
+/// For a pattern that spans lines, find every match in a large file in
+/// parallel.
+priv fn Job.look_ahead(job: Job, mut t: Tools, data: [u8]) needs { std.tasks.Tasks } {
+    let m: Matcher = job.m
+    let lists: bool = m.mode == .FilesWithMatches || m.mode == .FilesWithoutMatch
+    if !m.multiline || lists || m.invert || m.pcre.is_some() || m.print.max_count.is_some() || job.threads < 2 || data.len() < BIG_FILE || !worth_a_look(m, data) { return }
+    let pieces: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    while start < data.len() {
+        let end: u64 = std.num.min(std.bytes.find_byte(data, std.num.min(start + PIECE, data.len()), data.len(), NEWLINE_BYTE) + 1, data.len())
+        // An empty match may be behind the last byte.
+        pieces.push((start, if end == data.len() { end + 1 } else { end }))
+        start = end
+    }
+    let found: Vec<(Vec<Span>, bool)> = std.tasks.for_n_bounded(pieces.len(), job.threads, |i: u64| -> (Vec<Span>, bool) {
+        let own = Tools.new(m)
+        let list: Vec<Span> = []
+        // A match may reach into the next piece, but not without end.
+        let to: u64 = std.num.min(pieces[i].1 + PIECE, data.len())
+        let complete: bool = matches_in(m, mut own, data[..to], pieces[i].0, pieces[i].1, to == data.len(), mut list)
+        (list, complete)
+    })
+    t.known = join_matches(m, mut t, data, pieces, found)
+    t.known_size = data.len()
+}
+
+/// Whether pieces of a file can be searched on their own.
+priv fn Job.splits(job: Job) -> bool {
+    let p: Print = job.m.print
+    !job.zip && job.threads > 1 && !job.m.multiline && job.m.mode != .Json && job.max_bytes.is_none() && p.max_count.is_none() && !p.stop_on_nonmatch && p.before == 0 && p.after == 0 && !p.passthru
+}
+
+/// Search one large file in parallel pieces that end at line ends. If it
+/// turns out to be binary, nothing is done and the answer is no.
+priv fn Job.search_big(job: Job, data: [u8], path: str, mut all: Report) -> bool needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let m: Matcher = job.m
+    let wary: bool = m.binary != .Text && m.print.eol != 0
+    if wary && binary_offset(data).is_some() { return false }
+    let timer: Option<std.time.Timer> = if job.timed { .Some(std.time.Timer.start()) } else { .None }
+    let sum = Tally { files: 1, searched: data.len() }
+    let binary = std.sync.Atomic.new(false)
+    let size: u64 = std.num.max(data.len() / 64, PIECE)
+    let pieces: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    while start < data.len() {
+        let end: u64 = data.len()
+        if start + size < end { end = std.num.min(end, std.bytes.find_byte(data, start + size, end, m.print.eol) + 1) }
+        pieces.push((start, end))
+        start = end
+    }
+    if m.mode != .Matches {
+        let lists: bool = m.mode == .FilesWithMatches || m.mode == .FilesWithoutMatch
+        let stop = std.sync.Atomic.new(false)
+        let stats: bool = m.print.stats
+        let counts: Vec<(u64, Tally)> = std.tasks.for_n_bounded(pieces.len(), job.threads, |i: u64| -> (u64, Tally) {
+            let own = Tally {}
+            if lists && !stats && stop.load(std.sync.Ordering.Relaxed) { return (0, own) }
+            let t = Tools.new(m)
+            let part: [u8] = data[pieces[i].0..pieces[i].1]
+            if !lists {
+                if wary && std.bytes.find_byte(part, 0, part.len(), 0) < part.len() { binary.store(true, std.sync.Ordering.Relaxed) }
+                if binary.load(std.sync.Ordering.Relaxed) { return (0, own) }
+                if stats { tally_all(m, mut t, part, .None, mut own) }
+                return (if !stats { total(m, mut t, part, .None) } else if m.mode == .CountMatches { own.matches } else { own.lines }, own)
+            }
+            if stats { tally_all(m, mut t, part, .None, mut own); return (std.num.min(own.lines, 1), own) }
+            if !any_line(m, mut t, part) { return (0, own) }
+            stop.store(true, std.sync.Ordering.Relaxed)
+            (1, own)
+        })
+        if binary.load(std.sync.Ordering.Relaxed) { return false }
+        let n: u64 = 0
+        for c in counts { n += c.0; sum.add(c.1) }
+        if n > 0 { sum.files_matched = 1 }
+        if timer is .Some(clock) { sum.nanos = clock.elapsed_ns() }
+        all.tally.add(sum)
+        let out = std.bytes.Bytes.new()
+        push_summary(m, path, n, mut out)
+        if (n > 0) != (m.mode == .FilesWithoutMatch) { all.found = true }
+        job.print(mut all, out)?
+        return true
+    }
+    // Line numbers first, so that each piece can print its own.
+    let numbers: bool = m.print.line_number
+    let newlines: Vec<u64> = std.tasks.for_n_bounded(pieces.len(), job.threads, |i: u64| -> u64 {
+        let part: [u8] = data[pieces[i].0..pieces[i].1]
+        if wary && std.bytes.find_byte(part, 0, part.len(), 0) < part.len() { binary.store(true, std.sync.Ordering.Relaxed) }
+        if numbers { std.bytes.count_byte(part, m.print.eol) } else { 0 }
+    })
+    if binary.load(std.sync.Ordering.Relaxed) { return false }
+    let lines: Vec<u64> = []
+    let line: u64 = 1
+    for n in newlines { lines.push(line); line += n }
+    let prefix: Vec<u8> = row_prefix(m, path)
+    let results: Vec<(std.bytes.Bytes, Tally)> = std.tasks.for_n_bounded(pieces.len(), job.threads, |i: u64| -> (std.bytes.Bytes, Tally) {
+        let own = Tally {}
+        let t = Tools.new(m)
+        let out = std.bytes.Bytes.new()
+        let part: [u8] = data[pieces[i].0..pieces[i].1]
+        if m.plain { emit_lines(m, mut t, part, prefix, lines[i], mut out) } else {
+            let g = Pager.within(lines[i], pieces[i].0)
+            g.run(m, mut t, part, path, 0, true, mut out)
+            own.lines = g.tally.lines
+            own.matches = g.tally.matches
+        }
+        (out, own)
+    })
+    let first = std.bytes.Bytes.new()
+    if m.print.heading && m.print.path { push_path_line(mut first, m.print, path) }
+    for (out, own) in results {
+        if out.is_empty() { continue }
+        if sum.files_matched == 0 { sum.files_matched = 1; sum.printed = printed_size(m.print, first) }
+        sum.printed += printed_size(m.print, out)
+        sum.add(own)
+        if !all.found || !first.is_empty() { job.print(mut all, first)? }
+        first.clear()
+        all.found = true
+        if !job.quiet { std.sys.Stdio.write_out(out)? }
+        all.printed = true
+    }
+    if timer is .Some(clock) { sum.nanos = clock.elapsed_ns() }
+    all.tally.add(sum)
+    true
+}
+
+// ---- standard input --------------------------------------------------
+
+/// Search standard input as it comes in, so that `tail -f log | vg x`
+/// shows matches at once.
+pub fn search_stdin(job: Job, mut all: Report) needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let m: Matcher = job.m
+    let buf = std.bytes.Bytes.new()
+    let got: u64 = std.sys.Stdio.read_in(mut buf)?
+    let streams: bool = !m.multiline && !job.timed && job.max_bytes.is_none() && job.decoder.reads_as_is(buf.view_of())
+    if !streams {
+        while std.sys.Stdio.read_in(mut buf)? > 0 {}
+        job.search_whole(buf.view_of(), STDIN_NAME, mut all)?
+        return
+    }
+    let t = Tools.new(m)
+    let g = Pager.new(1, 0)
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    // How much of `buf` has been searched.
+    let from: u64 = job.decoder.mark(buf.view_of())
+    if from > 0 { buf.consume(from); from = 0 }
+    let nul: Option<u64> = .None
+    let rows: bool = m.mode == .Matches
+    let prefix: Vec<u8> = row_prefix(m, STDIN_NAME)
+    while true {
+        let last: bool = got == 0
+        // Whole lines only, until there is no more.
+        let to: u64 = if last { buf.len() } else if std.bytes.rfind_byte(buf.view_range(from, buf.len()), m.print.eol) is .Some(i) { from + i + 1 } else { from }
+        if m.binary != .Text && m.print.eol != 0 && nul.is_none() {
+            let hit: u64 = std.bytes.find_byte(buf.view_of(), from, buf.len(), 0)
+            if hit < buf.len() { nul = .Some(g.base + hit); g.hush = 0 }
+        }
+        if to > from || last {
+            let data: [u8] = buf.view_range(0, to)
+            if !rows {
+                if m.mode == .Count || m.mode == .CountMatches {
+                    n += total(m, mut t, data[from..], if m.print.max_count is .Some(most) { .Some(most - n) } else { .None })
+                    if m.print.max_count == .Some(n) { break }
+                } else if m.print.max_count != .Some(0) && any_line(m, mut t, data[from..]) { n = 1; break }
+                g.shown = to
+            } else {
+                if nul.is_some() {
+                    g.run(m, mut t, nul_as_newline(data), STDIN_NAME, from, last, mut out)
+                } else if m.plain {
+                    emit_lines(m, mut t, data[from..], prefix, g.line, mut out)
+                    if m.print.line_number { g.line += std.bytes.count_byte(data[from..], m.print.eol) }
+                    g.counted = to
+                    g.shown = to
+                    if !out.is_empty() { g.blocks += 1 }
+                } else { g.run(m, mut t, data, STDIN_NAME, from, last, mut out) }
+                if g.blocks > 0 { all.found = true }
+                if !out.is_empty() { if !job.quiet { std.sys.Stdio.write_out(out)? }; all.printed = true; out.clear() }
+                if g.finished(m) || g.hushed { break }
+            }
+        }
+        if last { break }
+        // Keep what may still be printed as context.
+        let keep: u64 = g.keep_from(m, buf.view_range(0, to), to)
+        if keep > 0 { g.forget(m, buf.view_range(0, keep)); buf.consume(keep) }
+        from = to - keep
+        got = std.sys.Stdio.read_in(mut buf)?
+    }
+    if !rows {
+        push_summary(m, STDIN_NAME, n, mut out)
+        if (n > 0) != (m.mode == .FilesWithoutMatch) { all.found = true }
+    } else if nul is .Some(at) { if g.blocks > 0 && (g.hushed || m.print.max_count != .Some(g.blocks)) { push_binary(mut out, m.print, STDIN_NAME, at, false) } }
+    all.tally.files += 1
+    if !out.is_empty() && !job.quiet { std.sys.Stdio.write_out(out)?; all.printed = true }
+}

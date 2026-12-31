@@ -1,0 +1,110 @@
+namespace veingrep
+
+// File types: `-t`, `-T` and what defines them.
+
+/// Which file names the chosen types take.
+pub struct TypeFilter {
+    /// `*.ext` globs by extension, with the place of the choice.
+    by_ext: Map<str, u64>,
+    /// Names without wildcards.
+    by_name: Map<str, u64>,
+    others: Vec<(Vec<u8>, u64)>,
+    /// For each choice, whether it takes files or leaves them out.
+    takes: Vec<bool>,
+    /// Files of no chosen type are left out.
+    selects: bool,
+}
+
+/// The types with every change made to them, sorted.
+pub fn type_table(changes: [TypeChange]) -> Vec<(str, Vec<str>)> fails { UsageError } {
+    let table: Vec<(str, Vec<str>)> = []
+    for (name, globs) in TYPES { table.push((name.clone(), globs.split(", "))) }
+    for c in changes {
+        match c.action {
+            .Clear => { for i in 0..table.len() { if table[i].0 == c.text { let _ = try { table.remove(i)?; () }; break } } },
+            .Add => {
+                let parts: Vec<str> = c.text.split(":")
+                if parts.len() < 2 || parts[0].is_empty() || parts[0] == "all" { fail bad_type() }
+                for i in 0..parts[0].len() { if !std.text.is_ascii_alnum(parts[0].byte(i)) && parts[0].byte(i) < 128 { fail bad_type() } }
+                let globs: Vec<str> = []
+                if parts.len() == 2 { if parts[1].is_empty() { fail bad_type() }; globs.push(parts[1].clone()) }
+                else if parts.len() == 3 && parts[1] == "include" {
+                    let names: Vec<str> = parts[2].split(",")
+                    for n in names {
+                        let at: u64 = place_of(table, n) ?? { fail bad_type() }
+                        for g in table[at].1 { globs.push(g.clone()) }
+                    }
+                } else { fail bad_type() }
+                let at: u64 = place_of(table, parts[0]) ?? { table.push((parts[0].clone(), [])); table.len() - 1 }
+                for g in globs { table[at].1.push(g.clone()) }
+            },
+            _ => {},
+        }
+    }
+    table.sort_by { (a: (str, Vec<str>), b: (str, Vec<str>)) -> std.Ordering => a.0.cmp(b.0) }
+    for t in mut table { t.1.sort() }
+    table
+}
+
+priv fn bad_type() -> UsageError { UsageError { message: "invalid definition (format is type:glob, e.g., html:*.html)" } }
+
+priv fn place_of(table: [(str, Vec<str>)], name: str) -> Option<u64> {
+    for i in 0..table.len() { if table[i].0 == name { return .Some(i) } }
+    .None
+}
+
+/// The filter for `-t` and `-T`, or `None` if there are none.
+pub fn TypeFilter.of(changes: [TypeChange]) -> Option<TypeFilter> fails { UsageError } {
+    let table: Vec<(str, Vec<str>)> = type_table(changes)?
+    let f = TypeFilter { by_ext: Map.new(), by_name: Map.new(), others: [], takes: [], selects: false }
+    for c in changes {
+        if !(c.action is .Select | .Exclude) { continue }
+        let takes: bool = c.action == .Select
+        if takes { f.selects = true }
+        if c.text != "all" && place_of(table, c.text).is_none() { fail UsageError { message: "unrecognized file type: ${c.text}" } }
+        for (name, globs) in table {
+            if c.text != "all" && c.text != name { continue }
+            for g in globs { for one in expand(std.bytes.of_str(g)) { f.add(one, takes) } }
+        }
+    }
+    if f.takes.is_empty() { .None } else { .Some(f) }
+}
+
+priv fn TypeFilter.add(mut f: TypeFilter, glob: [u8], takes: bool) {
+    let place: u64 = f.takes.len()
+    f.takes.push(takes)
+    let plain: bool = true
+    for i in 0..glob.len() { if glob[i] is '*' | '?' | '[' | '\\' && i > 0 { plain = false } }
+    let text: str = std.text.from_utf8_lossy(glob)
+    if plain && glob.len() > 2 && glob[0] == '*' && glob[1] == '.' && std.bytes.find_byte(glob, 2, glob.len(), '.') == glob.len() {
+        let _ = f.by_ext.insert(text[2..].clone(), place)
+    } else if plain && !glob.is_empty() && !(glob[0] is '*' | '?' | '[' | '\\') { let _ = f.by_name.insert(text, place) }
+    else { f.others.push((glob.to_vec(), place)) }
+}
+
+/// Take the file (`false`), leave it out (`true`), or no opinion. The last
+/// choice that knows the name wins.
+pub fn TypeFilter.verdict(f: TypeFilter, name: str) -> Option<bool> {
+    let best: Option<u64> = f.by_name.get_cloned_str(name)
+    if std.bytes.rfind_byte(std.bytes.of_str(name), '.') is .Some(dot) {
+        if f.by_ext.get_cloned_str(name[dot + 1..]) is .Some(i) { if best.is_none() || i > (best ?? 0) { best = .Some(i) } }
+    }
+    for (pattern, i) in f.others { if (best.is_none() || i > (best ?? 0)) && glob(pattern, std.bytes.of_str(name)) { best = .Some(i) } }
+    if best is .Some(i) { return .Some(!f.takes[i]) }
+    if f.selects { .Some(true) } else { .None }
+}
+
+priv fn pick(action: TypeAction, text: str) -> TypeChange { TypeChange { action, text: text.clone() } }
+
+test "file types" {
+    let f: TypeFilter = TypeFilter.of([pick(.Select, "rust"), pick(.Select, "make"), pick(.Exclude, "make")])? ?? { assert false; return }
+    assert f.verdict("a.rs") == .Some(false)
+    assert f.verdict("a.b.rs") == .Some(false)
+    assert f.verdict("Makefile") == .Some(true)
+    assert f.verdict("a.txt") == .Some(true)
+    let g: TypeFilter = TypeFilter.of([pick(.Add, "foo:*.{foo,fu}"), pick(.Add, "bar:include:foo,c"), pick(.Exclude, "bar")])? ?? { assert false; return }
+    assert g.verdict("a.fu") == .Some(true)
+    assert g.verdict("a.c") == .Some(true)
+    assert g.verdict("a.txt") == .None
+    for bad in ["nope"] { let r = try { TypeFilter.of([pick(.Select, bad)])? }; assert r.is_err() }
+}

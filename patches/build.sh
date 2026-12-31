@@ -12,6 +12,8 @@ trap 'rm -rf "$work"' EXIT
 git -C "$1" archive v0.0.28 | tar -x -C "$work"
 mkdir "$work/apps/veingrep"
 cp "$here"/../*.blood "$work/apps/veingrep/"
+# Inside Blood's own repository, `regex` is a neighbour and needs no lock.
+sed 's/, source: \.Blood//' "$here/../package.blood" > "$work/apps/veingrep/package.blood"
 cd "$work"
 for name in 0002-std-fs-read-into-spare-room 0003-std-fs-list-end-flag; do
     patch -s -p1 < "$here/$name.patch"
