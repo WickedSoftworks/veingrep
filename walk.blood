@@ -77,6 +77,15 @@ pub fn slashes(path: str) -> str {
     if std.os.windows() { std.text.replace(path, "\\", "/") } else { path.clone() }
 }
 
+/// `path` as seen from the folder `from`, in full and with `/`. The plain
+/// functions in `std.path` take `C:/x` for a relative path.
+pub fn whole_path(from: str, path: str) -> str { whole_path_in(std.path.host_flavor(), from, path) }
+
+priv fn whole_path_in(flavor: std.path.PathFlavor, from: str, path: str) -> str {
+    let full: str = std.path.normalize_in(flavor, std.path.join_in(flavor, from, path))
+    if flavor is .Windows { std.text.replace(full, "\\", "/") } else { full }
+}
+
 pub fn why(e: std.sys.IoError) -> str { reason(e.kind) }
 
 priv fn reason(kind: std.sys.IoKind) -> str {
@@ -187,12 +196,12 @@ priv fn git_folder(path: str) -> str needs { std.sys.Fs } {
     if !text.starts_with("gitdir: ") { return path.clone() }
     let up: str = path[..path.len() - 4].clone()
     let dir: str = text[8..].trim().clone()
-    let full: str = if std.path.is_abs(dir) { dir } else { std.path.join(up, dir) }
+    let full: str = whole_path(up, dir)
     let common: str = try { std.text.from_utf8(std.sys.Fs.read("$full/commondir")?)?.trim().clone() } catch {
         std.sys.IoError { .. } => return full,
         std.Malformed { .. } => return full,
     }
-    if std.path.is_abs(common) { common } else { std.path.join(full, common) }
+    whole_path(full, common)
 }
 
 /// Ignore sets that apply to `root` from the folders above it, and whether
@@ -201,12 +210,12 @@ priv fn sets_above(w: Walk, root: str, mut steps: Vec<Step>) -> (Vec<IgnoreSet>,
     let chains = Chains { heads: [.None, .None, .None, .None] }
     let sets: Vec<IgnoreSet> = []
     if w.cwd.is_empty() || (!w.parents && !w.follow) { return (sets, chains, false) }
-    let full: str = slashes(std.path.normalize(if std.path.is_abs(root) { root.clone() } else { std.path.join(w.cwd, root) }))
+    let full: str = whole_path(w.cwd, root)
     // The folders above `full`, innermost first.
     let chain: Vec<str> = []
     let at: str = full.clone()
     while true {
-        let up: str = try { slashes(std.path.parent(at)?) } catch { std.NotFound => break }
+        let up: str = try { std.path.parent(at)? } catch { std.NotFound => break }
         if up == at || up.is_empty() { break }
         chain.push(up.clone())
         at = up
@@ -263,7 +272,7 @@ pub fn Tree.at(w: Walk, root: str) -> Tree needs { std.sys.Fs } {
     let (sets, above, repo) = sets_above(w, root, mut steps)
     // Globs and the like are about paths from the current folder.
     let skip: u64 = if root == "." || root.starts_with("./") { 2 }
-        else if std.path.is_abs(root) && !w.cwd.is_empty() && root.starts_with(w.cwd) && (root.len() == w.cwd.len() || root.byte(w.cwd.len()) == '/') { w.cwd.len() + 1 }
+        else if std.path.is_abs_in(std.path.host_flavor(), root) && !w.cwd.is_empty() && root.starts_with(w.cwd) && (root.len() == w.cwd.len() || root.byte(w.cwd.len()) == '/') { w.cwd.len() + 1 }
         else { 0 }
     let r = Rules { globs: .None, picky: false, global: .None, files: [], dev: 0 }
     if !w.globs.is_empty() {
@@ -358,6 +367,14 @@ pub fn sort_files(move files: Vec<str>, key: SortKey, reverse: bool) -> Vec<str>
     let out: Vec<str> = []
     for (_, f) in move keyed { out.push(move f) }
     out
+}
+
+test "full paths on every system" {
+    assert whole_path_in(.Posix, "/a/b", "c/../d") == "/a/b/d"
+    assert whole_path_in(.Posix, "/a/b", "/c") == "/c"
+    assert whole_path_in(.Windows, "D:/a/b", "C:/c/d") == "C:/c/d"
+    assert whole_path_in(.Windows, "D:/a/b", "c\\.\\d") == "D:/a/b/c/d"
+    assert whole_path_in(.Windows, "D:/a/b", ".") == "D:/a/b"
 }
 
 test "paths sort folder by folder" {

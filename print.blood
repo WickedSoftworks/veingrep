@@ -111,7 +111,7 @@ priv fn push_shown(mut out: std.bytes.Bytes, p: Print, path: str) {
 priv fn open_link(mut out: std.bytes.Bytes, p: Print, path: str, line: Option<u64>, column: Option<u64>) -> bool {
     let .Some(link) = p.link else { return false }
     if p.color.is_none() || path == STDIN_NAME { return false }
-    let full: str = std.path.normalize(if std.path.is_abs(path) { path.clone() } else { std.path.join(link.cwd, path) })
+    let full: str = whole_path(link.cwd, path)
     out.push_str("\u{1B}]8;;")
     let at: u64 = 0
     while at < link.format.len() {
