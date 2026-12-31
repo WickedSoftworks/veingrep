@@ -218,7 +218,7 @@ pub fn flags() -> Vec<Flag> {
         flag("", "context-separator", "SEPARATOR", "no-context-separator", .Output, "What to print between groups of context lines."),
         flag("", "field-context-separator", "SEPARATOR", "", .Output, "What separates path, line number and text on context lines."),
         flag("", "field-match-separator", "SEPARATOR", "", .Output, "What separates path, line number and text on matching lines."),
-        flag("", "fancy", "", "no-fancy", .Output, "Make the output nice to look at: names colored by file type, how much was found in each file, line numbers that line up, and totals. Long lines are cut to fit the terminal."),
+        flag("", "fancy", "", "no-fancy", .Output, "Make the output nice to look at: names colored by file type, how much was found in each file, line numbers that line up, and totals. Long lines are cut to fit the terminal. Like colors, it is left out when the output is not a terminal, unless --color=always is given."),
         flag("", "heading", "", "no-heading", .Output, "Print the path once above the matches of each file (the default on a terminal)."),
         flag("h", "help", "", "", .Output, "Print the options; --help explains each one."),
         flag("", "hostname-bin", "COMMAND", "", .Output, "A command that prints this computer's name, for hyperlinks."),
