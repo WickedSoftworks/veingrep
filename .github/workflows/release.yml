@@ -1,0 +1,124 @@
+name: Release
+
+# What gets published, where X.Y.Z is the version in package.blood:
+#   push to main           prerelease vX.Y.Z-dev.N, automatically
+#   push tag vX.Y.Z-rc.N   release candidate (GitHub also marks it as a prerelease)
+#   push tag vX.Y.Z        full release
+# Nothing is published unless the tests pass and the results match ripgrep on
+# every platform.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    # Only applies to main; tags always build.
+    paths-ignore: ["**.md", "bench/**", "patches/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - id: version
+        shell: bash
+        run: |
+          base=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)
+          if ! grep -qxF "const VERSION: str = \"$base\"" main.blood; then
+            echo "::error::VERSION in main.blood is not $base, the version in package.blood"
+            exit 1
+          fi
+          version="$base-dev.$GITHUB_RUN_NUMBER"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version=${GITHUB_REF_NAME#v}
+            if [[ ! "$version" =~ ^"$base"(-rc\.[1-9][0-9]*)?$ ]]; then
+              echo "::error::tag $GITHUB_REF_NAME should be v$base or v$base-rc.N, to match package.blood"
+              exit 1
+            fi
+          fi
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    name: build ${{ matrix.platform }}
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - platform: macos-arm64
+            runner: macos-15
+            rg: ripgrep-15.2.0-aarch64-apple-darwin
+            rg_sha256: 3750b2e93f37e0c692657da574d7019a101c0084da05a790c83fd335bad973e4
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            rg: ripgrep-15.2.0-x86_64-unknown-linux-musl
+            rg_sha256: 33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      RG: ${{ matrix.rg }}
+      RG_SHA256: ${{ matrix.rg_sha256 }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install the linker
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends lld
+      - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+        with:
+          version: 0.0.28
+      - name: Test
+        run: blood check && blood test
+      - name: Build
+        run: .github/build.sh "$VERSION" "$PLATFORM" dist
+      - name: Compare the finished program with ripgrep
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download 15.2.0 -R BurntSushi/ripgrep -p "$RG.tar.gz" -D "$RUNNER_TEMP"
+          echo "$RG_SHA256  $RUNNER_TEMP/$RG.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/$RG.tar.gz" -C "$RUNNER_TEMP"
+          tar -xzf "dist/vg-$VERSION-$PLATFORM.tar.gz" -C "$RUNNER_TEMP"
+          python3 bench/parity.py "$RUNNER_TEMP/vg-$VERSION-$PLATFORM/vg" "$RUNNER_TEMP/$RG/rg" 1 500
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+      - shell: bash
+        run: |
+          final="v${VERSION%%-*}"
+          if [ "v$VERSION" != "$final" ] && gh release view "$final" > /dev/null 2>&1; then
+            echo "::error::$final is already released. Raise the version in package.blood and main.blood."
+            exit 1
+          fi
+          kind=--prerelease
+          if [ "v$VERSION" = "$final" ]; then kind=--latest; fi
+          cd dist
+          sha256sum -- *.tar.gz > SHA256SUMS.txt
+          gh release create "v$VERSION" "$kind" --target "$GITHUB_SHA" --title "vg $VERSION" --generate-notes -- *.tar.gz SHA256SUMS.txt
