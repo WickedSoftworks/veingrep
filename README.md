@@ -69,7 +69,7 @@ Exit codes: 0 = found, 1 = not found, 2 = bad option, bad pattern, or something 
 - The settings file is `VG_CONFIG_PATH`, not `RIPGREP_CONFIG_PATH`. `VG_THREADS` sets the number of
   threads, like `-j`.
 - A character cut off at the very end of a file in an old encoding prints as `�`. ripgrep drops it.
-- `--sort created` does not work on Windows. It stops with an error.
+- `--sort created` works on Linux, where ripgrep's own build refuses it. On Windows `vg` refuses it.
 - In a binary file, a zero byte ends a line, as in ripgrep on macOS. On Linux, ripgrep counts such
   lines differently unless you give it `--no-mmap`.
 - With `-m` and `-A` or `-v`, "bytes searched" in `--stats` can be off by a line.

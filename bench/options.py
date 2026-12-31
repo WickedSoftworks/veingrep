@@ -22,10 +22,10 @@ put("q/p.txt", "a{ b\na{x}\naaa\na-b_c\nK k \u212a\n".encode() + b"\xff\xfe raw\
 put("q/empty", ""); put("q/sp \u00e9.txt", "foo\n"); put("q/fake.gz", "hello foo\n")
 good = gzip.compress(b"hello foo\n", mtime=0); put("q/good.gz", good); put("q/cut.gz", good[:20])
 put("q/tb/b", b"abc foo\nx\0y\nfoo z\n"); put("q/tb/late", b"foo line\n" * 20000 + b"\nx\0y\nfoo\n")
-for f in (".bashrc", ".hid/h.txt", "a/x.txt", "a/.env", "a/b/y.rs", "big.bin", "c/z.sh"):
-    put("w/" + f, "foo\n")
+for f, text in [*((f, "foo\n") for f in (".bashrc", ".hid/h.txt", "a/x.txt", "a/.env", "a/b/y.rs", "big.bin", "c/z.sh")),
+                (".ignore", "x.txt\n"), ("empty", ""), ("ign", "X.TXT\nc\n"), ("pats", "foo\nz\n")]:
+    put("w/" + f, text)
     time.sleep(0.02)  # so that sorting by time has one answer everywhere
-put("w/.ignore", "x.txt\n"); put("w/empty", ""); put("w/ign", "X.TXT\nc\n"); put("w/pats", "foo\nz\n")
 os.symlink("a/x.txt", ROOT + "/w/link"); os.symlink("..", ROOT + "/w/a/b/loop")
 def lines(a, b): return "".join(f"line {i} of it\n" for i in range(a, b)).encode()
 put("n/early.bin", b"x\nfoo\nbar\n" + lines(0, 12000) + b"a\0b\n" + lines(12000, 20000))
@@ -38,6 +38,8 @@ os.makedirs(ROOT + "/home")
 
 # Where vg differs on purpose.
 EXPECTED = ("--crlf -C1", "--sort none", "a/b .hid", "--null-data '^\\w+$' b.bin")
+# ripgrep's own Linux build cannot tell when a file was created.
+if sys.platform == "linux": EXPECTED += ("--sort created",)
 
 def run(exe, folder, args, stdin=None):
     env = {"PATH": os.environ["PATH"], "HOME": ROOT + "/home", "TERM": "xterm"}
@@ -110,6 +112,11 @@ def split(c):
     own = ([] if "--json" in c[1] else ["-nH"]) + ([] if any(a.startswith("-j") for a in args) else ["-j1"])
     return c[0], args, c[2], own
 compare("options", [split(c) for c in cases if c[1].strip() != "-h" and not any(e in c[1] for e in EXPECTED)], 8)
+
+code, out, err = run(VG, "w", ["--files", "--sort", "created"])
+if out.split() != b"a/b/y.rs big.bin c/z.sh empty ign pats".split():
+    failed += 1
+    print("DIFFERS --sort created: not the order the files were made in", code, out, err)
 
 # ---- encodings -------------------------------------------------------
 
