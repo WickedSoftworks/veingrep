@@ -1,6 +1,5 @@
 namespace veingrep
 
-/// Search modes, mirroring the subset of ripgrep flags veingrep supports.
 @derive(Copy, Eq)
 pub enum Mode {
     Matches,
@@ -9,685 +8,543 @@ pub enum Mode {
     ListFiles,
 }
 
-/// Parsed command line: `veingrep [FLAGS] PATTERN [PATH]`, or
-/// `veingrep --files [PATH]` (no pattern needed).
+/// Parsed command line.
 pub struct Options {
-    pub mode: Mode,
-    pub pattern: str,
-    pub path: str,
-    pub has_pattern: bool,
-    pub has_path: bool,
-    pub fixed: bool,
-    pub regex: bool,
+    pub mode: Mode = .Matches,
+    pub pattern: Option<str> = .None,
+    pub paths: Vec<str> = [],
+    pub syntax: Syntax = Syntax {},
+    pub invert: bool = false,
+    pub help: bool = false,
 }
 
-const USAGE: str = "usage: veingrep [-l|--files-with-matches] [-c|--count] [-F] PATTERN [PATH]\n       veingrep --files [PATH]\n"
+pub struct UsageError { pub message: str }
 
-/// Parse argv (already excluding argv[0]). Unknown flags are ignored
-/// rather than fatal, so `veingrep -F 'fn ' .` works as expected.
-pub fn parse_args(argv: Vec<str>) -> Options {
-    let opts = Options { mode: .Matches, pattern: "", path: "", has_pattern: false, has_path: false, fixed: false, regex: false }
-    for a in argv {
-        if a == "-l" || a == "--files-with-matches" {
-            opts.mode = .FilesWithMatches
-        } else if a == "-c" || a == "--count" {
-            opts.mode = .Count
-        } else if a == "--files" {
-            opts.mode = .ListFiles
-        } else if a == "-F" || a == "--fixed-strings" {
-            opts.fixed = true
-        } else if a == "-E" || a == "--extended-regexp" {
-            opts.regex = true
-        } else if !a.starts_with("-") && opts.mode == .ListFiles && !opts.has_path {
-            opts.path = a.clone()
-            opts.has_path = true
-        } else if !a.starts_with("-") && !opts.has_pattern {
-            opts.pattern = a.clone()
-            opts.has_pattern = true
-        } else if !a.starts_with("-") && !opts.has_path {
-            opts.path = a.clone()
-            opts.has_path = true
+/// A pattern plus how to use it. Read-only, so workers share one.
+pub struct Matcher {
+    pub re: Regex,
+    pub mode: Mode,
+    pub invert: bool,
+}
+
+const USAGE: str = "usage: veingrep [-FivwlcnE] [-e] PATTERN [PATH...]\n       veingrep --files [PATH...]\n\n  -F, --fixed-strings       PATTERN is plain text, not a regex\n  -i, --ignore-case         ignore upper and lower case\n  -v, --invert-match        select lines that do not match\n  -w, --word-regexp         match whole words only\n  -l, --files-with-matches  print only the names of matching files\n  -c, --count               print the number of matching lines per file\n  -e, --regexp PATTERN      use PATTERN even if it starts with '-'\n      --files               list the files that would be searched\n\nWithout PATH, reads standard input (--files lists the current directory).\n-n and -E are accepted; both are always on.\n"
+
+/// Files at least this large are mapped and searched in parallel.
+const BIG_FILE: u64 = 8388608
+/// Files handed to a worker at a time.
+const BATCH: u64 = 16
+const NEWLINE_BYTE: u8 = 10
+
+/// Parse argv (without the program name). Unknown flags are errors: a
+/// search that quietly ignored one would give a wrong answer.
+pub fn parse_args(argv: [str]) -> Options fails { UsageError } {
+    let opts = Options {}
+    let words: Vec<str> = []
+    let literal_rest: bool = false
+    let i: u64 = 0
+    while i < argv.len() {
+        let a: str = argv[i].clone()
+        i += 1
+        if literal_rest || !a.starts_with("-") || a == "-" { words.push(a); continue }
+        if a == "--" { literal_rest = true; continue }
+        if a == "-e" || a == "--regexp" {
+            if i >= argv.len() { fail UsageError { message: "$a needs a pattern" } }
+            if opts.pattern.is_some() { fail UsageError { message: "only one -e pattern is supported" } }
+            opts.pattern = .Some(argv[i].clone())
+            i += 1
+            continue
         }
+        if a.starts_with("--") {
+            let c: u8 = if a == "--fixed-strings" { 'F' }
+                else if a == "--ignore-case" { 'i' }
+                else if a == "--invert-match" { 'v' }
+                else if a == "--word-regexp" { 'w' }
+                else if a == "--files-with-matches" { 'l' }
+                else if a == "--count" { 'c' }
+                else if a == "--line-number" { 'n' }
+                else if a == "--extended-regexp" { 'E' }
+                else if a == "--files" { '0' }
+                else if a == "--help" { 'h' }
+                else { fail UsageError { message: "unknown option $a" } }
+            set_flag(mut opts, c)
+            continue
+        }
+        for k in 1..a.len() {
+            let c: u8 = a.byte(k)
+            if c == '0' || !set_flag(mut opts, c) { fail UsageError { message: "unknown option $a" } }
+        }
+    }
+    for w in words {
+        if opts.pattern.is_none() && opts.mode != .ListFiles { opts.pattern = .Some(w.clone()) } else { opts.paths.push(w.clone()) }
     }
     opts
 }
 
-/// Offset of the first NUL in the first 64 KiB (ripgrep's read
-/// buffer), or `None` when the file looks like text.
+priv fn set_flag(mut opts: Options, c: u8) -> bool {
+    if c == 'F' { opts.syntax.fixed = true }
+    else if c == 'i' { opts.syntax.ignore_case = true }
+    else if c == 'w' { opts.syntax.word = true }
+    else if c == 'v' { opts.invert = true }
+    else if c == 'l' { opts.mode = .FilesWithMatches }
+    else if c == 'c' { opts.mode = .Count }
+    else if c == '0' { opts.mode = .ListFiles }
+    else if c == 'h' { opts.help = true }
+    else if c != 'n' && c != 'E' { return false }
+    true
+}
+
+// ---- searching bytes -------------------------------------------------
+
+/// Offset of the first NUL in the first 64 KiB, or `None` for text.
 pub fn binary_offset(data: [u8]) -> Option<u64> {
-    let probe: u64 = if data.len() < 65536 { data.len() } else { 65536 }
-    let hit: u64 = std.bytes.find(data, 0, probe, [0u8])
+    let probe: u64 = std.num.min(data.len(), 65536)
+    let hit: u64 = std.bytes.find_byte(data, 0, probe, 0)
     if hit == probe { .None } else { .Some(hit) }
 }
 
-/// True when the first bytes look binary (a NUL byte), like ripgrep.
-pub fn is_binary(data: [u8]) -> bool { binary_offset(data) is .Some(_) }
-
-/// Whether the file decodes as UTF-8. ripgrep and bgrep skip files
-/// that do not; veingrep does the same (verified against both keys).
-pub fn is_valid_utf8(data: [u8]) -> bool {
-    // Fast path: ASCII-only files are valid without a full scan.
-    if std.bytes.find_non_ascii(data, 0, data.len()) == data.len() { return true }
-    match try { std.bytes.validate_utf8(data)? } {
-        .Ok(_) => true,
-        .Err(_) => false,
+/// The first line at or after `from` (a line start) that the pattern
+/// matches, as `(start, end)` without its newline.
+@overflow(wrap)
+priv fn next_match(m: Matcher, mut dfa: Dfa, data: [u8], from: u64) -> Option<(u64, u64)> {
+    let at: u64 = from
+    if m.re.needle.is_empty() {
+        if at >= data.len() { return .None }
+        let .Some(hit) = Dfa.scan(mut dfa, m.re, data, at, data.len()) else { return .None }
+        return .Some((line_start(data, from, hit), std.bytes.find_byte(data, hit, data.len(), NEWLINE_BYTE)))
     }
+    // Every matching line contains the needle, so jump to it first.
+    while at < data.len() {
+        let hit: u64 = std.bytes.find(data, at, data.len(), m.re.needle)
+        if hit == data.len() { return .None }
+        let start: u64 = line_start(data, at, hit)
+        let end: u64 = std.bytes.find_byte(data, hit, data.len(), NEWLINE_BYTE)
+        if m.re.literal || Dfa.scan(mut dfa, m.re, data, start, end) is .Some(_) { return .Some((start, end)) }
+        at = end + 1
+    }
+    .None
 }
 
-/// Start of the line containing byte offset `at`.
-priv fn line_start(data: [u8], at: u64) -> u64 {
+@overflow(wrap)
+priv fn line_start(data: [u8], floor: u64, at: u64) -> u64 {
     let start: u64 = at
-    while start > 0 && data[start - 1] != 10u8 {
-        start -= 1
-    }
+    while start > floor && data[start - 1] != NEWLINE_BYTE { start -= 1 }
     start
 }
 
-/// End of the line containing byte offset `at` (offset of `\n`, or EOF).
-priv fn line_end(data: [u8], at: u64) -> u64 {
-    let found: u64 = std.bytes.find_byte(data, at, data.len(), 10u8)
-    if found == data.len() { data.len() } else { found }
+/// Number of lines in `data`, counting a last line without a newline.
+priv fn line_count(data: [u8]) -> u64 {
+    if data.is_empty() { return 0 }
+    std.bytes.count_byte(data, NEWLINE_BYTE) + (if data[data.len() - 1] == NEWLINE_BYTE { 0 } else { 1 })
 }
 
-/// Whether one line (data[start..end]) matches, literal or regex.
-priv fn line_matches_any(data: [u8], start: u64, end: u64, needle: [u8], re: Option<Regex>, use_regex: bool) -> bool {
-    if use_regex {
-        if re is .Some(r) { return line_matches(r, data, start, end) }
-        return false
+/// Number of selected lines.
+pub fn count_lines(m: Matcher, mut dfa: Dfa, data: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while next_match(m, mut dfa, data, at) is .Some(hit) {
+        n += 1
+        at = hit.1 + 1
     }
-    std.bytes.find(data, start, end, needle) != end
+    if m.invert { line_count(data) - n } else { n }
 }
 
-/// Literal count, forward-only: line boundaries advance monotonically,
-/// so each byte is scanned at most once for newlines (bgrep-style
-/// streaming, rather than a line_start/line_end scan per hit).
+/// Append a `prefix` + `line:content` row for every selected line.
 @overflow(wrap)
-priv fn count_literal(data: [u8], needle: [u8]) -> u64 {
-    let count: u64 = 0
-    let pos: u64 = 0
-    let scan: u64 = 0
-    let first_nl: u64 = std.bytes.find_byte(data, 0, data.len(), 10u8)
-    let end: u64 = if first_nl == data.len() { data.len() } else { first_nl }
-    let counted: bool = false
-    while pos < data.len() {
-        let hit: u64 = std.bytes.find(data, pos, data.len(), needle)
-        if hit == data.len() { break }
-        // Advance one line at a time until the hit is in the
-        // current line (scan..end); monotonic, each newline once.
-        while hit >= end && end < data.len() {
-            scan = end + 1
-            let nl: u64 = std.bytes.find_byte(data, scan, data.len(), 10u8)
-            end = if nl == data.len() { data.len() } else { nl }
-            counted = false
-        }
-        if hit < end && !counted { count += 1; counted = true }
-        pos = hit + 1
-    }
-    count
-}
-
-/// Count distinct lines in `data` matching the literal or regex.
-@overflow(wrap)
-pub fn count_lines(data: [u8], needle: [u8], re: Option<Regex>, use_regex: bool) -> u64 {
-    if !use_regex { return count_literal(data, needle) }
-    let count: u64 = 0
-    let pos: u64 = 0
-    while pos < data.len() {
-        let end: u64 = line_end(data, pos)
-        if line_matches_any(data, pos, end, needle, re, use_regex) { count += 1 }
-        if end == data.len() { break }
-        pos = end + 1
-    }
-    count
-}
-
-/// Append `path:line:content` rows for every match to `out`.
-/// Lines are scanned once: after a hit, the scan resumes after that
-/// line, so repeated hits on one line are reported once.
-pub fn emit_matches(mut out: std.bytes.Bytes, data: [u8], needle: [u8], re: Option<Regex>, use_regex: bool, show_path: bool, path: str, base_line: u64) {
-    if !use_regex {
-        emit_literal(mut out, data, needle, show_path, path, base_line)
-        return
-    }
-    let pos: u64 = 0
-    let line: u64 = base_line
-    while pos < data.len() {
-        let end: u64 = line_end(data, pos)
-        if line_matches_any(data, pos, end, needle, re, use_regex) {
-            if show_path {
-                std.bytes.Bytes.push_str(mut out, path)
-                std.bytes.Bytes.push_byte(mut out, 58u8)
+pub fn emit_lines(m: Matcher, mut dfa: Dfa, data: [u8], prefix: [u8], first_line: u64, mut out: std.bytes.Bytes) {
+    let line: u64 = first_line
+    let at: u64 = 0
+    while at < data.len() {
+        let (start, end) = next_match(m, mut dfa, data, at) ?? (data.len(), data.len())
+        if m.invert {
+            while at < start {
+                let stop: u64 = std.bytes.find_byte(data, at, start, NEWLINE_BYTE)
+                push_row(mut out, prefix, line, data[at..stop])
+                line += 1
+                at = stop + 1
             }
-            std.bytes.Bytes.push_u64(mut out, line)
-            std.bytes.Bytes.push_byte(mut out, 58u8)
-            let content_end: u64 = if end > pos && data[end - 1] == 13u8 { end - 1 } else { end }
-            std.bytes.Bytes.push_bytes(mut out, data[pos..content_end])
-            std.bytes.Bytes.push_byte(mut out, 10u8)
+        } else {
+            if start == data.len() { return }
+            if start > at { line += std.bytes.count_byte(data[at..start], NEWLINE_BYTE) }
+            push_row(mut out, prefix, line, data[start..end])
         }
-        if end == data.len() { break }
-        pos = end + 1
         line += 1
+        at = end + 1
     }
 }
 
-/// Literal emit, forward-only: line boundaries and line numbers
-/// advance monotonically, so no backward scan and no re-scanning
-/// the gap since the previous hit.
-@overflow(wrap)
-priv fn emit_literal(mut out: std.bytes.Bytes, data: [u8], needle: [u8], show_path: bool, path: str, base_line: u64) {
-    let pos: u64 = 0
-    let line: u64 = base_line
-    let scan: u64 = 0
-    let first_nl: u64 = std.bytes.find_byte(data, 0, data.len(), 10u8)
-    let end: u64 = if first_nl == data.len() { data.len() } else { first_nl }
-    let emitted: bool = false
-    while pos < data.len() {
-        let hit: u64 = std.bytes.find(data, pos, data.len(), needle)
-        if hit == data.len() { break }
-        // Advance one line at a time until the hit is in the
-        // current line (scan..end); monotonic, each newline once.
-        while hit >= end && end < data.len() {
-            scan = end + 1
-            let nl: u64 = std.bytes.find_byte(data, scan, data.len(), 10u8)
-            end = if nl == data.len() { data.len() } else { nl }
-            line += 1
-            emitted = false
+@inline
+priv fn push_row(mut out: std.bytes.Bytes, prefix: [u8], line: u64, text: [u8]) {
+    out.push_bytes(prefix)
+    out.push_u64(line)
+    out.push_byte(':')
+    out.push_bytes(text)
+    out.push_byte(NEWLINE_BYTE)
+}
+
+/// Search one file's bytes into `out`; returns whether a line was
+/// selected. `explicit` marks a file named by the user (or stdin), which
+/// is reported even when binary. An empty `path` prints no file name.
+pub fn search_data(m: Matcher, mut dfa: Dfa, data: [u8], path: str, explicit: bool, mut out: std.bytes.Bytes) -> bool {
+    let binary: Option<u64> = binary_offset(data)
+    if binary.is_some() && !explicit { return false }
+    if binary is .Some(offset) {
+        if m.mode == .Matches {
+            if !any_line(m, mut dfa, data) { return false }
+            out.push_str("binary file matches (found \"\\0\" byte around offset ")
+            out.push_u64(offset)
+            out.push_str(")\n")
+            return true
         }
-        if hit < end && !emitted {
-            if show_path {
-                std.bytes.Bytes.push_str(mut out, path)
-                std.bytes.Bytes.push_byte(mut out, 58u8)
-            }
-            std.bytes.Bytes.push_u64(mut out, line)
-            std.bytes.Bytes.push_byte(mut out, 58u8)
-            let content_end: u64 = if end > scan && data[end - 1] == 13u8 { end - 1 } else { end }
-            std.bytes.Bytes.push_bytes(mut out, data[scan..content_end])
-            std.bytes.Bytes.push_byte(mut out, 10u8)
-            emitted = true
+    }
+    if m.mode == .Matches {
+        let before: u64 = out.len()
+        emit_lines(m, mut dfa, data, row_prefix(path), 1, mut out)
+        return out.len() > before
+    }
+    let n: u64 = if m.mode == .Count { count_lines(m, mut dfa, data) } else if any_line(m, mut dfa, data) { 1 } else { 0 }
+    push_summary(m, path, n, mut out)
+    n > 0
+}
+
+priv fn any_line(m: Matcher, mut dfa: Dfa, data: [u8]) -> bool {
+    if m.invert { count_lines(m, mut dfa, data) > 0 } else { next_match(m, mut dfa, data, 0) is .Some(_) }
+}
+
+priv fn row_prefix(path: str) -> Vec<u8> {
+    if path.is_empty() { [] } else { std.bytes.of_str("$path:") }
+}
+
+/// The one-line result of `-l` or `-c`. Named files with no matching
+/// lines are left out, like ripgrep.
+priv fn push_summary(m: Matcher, path: str, n: u64, mut out: std.bytes.Bytes) {
+    if n == 0 && (m.mode == .FilesWithMatches || !path.is_empty()) { return }
+    if m.mode == .FilesWithMatches {
+        out.push_str(if path.is_empty() { "<stdin>" } else { path })
+    } else {
+        out.push_bytes(row_prefix(path))
+        out.push_u64(n)
+    }
+    out.push_byte(NEWLINE_BYTE)
+}
+
+/// Search one large file in parallel pieces that end at line ends.
+priv fn search_big(m: Matcher, data: [u8], path: str) -> bool needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let size: u64 = std.num.max(data.len() / 64, 1048576)
+    let pieces: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    while start < data.len() {
+        let end: u64 = data.len()
+        if start + size < end { end = std.num.min(end, std.bytes.find_byte(data, start + size, end, NEWLINE_BYTE) + 1) }
+        pieces.push((start, end))
+        start = end
+    }
+    if m.mode != .Matches {
+        let counts: Vec<u64> = std.tasks.par_map_dynamic(pieces.view_of(), 1, |p: (u64, u64)| -> u64 {
+            let dfa = Dfa.new(m.re)
+            if m.mode == .Count { count_lines(m, mut dfa, data[p.0..p.1]) } else if any_line(m, mut dfa, data[p.0..p.1]) { 1 } else { 0 }
+        })
+        let n: u64 = 0
+        for c in counts { n += c }
+        let out = std.bytes.Bytes.new()
+        push_summary(m, path, n, mut out)
+        std.sys.Stdio.write_out(out)?
+        return n > 0
+    }
+    // Line numbers first, so that each piece can print its own.
+    let newlines: Vec<u64> = std.tasks.par_map_dynamic(pieces.view_of(), 1, |p: (u64, u64)| -> u64 {
+        std.bytes.count_byte(data[p.0..p.1], NEWLINE_BYTE)
+    })
+    let jobs: Vec<(u64, u64, u64)> = []
+    let line: u64 = 1
+    for i in 0..pieces.len() {
+        jobs.push((pieces[i].0, pieces[i].1, line))
+        line += newlines[i]
+    }
+    let prefix: Vec<u8> = row_prefix(path)
+    let results: Vec<std.bytes.Bytes> = std.tasks.par_map_dynamic(jobs.view_of(), 1, |j: (u64, u64, u64)| -> std.bytes.Bytes {
+        let dfa = Dfa.new(m.re)
+        let out = std.bytes.Bytes.new()
+        emit_lines(m, mut dfa, data[j.0..j.1], prefix, j.2, mut out)
+        out
+    })
+    let found: bool = false
+    for out in results {
+        if !out.is_empty() { found = true; std.sys.Stdio.write_out(out)? }
+    }
+    found
+}
+
+// ---- walking directories ---------------------------------------------
+
+/// A directory waiting to be listed.
+struct Dir {
+    path: str,
+    /// Innermost ignore set above this directory.
+    outer: Option<u64>,
+    /// Outside a Git repository `.gitignore` has no effect, like ripgrep.
+    in_repo: bool,
+    /// Where the walk started.
+    top: bool,
+}
+
+struct Listing {
+    files: Vec<str>,
+    dirs: Vec<str>,
+    /// This directory's own rules (none or one set).
+    own: Vec<IgnoreSet>,
+    outer: Option<u64>,
+    in_repo: bool,
+    failed: bool,
+}
+
+/// List one directory, dropping hidden, ignored and special entries.
+priv fn list(dir: Dir, sets: [IgnoreSet]) -> Listing needs { std.sys.Fs, std.os.Libc } {
+    let l = Listing { files: [], dirs: [], own: [], outer: dir.outer, in_repo: dir.in_repo, failed: false }
+    let entries: Vec<std.sys.DirEntry> = try { std.os.list_dir(dir.path)? } catch {
+        std.os.Errno { .. } => { l.failed = true; return l }
+    }
+    let base: str = if dir.path.ends_with("/") { dir.path.clone() } else { "${dir.path}/" }
+    let has_rules: bool = false
+    for e in entries {
+        if e.name == ".gitignore" { has_rules = true }
+        // A repository inside another one does not use the outer rules.
+        if e.name == ".git" && !dir.top { l.in_repo = true; l.outer = .None }
+    }
+    if has_rules && l.in_repo {
+        l.own.push(IgnoreSet { rules: load_ignore("$base.gitignore"), skip: base.len(), prefix: [], parent: l.outer })
+    }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let is_dir: bool = e.kind == std.sys.FileKind.Dir
+        if !is_dir && e.kind != std.sys.FileKind.File { continue }
+        let path: str = "$base${e.name}"
+        if is_ignored(l.own, sets, l.outer, path, e.name, is_dir) { continue }
+        if is_dir { l.dirs.push(path) } else { l.files.push(path) }
+    }
+    l
+}
+
+/// Ignore sets that apply to `root` from outside it: the repository's
+/// `info/exclude` and each `.gitignore` above `root`. Also says whether
+/// `root` is in a repository.
+priv fn sets_above(root: str) -> (Vec<IgnoreSet>, bool) needs { std.sys.Fs, std.sys.FsSys } {
+    let cwd: str = try { std.sys.cwd()? } catch { std.sys.IoError { .. } => return ([], false) }
+    let full: str = std.path.normalize(if root.starts_with("/") { root.clone() } else { std.path.join(cwd, root) })
+    // `full` and its parents, innermost first.
+    let chain: Vec<str> = [full.clone()]
+    while !(std.sys.Fs.exists(std.path.join(chain[chain.len() - 1], ".git")) ?? false) {
+        let up: str = try { std.path.parent(chain[chain.len() - 1])? } catch { std.NotFound => return ([], false) }
+        if up == chain[chain.len() - 1] || up.is_empty() { return ([], false) }
+        chain.push(up)
+    }
+    let skip: u64 = if root.ends_with("/") { root.len() } else { root.len() + 1 }
+    let sets: Vec<IgnoreSet> = []
+    let i: u64 = chain.len()
+    while i > 0 {
+        i -= 1
+        let dir: str = chain[i].clone()
+        // The root's own `.gitignore` is read when it is listed.
+        let files: Vec<str> = []
+        if i == chain.len() - 1 { files.push(".git/info/exclude") }
+        if i > 0 { files.push(".gitignore") }
+        let prefix: Vec<u8> = if i == 0 { [] } else { std.bytes.of_str("${full[dir.len() + (if dir == "/" { 0 } else { 1 })..]}/") }
+        for f in files {
+            let rules: Vec<IgnoreRule> = load_ignore(std.path.join(dir, f))
+            if rules.is_empty() { continue }
+            let parent: Option<u64> = if sets.is_empty() { .None } else { .Some(sets.len() - 1) }
+            sets.push(IgnoreSet { rules, skip, prefix: prefix.clone(), parent })
         }
-        pos = hit + 1
     }
+    (sets, true)
 }
 
-/// Whether any line in `data` matches (literal or regex).
-/// Short-circuits on the first hit, for `-l`.
-priv fn any_match(data: [u8], needle: [u8], re: Option<Regex>, use_regex: bool) -> bool {
-    if !use_regex {
-        return std.bytes.find(data, 0, data.len(), needle) != data.len()
-    }
-    let pos: u64 = 0
-    while pos < data.len() {
-        let end: u64 = line_end(data, pos)
-        if line_matches_any(data, pos, end, needle, re, use_regex) { return true }
-        if end == data.len() { break }
-        pos = end + 1
-    }
-    false
-}
-
-/// Search one already-read file into `out`. Returns whether anything
-/// matched. Pure (no I/O) so parallel workers can use it; `search_file`
-/// wraps it with the single write.
-pub fn search_file_into(mut out: std.bytes.Bytes, data: [u8], needle: [u8], re: Option<Regex>, use_regex: bool, mode: Mode, show_path: bool, explicit: bool, path: str) -> bool {
-    if !is_valid_utf8(data) { return false }
-    if binary_offset(data) is .Some(off) {
-        // Walks skip binary files entirely, like rg and bgrep.
-        if !explicit { return false }
-        if mode == .Matches {
-            if any_match(data, needle, re, use_regex) {
-                std.bytes.Bytes.push_str(mut out, "binary file matches (found \"\\0\" byte around offset ")
-                std.bytes.Bytes.push_u64(mut out, off)
-                std.bytes.Bytes.push_byte(mut out, 41u8)
-                std.bytes.Bytes.push_byte(mut out, 10u8)
-                return true
-            }
-            return false
+/// Every file to search under `root`, in a repeatable order. Each round
+/// lists one level of the tree in parallel.
+priv fn collect(root: str, mut errors: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.FsSys, std.os.Libc, std.tasks.Tasks } {
+    let (sets, in_repo) = sets_above(root)
+    let outer: Option<u64> = if sets.is_empty() { .None } else { .Some(sets.len() - 1) }
+    let files: Vec<str> = []
+    let level: Vec<Dir> = [Dir { path: root.clone(), outer, in_repo, top: true }]
+    while !level.is_empty() {
+        let listed: Vec<Listing> = std.tasks.par_map_dynamic(level.view_of(), 4, |d: Dir| -> Listing { list(d, sets) })
+        let next: Vec<Dir> = []
+        let i: u64 = 0
+        for l in move listed {
+            if l.failed { errors.push(level[i].path.clone()) }
+            i += 1
+            let Listing { files: found, dirs, own, outer: above, in_repo: repo, .. } = move l
+            let inner: Option<u64> = above
+            for set in move own { sets.push(move set); inner = .Some(sets.len() - 1) }
+            for f in move found { files.push(move f) }
+            for d in move dirs { next.push(Dir { path: move d, outer: inner, in_repo: repo, top: false }) }
         }
-        // -l / -c still report binary files, like rg.
+        level = next
     }
-    match mode {
-        .FilesWithMatches => {
-            if any_match(data, needle, re, use_regex) {
-                std.bytes.Bytes.push_str(mut out, path)
-                std.bytes.Bytes.push_byte(mut out, 10u8)
-                return true
-            }
-            false
-        },
-        .Count => {
-            let n: u64 = count_lines(data, needle, re, use_regex)
-            // Like rg, zero-count files are omitted in path searches.
-            if show_path && n == 0 { return false }
-            if show_path { std.bytes.Bytes.push_str(mut out, path); std.bytes.Bytes.push_byte(mut out, 58u8) }
-            std.bytes.Bytes.push_u64(mut out, n)
-            std.bytes.Bytes.push_byte(mut out, 10u8)
-            n > 0
-        },
-        .Matches => {
-            let before: u64 = out.len()
-            emit_matches(mut out, data, needle, re, use_regex, show_path, path, 1)
-            out.len() > before
-        },
-        .ListFiles => false,
-    }
+    files
 }
 
-/// Search one already-read file and write its output in one call.
-pub fn search_file(mut out: std.bytes.Bytes, data: [u8], needle: [u8], re: Option<Regex>, use_regex: bool, mode: Mode, show_path: bool, explicit: bool, path: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let found: bool = search_file_into(mut out, data, needle, re, use_regex, mode, show_path, explicit, path)
+struct BatchResult {
+    out: std.bytes.Bytes,
+    found: bool,
+    errors: Vec<str>,
+}
+
+/// Search files in parallel; output keeps the order of `files`.
+priv fn search_files(m: Matcher, files: [str], mut errors: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let batches: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < files.len() {
+        batches.push((at, std.num.min(at + BATCH, files.len())))
+        at += BATCH
+    }
+    let results: Vec<BatchResult> = std.tasks.par_map_dynamic(batches.view_of(), 1, |b: (u64, u64)| -> BatchResult {
+        let r = BatchResult { out: std.bytes.Bytes.new(), found: false, errors: [] }
+        let dfa = Dfa.new(m.re)
+        let data = std.bytes.Bytes.new()
+        for path in files[b.0..b.1] {
+            data.clear()
+            let ok: bool = try { std.sys.Fs.read_into(path, mut data)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok { r.errors.push(path.clone()); continue }
+            if search_data(m, mut dfa, data.view_of(), path, false, mut r.out) { r.found = true }
+        }
+        r
+    })
+    let found: bool = false
+    let pending = std.bytes.Bytes.new()
+    for r in results {
+        if r.found { found = true }
+        for e in r.errors { errors.push(e.clone()) }
+        // Join small outputs into one write; send large ones as they are.
+        if pending.len() + r.out.len() > 262144 && !pending.is_empty() {
+            std.sys.Stdio.write_out(pending)?
+            pending.clear()
+        }
+        if r.out.len() > 262144 { std.sys.Stdio.write_out(r.out)? } else { pending.push_bytes(r.out.view_of()) }
+    }
+    if !pending.is_empty() { std.sys.Stdio.write_out(pending)? }
+    found
+}
+
+/// Search a file the user named.
+priv fn search_named(m: Matcher, path: str, size: u64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if size >= BIG_FILE {
+        let mapped: Option<std.ReadMap> = try { .Some(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?) } catch { std.sys.IoError { .. } => .None }
+        match mapped {
+            .Some(map) => {
+                defer { let _ = try std.ReadMap.close(move map); () }
+                let data: [u8] = std.ReadMap.view_of(map)
+                if binary_offset(data) is .None { return search_big(m, data, path)? }
+                return search_whole(m, data, path)?
+            },
+            .None => {},
+        }
+    }
+    search_whole(m, std.sys.Fs.read(path)?, path)?
+}
+
+priv fn search_whole(m: Matcher, data: [u8], path: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let dfa = Dfa.new(m.re)
+    let out = std.bytes.Bytes.new()
+    let found: bool = search_data(m, mut dfa, data, path, true, mut out)
     if !out.is_empty() { std.sys.Stdio.write_out(out)? }
     found
 }
 
-/// Recursively walk `dir`, searching regular files. Hidden entries
-/// (including `.git`) and symlinks are skipped, like ripgrep defaults.
-pub fn walk(dir: str, needle: [u8], re: Option<Regex>, use_regex: bool, mode: Mode, rules: Vec<IgnoreRule>, mut list_buf: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
-    let all_rules: Vec<IgnoreRule> = rules.clone()
-    let entries: Vec<std.sys.DirEntry> = std.os.list_dir(dir)?
-    for r in load_ignore_if_present(dir, entries.view_of()) { all_rules.push(r.clone()) }
+/// Run a parsed command. Exit code 0 = found, 1 = nothing found,
+/// 2 = something could not be read.
+priv fn run(opts: Options, m: Matcher) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
     let found: bool = false
-    let buf = std.bytes.Bytes.new()
-    for e in entries {
-        if !e.name.is_empty() && e.name.byte(0) == 46u8 { continue }
-        let full: str = std.path.join(dir, e.name)
-        if is_ignored(all_rules, full.clone(), e.kind == std.sys.FileKind.Dir) { continue }
-        match e.kind {
-            std.sys.FileKind.Dir => {
-                if walk(full, needle, re, use_regex, mode, all_rules, mut list_buf)? { found = true }
-            },
-            std.sys.FileKind.File => {
-                if mode == .ListFiles {
-                    std.bytes.Bytes.push_str(mut list_buf, full)
-                    std.bytes.Bytes.push_byte(mut list_buf, 10u8)
-                    found = true
-                    continue
-                }
-                buf.clear()
-                std.sys.Fs.read_into(full, mut buf)?
-                let out = std.bytes.Bytes.new()
-                if search_file(mut out, buf.view_of(), needle, re, use_regex, mode, true, false, full)? { found = true }
-            },
-            _ => {},
-        }
+    let errors: Vec<str> = []
+    if opts.paths.is_empty() && m.mode != .ListFiles {
+        let data: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        return if search_whole(m, data.view_of(), "")? { 0 } else { 1 }
     }
-    found
-}
-
-/// Parallel worker: read and search one file, returning (found, output).
-/// Compiles the regex per call — cheap for short patterns, keeps the
-/// worker free of shared mutable state.
-priv fn search_one(path: str, pattern: str, needle: [u8], fixed: bool, regex_flag: bool, mode: Mode) -> (bool, std.bytes.Bytes) needs { std.sys.Fs } {
-    let use_regex: bool = regex_flag || (!fixed && has_meta(pattern))
-    let re: Option<Regex> = if use_regex {
-        match try { compile(pattern)? } {
-            .Ok(r) => .Some(r),
-            .Err(_) => .None,
-        }
-    } else {
-        .None
-    }
-    let buf = std.bytes.Bytes.new()
-    try { std.sys.Fs.read_into(path, mut buf)? } catch {
-        std.sys.IoError { .. } => return (false, std.bytes.Bytes.new()),
-    }
-    let out = std.bytes.Bytes.new()
-    let found: bool = search_file_into(mut out, buf.view_of(), needle, re, use_regex, mode, true, false, path)
-    (found, out)
-}
-
-/// Search one top-level entry (a file or a whole subtree) and
-/// return its output; workers run these in parallel.
-priv fn search_tree_entry(path: str, kind: std.sys.FileKind, pattern: str, needle: [u8], fixed: bool, regex_flag: bool, mode: Mode, rules: Vec<IgnoreRule>) -> (bool, std.bytes.Bytes) needs { std.sys.Fs, std.os.Libc } {
-    match kind {
-        std.sys.FileKind.Dir => walk_search(path, pattern, needle, fixed, regex_flag, mode, rules),
-        std.sys.FileKind.File => search_one(path, pattern, needle, fixed, regex_flag, mode),
-        _ => (false, std.bytes.Bytes.new()),
-    }
-}
-
-/// Recursively search a subtree, accumulating output in one
-/// buffer (no writes until the top-level parent collects results).
-priv fn walk_search(dir: str, pattern: str, needle: [u8], fixed: bool, regex_flag: bool, mode: Mode, rules: Vec<IgnoreRule>) -> (bool, std.bytes.Bytes) needs { std.sys.Fs, std.os.Libc } {
-    let all_rules: Vec<IgnoreRule> = rules.clone()
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.os.list_dir(dir)?
-    } catch {
-        std.os.Errno { .. } => return (false, std.bytes.Bytes.new()),
-    }
-    for r in load_ignore_if_present(dir, entries.view_of()) { all_rules.push(r.clone()) }
-    let out = std.bytes.Bytes.new()
-    let found: bool = false
-    for e in entries {
-        if !e.name.is_empty() && e.name.byte(0) == 46u8 { continue }
-        let full: str = std.path.join(dir, e.name)
-        if is_ignored(all_rules, full.clone(), e.kind == std.sys.FileKind.Dir) { continue }
-        match e.kind {
-            std.sys.FileKind.Dir => {
-                let (hit, sub) = walk_search(full, pattern, needle, fixed, regex_flag, mode, all_rules)
-                if hit { found = true }
-                if !sub.is_empty() { std.bytes.Bytes.push_bytes(mut out, sub.view_of()) }
-            },
-            std.sys.FileKind.File => {
-                let (hit, sub) = search_one(full, pattern, needle, fixed, regex_flag, mode)
-                if hit { found = true }
-                if !sub.is_empty() { std.bytes.Bytes.push_bytes(mut out, sub.view_of()) }
-            },
-            _ => {},
-        }
-    }
-    (found, out)
-}
-
-/// Search a directory in parallel over its top-level entries:
-/// each worker walks one subtree inline, so listing overlaps
-/// searching and no separate collect pass is needed.
-priv fn search_tree(dir: str, pattern: str, needle: [u8], fixed: bool, regex_flag: bool, mode: Mode) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
-    let entries: Vec<std.sys.DirEntry> = std.os.list_dir(dir)?
-    let rules: Vec<IgnoreRule> = []
-    for r in load_ignore_if_present(dir, entries.view_of()) { rules.push(r.clone()) }
-    let jobs: Vec<(str, std.sys.FileKind)> = []
-    for e in entries {
-        if !e.name.is_empty() && e.name.byte(0) == 46u8 { continue }
-        let full: str = std.path.join(dir, e.name)
-        if is_ignored(rules, full.clone(), e.kind == std.sys.FileKind.Dir) { continue }
-        if e.kind == std.sys.FileKind.File {
-            jobs.push((full, e.kind))
-        } else if e.kind == std.sys.FileKind.Dir {
-            // Subdivide one level so jobs are fine-grained enough
-            // for load balancing (top-level dirs vary wildly in size).
-            let sub: Vec<std.sys.DirEntry> = try {
-                std.os.list_dir(full)?
-            } catch {
-                std.os.Errno { .. } => {
-                    jobs.push((full, e.kind))
-                    continue
-                }
-            }
-            let sub_rules: Vec<IgnoreRule> = rules.clone()
-            for r in load_ignore_if_present(full, sub.view_of()) { sub_rules.push(r.clone()) }
-            for s in sub {
-                if !s.name.is_empty() && s.name.byte(0) == 46u8 { continue }
-                let sub_full: str = std.path.join(full, s.name)
-                if is_ignored(sub_rules, sub_full.clone(), s.kind == std.sys.FileKind.Dir) { continue }
-                if s.kind == std.sys.FileKind.Dir || s.kind == std.sys.FileKind.File { jobs.push((sub_full, s.kind)) }
-            }
-        }
-    }
-    if jobs.len() < 4 {
-        let out = std.bytes.Bytes.new()
-        let found: bool = false
-        for (path, kind) in jobs {
-            let (hit, sub) = search_tree_entry(path, kind, pattern, needle, fixed, regex_flag, mode, rules.clone())
-            if hit { found = true }
-            if !sub.is_empty() { std.bytes.Bytes.push_bytes(mut out, sub.view_of()) }
-        }
-        if !out.is_empty() { std.sys.Stdio.write_out(out)? }
-        return found
-    }
-    let results: Vec<(bool, std.bytes.Bytes)> = std.tasks.par_map_dynamic(jobs.view_of(), 4, |job: (str, std.sys.FileKind)| -> (bool, std.bytes.Bytes) {
-        let (path, kind) = job
-        search_tree_entry(path, kind, pattern, needle, fixed, regex_flag, mode, rules.clone())
-    })
-    let found: bool = false
-    let combined = std.bytes.Bytes.new()
-    for (hit, out) in results {
-        if hit { found = true }
-        if !out.is_empty() { std.bytes.Bytes.push_bytes(mut combined, out.view_of()) }
-    }
-    if !combined.is_empty() { std.sys.Stdio.write_out(combined)? }
-    found
-}
-
-/// Count `\n` bytes in `data` (SIMD find_byte loop).
-priv fn count_newlines(data: [u8]) -> u64 {
-    let n: u64 = 0
-    let pos: u64 = 0
-    while pos < data.len() {
-        let nl: u64 = std.bytes.find_byte(data, pos, data.len(), 10u8)
-        if nl == data.len() { break }
-        n += 1
-        pos = nl + 1
-    }
-    n
-}
-
-/// Split `data` into chunks aligned to line boundaries, aiming for
-/// `target` bytes each (a chunk ends just after a newline).
-priv fn split_chunks(data: [u8], target: u64) -> Vec<(u64, u64)> {
-    let chunks: Vec<(u64, u64)> = []
-    let start: u64 = 0
-    while start < data.len() {
-        let end: u64 = if start + target >= data.len() { data.len() } else {
-            let nl: u64 = std.bytes.find_byte(data, start + target, data.len(), 10u8)
-            if nl == data.len() { data.len() } else { nl + 1 }
-        }
-        if end <= start { end = data.len() }
-        chunks.push((start, end))
-        start = end
-    }
-    chunks
-}
-
-/// Phase 1 of a parallel single-file search: count newlines and
-/// validate UTF-8 for one chunk. `val_end` extends up to 3 bytes past
-/// `end` so a multi-byte sequence split at the boundary still
-/// validates; a failure at or past `end` belongs to the next chunk.
-priv fn scan_chunk(data: [u8], chunk: (u64, u64), val_end: u64) -> (u64, bool) {
-    let (start, end) = chunk
-    let valid: bool = if std.bytes.find_non_ascii(data, start, val_end) == val_end {
-        true
-    } else {
-        try {
-            std.bytes.validate_utf8(data[start..val_end])?
-            true
-        } catch {
-            std.Malformed { at } => start + at >= end,
-        }
-    }
-    (count_newlines(data[start..end]), valid)
-}
-
-/// One chunk of a parallel single-file search. `base_line` is the
-/// global line number of the chunk's first line, precomputed by the
-/// parent from phase 1, so workers emit correct line numbers
-/// directly (no renumbering pass). No binary/UTF-8 checks here: the
-/// parent validated the whole file before splitting.
-priv fn search_chunk(data: [u8], chunk: (u64, u64), base_line: u64, pattern: str, needle: [u8], fixed: bool, regex_flag: bool, mode: Mode, show_path: bool, path: str) -> (bool, std.bytes.Bytes, u64) {
-    let (start, end) = chunk
-    let slice: [u8] = data[start..end]
-    let use_regex: bool = regex_flag || (!fixed && has_meta(pattern))
-    let re: Option<Regex> = if use_regex {
-        match try { compile(pattern)? } {
-            .Ok(r) => .Some(r),
-            .Err(_) => .None,
-        }
-    } else {
-        .None
-    }
-    match mode {
-        .FilesWithMatches => (any_match(slice, needle, re, use_regex), std.bytes.Bytes.new(), 0),
-        .Count => {
-            let n: u64 = count_lines(slice, needle, re, use_regex)
-            (n > 0, std.bytes.Bytes.new(), n)
-        },
-        .Matches => {
+    let paths: Vec<str> = if opts.paths.is_empty() { ["."] } else { opts.paths.clone() }
+    for path in paths {
+        let stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(st) = stat else { errors.push(path.clone()); continue }
+        let files: Vec<str> = if st.kind == std.sys.FileKind.Dir { collect(path, mut errors) } else { [path.clone()] }
+        if m.mode == .ListFiles {
             let out = std.bytes.Bytes.new()
-            let before: u64 = out.len()
-            emit_matches(mut out, slice, needle, re, use_regex, show_path, path, base_line)
-            (out.len() > before, out, 0)
-        },
-        .ListFiles => (false, std.bytes.Bytes.new(), 0),
-    }
-}
-
-/// Search one large file in parallel chunks. Returns whether
-/// anything matched. Output is written by the parent in chunk
-/// order, so results are deterministic.
-priv fn search_file_parallel(data: [u8], pattern: str, needle: [u8], fixed: bool, regex_flag: bool, mode: Mode, show_path: bool, path: str) -> bool needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let target: u64 = data.len() / 16
-    let raw: Vec<(u64, u64)> = split_chunks(data, target)
-    // Phase 1 (parallel): newline counts + UTF-8 validation per chunk.
-    let scanned: Vec<(u64, bool)> = std.tasks.par_map_dynamic(raw.view_of(), 2, |chunk: (u64, u64)| -> (u64, bool) {
-        let val_end: u64 = if chunk.1 + 3 < data.len() { chunk.1 + 3 } else { data.len() }
-        scan_chunk(data, chunk, val_end)
-    })
-    let base: u64 = 1
-    let any_invalid: bool = false
-    for (newlines, valid) in scanned {
-        if !valid { any_invalid = true }
-        base += newlines
-    }
-    if any_invalid { return false }
-    // Phase 2 (parallel): search each chunk with its base line number.
-    let jobs: Vec<(u64, u64, u64)> = []
-    base = 1
-    let idx: u64 = 0
-    for (start, end) in raw {
-        jobs.push((start, end, base))
-        base += scanned[idx].0
-        idx += 1
-    }
-    let results: Vec<(bool, std.bytes.Bytes, u64)> = std.tasks.par_map_dynamic(jobs.view_of(), 2, |job: (u64, u64, u64)| -> (bool, std.bytes.Bytes, u64) {
-        let (start, end, base_line) = job
-        search_chunk(data, (start, end), base_line, pattern, needle, fixed, regex_flag, mode, show_path, path)
-    })
-    let total: u64 = 0
-    let printed: bool = false
-    let found: bool = false
-    for (hit, out, chunk_count) in results {
-        if hit { found = true }
-        total += chunk_count
-        if mode == .FilesWithMatches && hit && !printed {
-            printed = true
-            let out = std.bytes.Bytes.new()
-            std.bytes.Bytes.push_str(mut out, path)
-            std.bytes.Bytes.push_byte(mut out, 10u8)
-            std.sys.Stdio.write_out(out)?
-        } else if !out.is_empty() {
-            std.sys.Stdio.write_out(out)?
+            for f in files { out.push_str(f); out.push_byte(NEWLINE_BYTE) }
+            if !out.is_empty() { found = true; std.sys.Stdio.write_out(out)? }
+        } else if st.kind == std.sys.FileKind.Dir {
+            if search_files(m, files, mut errors)? { found = true }
+        } else {
+            let hit: Option<bool> = try { .Some(search_named(m, path, st.len)?) } catch { std.sys.IoError { .. } => .None }
+            if hit is .Some(h) { if h { found = true } } else { errors.push(path.clone()) }
         }
     }
-    if mode == .Count && (!show_path || total > 0) {
-        let out = std.bytes.Bytes.new()
-        if show_path { std.bytes.Bytes.push_str(mut out, path); std.bytes.Bytes.push_byte(mut out, 58u8) }
-        std.bytes.Bytes.push_u64(mut out, total)
-        std.bytes.Bytes.push_byte(mut out, 10u8)
-        std.sys.Stdio.write_out(out)?
-    }
-    found
+    for e in errors { std.sys.Stdio.eprintln("veingrep: cannot read $e") }
+    if !errors.is_empty() { 2 } else if found { 0 } else { 1 }
 }
 
-/// Entry point. Exit 0 = match found, 1 = no match, 2 = bad usage.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.os.Libc } {
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         try {
-        let argv: Vec<str> = std.os.args()
-        let rest: Vec<str> = argv
-        let opts: Options = parse_args(rest)
-        if opts.mode == .ListFiles {
-            let dir: str = if opts.has_path { opts.path } else { "." }
-            let list_buf = std.bytes.Bytes.new()
-            let found: bool = walk(dir, [], .None, false, .ListFiles, [], mut list_buf)?
-            if !list_buf.is_empty() { std.sys.Stdio.write_out(list_buf)? }
-            return if found { 0 } else { 1 }
+            let opts: Options = parse_args(std.os.args())?
+            if opts.help { std.sys.Stdio.write_out(std.bytes.of_str(USAGE))?; return 0 }
+            if opts.pattern.is_none() && opts.mode != .ListFiles { fail UsageError { message: "a PATTERN is required" } }
+            let re: Regex = compile(opts.pattern ?? "", opts.syntax)?
+            run(opts, Matcher { re, mode: opts.mode, invert: opts.invert })?
+        } catch {
+            UsageError { message } => { std.sys.Stdio.eprintln("veingrep: $message (see --help)"); 2 },
+            RegexError.BadPattern => { std.sys.Stdio.eprintln("veingrep: invalid or unsupported pattern"); 2 },
+            RegexError.TooBig => { std.sys.Stdio.eprintln("veingrep: pattern is too large"); 2 },
+            std.sys.IoError { .. } => 2,
         }
-        if !opts.has_pattern || opts.pattern.is_empty() {
-            std.sys.Stdio.eprintln(USAGE)
-            return 2
-        }
-        let needle: Vec<u8> = std.bytes.of_str(opts.pattern)
-        let use_regex: bool = opts.regex || (!opts.fixed && has_meta(opts.pattern))
-        let re: Option<Regex> = if use_regex {
-            match try compile(opts.pattern) {
-                .Ok(r) => .Some(r),
-                .Err(_) => {
-                    std.sys.Stdio.eprintln("veingrep: bad pattern")
-                    return 2
-                },
-            }
-        } else {
-            .None
-        }
-        if !opts.has_path {
-            let data: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
-            let out = std.bytes.Bytes.new()
-            return if search_file(mut out, data.view_of(), needle, re, use_regex, opts.mode, false, true, "")? { 0 } else { 1 }
-        }
-        let stat: std.sys.Stat = std.sys.Fs.stat(opts.path)?
-        if stat.kind == std.sys.FileKind.Dir {
-            return if search_tree(opts.path, opts.pattern, needle, opts.fixed, opts.regex, opts.mode)? { 0 } else { 1 }
-        }
-        if stat.len >= 8 * 1024 * 1024 {
-            // Large file: memory-map it (no read copy) and search in
-            // parallel chunks. Fall back to reading if mmap fails.
-            let map_opt: Option<std.ReadMap> = try {
-                .Some(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(opts.path))?)
-            } catch {
-                std.sys.IoError { .. } => .None,
-            }
-            match map_opt {
-                .Some(map) => {
-                    defer { let _ = try std.ReadMap.close(move map); () }
-                    let data: [u8] = std.ReadMap.view_of(map)
-                    if binary_offset(data) is .Some(_) {
-                        let out = std.bytes.Bytes.new()
-                        return if search_file_into(mut out, data, needle, re, use_regex, opts.mode, true, true, opts.path) { 0 } else { 1 }
-                    }
-                    return if search_file_parallel(data, opts.pattern, needle, opts.fixed, opts.regex, opts.mode, true, opts.path)? { 0 } else { 1 }
-                },
-                .None => {},
-            }
-        }
-        let data: Vec<u8> = std.sys.Fs.read(opts.path)?
-        let out = std.bytes.Bytes.new()
-        if data.len() >= 8 * 1024 * 1024 && binary_offset(data) is .None && is_valid_utf8(data) {
-            return if search_file_parallel(data.view_of(), opts.pattern, needle, opts.fixed, opts.regex, opts.mode, true, opts.path)? { 0 } else { 1 }
-        }
-        return if search_file(mut out, data, needle, re, use_regex, opts.mode, true, true, opts.path)? { 0 } else { 1 }
-    } catch {
-        std.sys.IoError { .. } => 1,
-        std.os.Errno { .. } => 1,
-    }
     }
 }
 
-test "literal search finds matching lines once each" {
-    let data: Vec<u8> = std.bytes.of_str("fn main() {}\nfn helper() {}\nlet x = 1\n")
+// ---- tests -----------------------------------------------------------
+
+priv fn matcher(pattern: str, mode: Mode, invert: bool) -> Matcher fails { RegexError } {
+    Matcher { re: compile(pattern, Syntax {})?, mode, invert }
+}
+
+/// Output of searching `text` as the file `f`.
+priv fn output(m: Matcher, text: str) -> str fails { std.Malformed } {
+    let dfa = Dfa.new(m.re)
     let out = std.bytes.Bytes.new()
-    emit_matches(mut out, data, std.bytes.of_str("fn "), .None, false, true, "a.blood", 1)
-    assert out.to_str()? == "a.blood:1:fn main() {}\na.blood:2:fn helper() {}\n"
+    let _ = search_data(m, mut dfa, std.bytes.of_str(text), "f", false, mut out)
+    out.to_str()?
 }
 
-test "count_lines counts lines, not occurrences" {
-    let data: Vec<u8> = std.bytes.of_str("fn fn fn\nnope\nfn\n")
-    assert count_lines(data, std.bytes.of_str("fn"), .None, false) == 2
+test "each matching line is printed once" {
+    assert output(matcher("fn", .Matches, false)?, "fn fn\nx\n\nfn b")? == "f:1:fn fn\nf:4:fn b\n"
+    assert output(matcher("[f]n", .Matches, false)?, "fn fn\nx\n\nfn b")? == "f:1:fn fn\nf:4:fn b\n"
 }
 
-test "is_binary detects NUL" {
-    assert is_binary([65u8, 0u8, 66u8])
-    assert !is_binary(std.bytes.of_str("hello\n"))
+test "inverted search" {
+    assert output(matcher("fn", .Matches, true)?, "fn a\nx\n\nfn b\ny")? == "f:2:x\nf:3:\nf:5:y\n"
+    assert output(matcher("fn", .Count, true)?, "fn a\nx\n\nfn b\ny")? == "f:3\n"
+    assert output(matcher("", .Count, false)?, "a\n\nb")? == "f:3\n"
 }
 
-test "parse_args handles flags and positionals" {
-    let o: Options = parse_args(["-l", "fn ", "."])
-    assert o.mode == .FilesWithMatches
-    assert o.pattern == "fn "
-    assert o.path == "."
+test "count and list" {
+    assert output(matcher("fn", .Count, false)?, "fn fn\nx\nfn")? == "f:2\n"
+    assert output(matcher("no", .Count, false)?, "fn")? == ""
+    assert output(matcher("fn", .FilesWithMatches, false)?, "fn")? == "f\n"
 }
 
-test "parse_args handles --files with a path" {
-    let o: Options = parse_args(["--files", "/some/tree"])
-    assert o.mode == .ListFiles
-    assert o.has_path
-    assert o.path == "/some/tree"
-    assert !o.has_pattern
+test "binary files are skipped, other encodings are not" {
+    let m: Matcher = matcher("foo", .Count, false)?
+    let dfa = Dfa.new(m.re)
+    let out = std.bytes.Bytes.new()
+    assert !search_data(m, mut dfa, b"foo\0", "f", false, mut out)
+    assert search_data(m, mut dfa, b"caf\xE9 foo", "f", false, mut out)
 }
 
-test "search_file count mode reports per-file count" {
-    provide { std.sys.Stdio.Capture } {
-        let out = std.bytes.Bytes.new()
-        let data: Vec<u8> = std.bytes.of_str("fn a\nx\nfn b\n")
-        assert search_file(mut out, data, std.bytes.of_str("fn"), .None, false, .Count, true, false, "f")?
-        assert std.sys.Stdio.Capture.stdout_text()? == "f:2\n"
+test "arguments" {
+    let o: Options = parse_args(["-il", "fn ", "a", "b"])?
+    assert o.mode == .FilesWithMatches && o.syntax.ignore_case
+    assert o.pattern == .Some("fn ")
+    assert o.paths == ["a", "b"]
+    assert parse_args(["--files", "/tree"])?.paths == ["/tree"]
+    assert parse_args(["-e", "-x", "a"])?.pattern == .Some("-x")
+    assert parse_args(["--", "-x"])?.pattern == .Some("-x")
+    for bad in ["-q", "--nope", "-e"] {
+        let r = try { parse_args([bad.clone()])? }
+        assert r.is_err()
     }
 }

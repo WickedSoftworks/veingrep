@@ -1,265 +1,198 @@
 namespace veingrep
 
-/// One parsed `.gitignore` rule. `base` is the directory holding the
-/// `.gitignore`; `segs` are the pattern split on `/` (leading `/`
-/// stripped). A rule with no slash in the original pattern matches
-/// the basename at any depth below `base`.
+/// One `.gitignore` line. `segs` is the pattern split on `/`. A pattern
+/// with no slash before its last character matches a name at any depth.
 pub struct IgnoreRule {
-    pub base: str,
-    pub segs: Vec<str>,
+    pub segs: Vec<Vec<u8>>,
     pub negated: bool,
     pub dir_only: bool,
     pub anchored: bool,
 }
 
-/// Load `dir/.gitignore` only when `entries` (already listed)
-/// contains one, avoiding a failing read syscall per directory.
-pub fn load_ignore_if_present(dir: str, entries: [std.sys.DirEntry]) -> Vec<IgnoreRule> needs { std.sys.Fs } {
-    for e in entries {
-        if e.name == ".gitignore" { return load_ignore(dir) }
-    }
-    []
+/// The rules of one ignore file. Rules are relative to that file's
+/// directory: for a walked path, that is `prefix` followed by the path
+/// without its first `skip` bytes. `parent` is the next set to ask.
+pub struct IgnoreSet {
+    pub rules: Vec<IgnoreRule>,
+    pub skip: u64,
+    pub prefix: Vec<u8>,
+    pub parent: Option<u64>,
 }
 
-pub fn load_ignore(dir: str) -> Vec<IgnoreRule> needs { std.sys.Fs } {
-    let path: str = std.path.join(dir, ".gitignore")
-    let text: str = try { std.sys.Fs.read_text(path)? } catch {
-        u => return [],
-    }
-    parse_ignore_text(text, dir)
+/// Read an ignore file; a missing or unreadable one has no rules.
+pub fn load_ignore(path: str) -> Vec<IgnoreRule> needs { std.sys.Fs } {
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return [] }
+    parse_ignore(data)
 }
 
-/// Parse `.gitignore` contents (already decoded as text). Works on
-/// owned bytes throughout: `str` slices in Blood are views, and the
-/// checker refuses to keep them past the loop.
-pub fn parse_ignore_text(text: str, base: str) -> Vec<IgnoreRule> {
-    let bytes: Vec<u8> = std.bytes.of_str(text)
+pub fn parse_ignore(data: [u8]) -> Vec<IgnoreRule> {
     let rules: Vec<IgnoreRule> = []
-    let start: u64 = 0
-    while start <= bytes.len() {
-        let end: u64 = start
-        while end < bytes.len() && bytes[end] != 10u8 { end += 1 }
-        let line: [u8] = bytes[start..end]
-        if !line.is_empty() && line[0] != 35u8 {
-            let (lo, hi) = trim_ascii(line)
-            if lo < hi {
-                let (segs, negated, dir_only, anchored) = parse_pattern(line[lo..hi])
-                if !segs.is_empty() {
-                    rules.push(IgnoreRule { base: base.clone(), segs, negated, dir_only, anchored })
-                }
-            }
-        }
-        if end >= bytes.len() { break }
-        start = end + 1
+    let at: u64 = 0
+    while at < data.len() {
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(data, mut at)
+        if parse_rule(data[start..end]) is .Some(r) { rules.push(r.clone()) }
     }
     rules
 }
 
-/// Trim ASCII whitespace from both ends of a byte slice.
-priv fn trim_ascii(line: [u8]) -> (u64, u64) {
-    let lo: u64 = 0
-    while lo < line.len() && (line[lo] == 32u8 || line[lo] == 9u8 || line[lo] == 13u8) { lo += 1 }
-    let hi: u64 = line.len()
-    while hi > lo && (line[hi - 1] == 32u8 || line[hi - 1] == 9u8 || line[hi - 1] == 13u8) { hi -= 1 }
-    (lo, hi)
-}
-
-/// Parse one trimmed pattern (bytes) into segments + flags.
-/// Undecodable segments make the rule inert (empty segment list).
-priv fn parse_pattern(pat: [u8]) -> (Vec<str>, bool, bool, bool) {
-    let i: u64 = 0
-    let negated: bool = false
-    if i < pat.len() && pat[i] == 33u8 { negated = true; i += 1 }
-    let dir_only: bool = false
-    if i < pat.len() && pat[pat.len() - 1] == 47u8 { dir_only = true }
-    let anchored: bool = false
-    if i < pat.len() && pat[i] == 47u8 { anchored = true; i += 1 }
-    for j in i..pat.len() { if pat[j] == 47u8 { anchored = true } }
-    let segs: Vec<str> = []
-    let seg_start: u64 = i
-    let j: u64 = i
-    while j <= pat.len() {
-        if j == pat.len() || pat[j] == 47u8 {
-            if j > seg_start {
-                let seg: str = try { std.text.from_utf8_slice(pat[seg_start..j])? } catch {
-                    std.Malformed { .. } => return ([], negated, dir_only, anchored),
-                }
-                segs.push(seg)
-            }
-            seg_start = j + 1
-        }
-        j += 1
+priv fn parse_rule(line: [u8]) -> Option<IgnoreRule> {
+    let from: u64 = 0
+    let to: u64 = line.len()
+    // Trailing spaces do not count unless escaped.
+    while to > 0 && (line[to - 1] == ' ' || line[to - 1] == '\t') && !(to > 1 && line[to - 2] == '\\') { to -= 1 }
+    if to == 0 || line[0] == '#' { return .None }
+    let negated: bool = line[0] == '!'
+    if negated { from = 1 }
+    let dir_only: bool = to > from && line[to - 1] == '/'
+    if dir_only { to -= 1 }
+    if from >= to { return .None }
+    let anchored: bool = std.bytes.find_byte(line, from, to, '/') != to
+    let segs: Vec<Vec<u8>> = []
+    while from < to {
+        let slash: u64 = std.bytes.find_byte(line, from, to, '/')
+        if slash > from { segs.push(line[from..slash].to_vec()) }
+        from = slash + 1
     }
-    (segs, negated, dir_only, anchored)
+    if segs.is_empty() { return .None }
+    .Some(IgnoreRule { segs, negated, dir_only, anchored })
 }
 
-/// Whether `candidate` (absolute path) is ignored by any rule in
-/// `rules` (parent rules first, then deeper ones). Last match wins.
-pub fn is_ignored(rules: [IgnoreRule], move candidate: str, is_dir: bool) -> bool {
-    if rules.is_empty() { return false }
-    let ignored: bool = false
-    for r in rules {
+/// Whether the walked `path`, whose last component is `name`, is ignored.
+/// The deepest ignore file with a matching rule decides: first `own` (the
+/// rules of the directory being listed), then `sets` from `outer` upwards.
+pub fn is_ignored(own: [IgnoreSet], sets: [IgnoreSet], outer: Option<u64>, path: [u8], name: [u8], is_dir: bool) -> bool {
+    for set in own { if verdict(set, path, name, is_dir) is .Some(v) { return v } }
+    let next: Option<u64> = outer
+    while next is .Some(i) {
+        if verdict(sets[i], path, name, is_dir) is .Some(v) { return v }
+        next = sets[i].parent
+    }
+    false
+}
+
+/// What one ignore file says; its last matching rule wins.
+priv fn verdict(set: IgnoreSet, path: [u8], name: [u8], is_dir: bool) -> Option<bool> {
+    let at: u64 = set.rules.len()
+    while at > 0 {
+        at -= 1
+        let r = set.rules[at]
         if r.dir_only && !is_dir { continue }
-        if rule_matches(r.clone(), candidate.clone(), is_dir) { ignored = !r.negated }
+        let hit: bool = if !r.anchored { glob(r.segs[0], name) }
+            else if set.prefix.is_empty() { path_matches(r.segs, path[set.skip..]) }
+            else {
+                let full: Vec<u8> = set.prefix.clone()
+                for b in path[set.skip..] { full.push(b) }
+                path_matches(r.segs, full)
+            }
+        if hit { return .Some(!r.negated) }
     }
-    ignored
+    .None
 }
 
-priv fn rule_matches(move r: IgnoreRule, move candidate: str, is_dir: bool) -> bool {
-    // Prefix check instead of std.path.relative (which folds the
-    // whole path): candidates live under the rule's base directory.
-    if !candidate.starts_with(r.base) { return false }
-    let after: u64 = r.base.len()
-    if after >= candidate.len() || candidate.byte(after) != 47u8 { return false }
-    let rel: str = candidate[after + 1..]
-    if rel.is_empty() { return false }
-    if r.anchored {
-        glob_path_match_at(r.segs, candidate, after + 1)
-    } else if r.segs.len() == 1 {
-        glob_seg(r.segs[0], basename(rel))
-    } else {
-        false
+/// Match a relative path against pattern segments; `**` stands for any
+/// number of directories, and as the last segment for anything inside.
+priv fn path_matches(segs: [Vec<u8>], path: [u8]) -> bool {
+    if segs.is_empty() { return path.is_empty() }
+    if path.is_empty() { return false }
+    let slash: u64 = std.bytes.find_byte(path, 0, path.len(), '/')
+    let rest: u64 = if slash < path.len() { slash + 1 } else { slash }
+    if segs[0].len() == 2 && segs[0][0] == '*' && segs[0][1] == '*' {
+        if segs.len() == 1 { return true }
+        return path_matches(segs[1..], path) || path_matches(segs, path[rest..])
     }
+    glob(segs[0], path[..slash]) && path_matches(segs[1..], path[rest..])
 }
 
-priv fn basename(rel: str) -> str {
-    let start: u64 = 0
-    let i: u64 = 0
-    while i < rel.len() {
-        if rel.byte(i) == 47u8 { start = i + 1 }
-        i += 1
-    }
-    rel[start..]
-}
-
-/// Match the suffix of `path` starting at byte `pos` against pattern
-/// segments, scanning segments on the fly (no stored views).
-pub fn glob_path_match_at(pat: [str], path: str, pos: u64) -> bool {
-    if pat.is_empty() { return pos == path.len() }
-    if pat[0] == "**" {
-        let p: u64 = pos
-        while true {
-            if glob_path_match_at(pat[1..], path, p) { return true }
-            if p >= path.len() { return false }
-            let nl: u64 = std.bytes.find_byte(path, p, path.len(), 47u8)
-            if nl == path.len() { return false }
-            p = nl + 1
+/// Match one name against a glob: `*`, `?`, `[...]` and `\` escapes.
+/// Only the latest `*` is ever retried, so this cannot blow up.
+pub fn glob(pat: [u8], name: [u8]) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    while n < name.len() || p < pat.len() {
+        if p < pat.len() && pat[p] == '*' {
+            star = .Some((p + 1, n))
+            p += 1
+            continue
         }
-    }
-    if pos >= path.len() { return false }
-    let nl: u64 = std.bytes.find_byte(path, pos, path.len(), 47u8)
-    let end: u64 = if nl == path.len() { path.len() } else { nl }
-    let next: u64 = if end == path.len() { path.len() } else { end + 1 }
-    glob_seg(pat[0], path[pos..end]) && glob_path_match_at(pat[1..], path, next)
-}
-
-/// Match a whole path (split on `/`) against pattern segments,
-/// supporting `**` (zero or more segments).
-pub fn glob_path_match(pat: [str], path: [str]) -> bool {
-    if pat.is_empty() { return path.is_empty() }
-    if pat[0] == "**" {
-        for skip in 0..=path.len() {
-            if glob_path_match(pat[1..], path[skip..]) { return true }
+        if p < pat.len() && n < name.len() {
+            let (ok, next) = glob_one(pat, p, name[n])
+            if ok { p = next; n += 1; continue }
+        }
+        // Mismatch: let the latest `*` take one more byte.
+        if star is .Some(s) {
+            if s.1 < name.len() {
+                p = s.0
+                n = s.1 + 1
+                star = .Some((p, n))
+                continue
+            }
         }
         return false
     }
-    if path.is_empty() { return false }
-    glob_seg(pat[0], path[0]) && glob_path_match(pat[1..], path[1..])
+    true
 }
 
-/// Match one path segment against a glob (`*`, `?`, `[...]`, `\` escape).
-pub fn glob_seg(pat: str, name: str) -> bool {
-    glob_seg_at(pat, 0, name, 0)
-}
-
-priv fn glob_seg_at(pat: str, p0: u64, name: str, n0: u64) -> bool {
-    let pi: u64 = p0
-    let ni: u64 = n0
-    while pi < pat.len() {
-        let c: u8 = pat.byte(pi)
-        if c == 42u8 {
-            // `*`: try every split point.
-            for skip in ni..=name.len() {
-                if glob_seg_at(pat, pi + 1, name, skip) { return true }
-            }
-            return false
-        }
-        if ni >= name.len() { return false }
-        if c == 63u8 {
-            pi += 1
-            ni += 1
-        } else if c == 91u8 {
-            let (ok, next) = class_at(pat, pi, name.byte(ni))
-            if !ok { return false }
-            pi = next
-            ni += 1
-        } else if c == 92u8 && pi + 1 < pat.len() {
-            if pat.byte(pi + 1) != name.byte(ni) { return false }
-            pi += 2
-            ni += 1
-        } else {
-            if c != name.byte(ni) { return false }
-            pi += 1
-            ni += 1
-        }
-    }
-    ni == name.len()
-}
-
-/// Parse a `[...]` class starting at `pi` (which points at `[`).
-/// Returns (matches?, index just past `]`).
-priv fn class_at(pat: str, pi: u64, c: u8) -> (bool, u64) {
-    let p: u64 = pi + 1
-    let neg: bool = false
-    if p < pat.len() && pat.byte(p) == 94u8 { neg = true; p += 1 }
-    let hit: bool = false
+/// Match one byte against the pattern item at `p`; returns the next item.
+priv fn glob_one(pat: [u8], p: u64, c: u8) -> (bool, u64) {
+    if pat[p] == '?' { return (true, p + 1) }
+    if pat[p] == '\\' && p + 1 < pat.len() { return (pat[p + 1] == c, p + 2) }
+    if pat[p] != '[' { return (pat[p] == c, p + 1) }
+    let at: u64 = p + 1
+    let negated: bool = at < pat.len() && (pat[at] == '!' || pat[at] == '^')
+    if negated { at += 1 }
     let first: bool = true
-    while p < pat.len() && (pat.byte(p) != 93u8 || first) {
+    let hit: bool = false
+    while at < pat.len() && (first || pat[at] != ']') {
         first = false
-        let lo: u8 = if pat.byte(p) == 92u8 && p + 1 < pat.len() { pat.byte(p + 1) } else { pat.byte(p) }
-        let adv: u64 = if pat.byte(p) == 92u8 && p + 1 < pat.len() { 2 } else { 1 }
-        if p + adv + 1 < pat.len() && pat.byte(p + adv) == 45u8 && pat.byte(p + adv + 1) != 93u8 {
-            let hi: u8 = if pat.byte(p + adv + 1) == 92u8 && p + adv + 2 < pat.len() { pat.byte(p + adv + 2) } else { pat.byte(p + adv + 1) }
-            if c >= lo && c <= hi { hit = true }
-            p = p + adv + 2
-            if pat.byte(p - 1) == 92u8 && p - 1 > pi + 1 { p += 1 }
-        } else {
-            if c == lo { hit = true }
-            p += adv
+        if pat[at] == '\\' && at + 1 < pat.len() { at += 1 }
+        let lo: u8 = pat[at]
+        let hi: u8 = lo
+        if at + 2 < pat.len() && pat[at + 1] == '-' && pat[at + 2] != ']' {
+            at += 2
+            if pat[at] == '\\' && at + 1 < pat.len() { at += 1 }
+            hi = pat[at]
         }
+        if c >= lo && c <= hi { hit = true }
+        at += 1
     }
-    if p >= pat.len() || pat.byte(p) != 93u8 { return (false, pi + 1) }
-    (if neg { !hit } else { hit }, p + 1)
+    if at >= pat.len() { return (false, p + 1) }
+    (hit != negated, at + 1)
 }
 
-test "glob segments" {
-    assert glob_seg("*.txt", "a.txt")
-    assert !glob_seg("*.txt", "a.md")
-    assert glob_seg("a?c", "abc")
-    assert !glob_seg("a?c", "ac")
-    assert glob_seg("[a-c]x", "bx")
-    assert !glob_seg("[a-c]x", "dx")
-    assert glob_seg("[^a-c]x", "dx")
-    assert glob_seg("**", "anything")
-    assert glob_seg("foo\\*bar", "foo*bar")
+test "globs" {
+    assert glob(b"*.txt", b"a.txt")
+    assert !glob(b"*.txt", b"a.md")
+    assert glob(b"a?c", b"abc")
+    assert !glob(b"a?c", b"ac")
+    assert glob(b"[a-c]x", b"bx")
+    assert !glob(b"[!a-c]x", b"bx")
+    assert glob(b"[^a-c]x", b"dx")
+    assert glob(b"*a*b*", b"xxaxxbxx")
+    assert !glob(b"*a*a*a*a*a*b", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert glob(b"foo\\*bar", b"foo*bar")
 }
 
-test "glob paths with **" {
-    assert glob_path_match(["**", "build"], ["a", "b", "build"])
-    assert glob_path_match(["**", "build"], ["build"])
-    assert glob_path_match(["a", "**", "c"], ["a", "x", "y", "c"])
-    assert !glob_path_match(["a", "**", "c"], ["a", "x", "d"])
-    assert glob_path_match(["sub", "*.txt"], ["sub", "a.txt"])
-    assert !glob_path_match(["sub", "*.txt"], ["sub", "deep", "a.txt"])
+/// One ignore file at `/repo`, asked about `/repo/<path>`.
+priv fn ignored(rules: str, path: str, is_dir: bool) -> bool {
+    let full: Vec<u8> = std.bytes.of_str("/repo/$path")
+    let slash: u64 = std.bytes.rfind_byte(full, '/') ?? 0
+    let set = IgnoreSet { rules: parse_ignore(std.bytes.of_str(rules)), skip: 6, prefix: [], parent: .None }
+    is_ignored([set], [], .None, full, full.view_of()[slash + 1..], is_dir)
 }
 
-test "ignore rules: basename, anchored, dir-only, negation" {
-    let rules: Vec<IgnoreRule> = parse_ignore_text("*.log\n/build/\n!keep.log\n", "/repo")
-    assert is_ignored(rules, "/repo/a/b/c.log", false)
-    assert is_ignored(rules, "/repo/build", true)
-    assert !is_ignored(rules, "/repo/build", false)
-    assert !is_ignored(rules, "/repo/other/build", true)
-    assert !is_ignored(rules, "/repo/keep.log", false)
-    assert !is_ignored(rules, "/repo/deep/keep.log", false)
-    assert is_ignored(rules, "/repo/sub/x.log", false)
+test "ignore rules" {
+    let rules: str = "*.log\n/build/\nout/\n!keep.log\ndocs/**\na/**/z\n# note\n"
+    assert ignored(rules, "a/b/c.log", false)
+    assert !ignored(rules, "deep/keep.log", false)
+    assert ignored(rules, "build", true)
+    assert !ignored(rules, "build", false)
+    assert !ignored(rules, "other/build", true)
+    assert ignored(rules, "deep/out", true)
+    assert ignored(rules, "docs/x/y", false)
+    assert !ignored(rules, "docs", true)
+    assert ignored(rules, "a/z", false)
+    assert ignored(rules, "a/b/c/z", false)
+    assert !ignored(rules, "a/b/c/zz", false)
 }

@@ -1,543 +1,722 @@
 namespace veingrep
 
-/// Error raised when a pattern cannot be parsed.
+// Regex engine: a pattern becomes a small instruction list (a Thompson
+// NFA over Unicode scalars), and `Dfa` turns that list into a table one
+// state at a time as the input needs it. Every input byte costs one
+// table step whatever the pattern, so nothing can backtrack.
+//
+// A match never crosses a newline, so the only question is which lines
+// match. That lets one scan run over a whole file.
+
+/// Error raised when a pattern cannot be compiled.
+@derive(Copy, Eq)
 pub enum RegexError {
     BadPattern,
+    TooBig,
 }
 
-/// One byte range inside a character class.
+/// Inclusive range of Unicode scalars.
+@derive(Copy)
 pub struct Range {
-    pub lo: u8,
-    pub hi: u8,
+    pub lo: u32,
+    pub hi: u32,
 }
 
-/// Parsed pattern AST. Recursive enums are uniquely owned in Blood,
-/// so Repeat holds its child directly.
+/// `\d`, `\w` and `\s`. Upper-case escapes set `negated`.
+@derive(Copy, Eq)
+pub enum Kind {
+    Digit,
+    Word,
+    Space,
+}
+
+@derive(Copy)
+pub struct KindItem {
+    pub kind: Kind,
+    pub negated: bool,
+}
+
+pub struct CharSet {
+    pub ranges: Vec<Range>,
+    pub kinds: Vec<KindItem>,
+    pub negated: bool,
+}
+
+/// Zero-width conditions. `WordStart`/`WordEnd` are the two one-sided
+/// checks that `-w` needs.
+@derive(Copy, Eq)
+pub enum Look {
+    LineStart,
+    LineEnd,
+    Boundary,
+    NotBoundary,
+    WordStart,
+    WordEnd,
+}
+
+/// Parsed pattern.
 pub enum Node {
-    Char(u8),
+    Char(u32),
     Any,
-    Class(Vec<Range>, bool),
-    Start,
-    End,
+    Set(CharSet),
+    At(Look),
     Concat(Vec<Node>),
     Alt(Vec<Node>),
     Repeat(Node, u64, Option<u64>),
 }
 
-/// A compiled pattern plus the literal prefix (if any) that can be
-/// used to jump candidate starts with `std.bytes.find`.
+@derive(Copy)
+pub enum Inst {
+    Match,
+    Char(u32, u32),
+    Any(u32),
+    Set(u32, u32),
+    At(Look, u32),
+    Split(u32, u32),
+}
+
+/// A compiled pattern. Read-only, so parallel workers share one.
 pub struct Regex {
-    pub root: Node,
-    pub prefix: Vec<u8>,
+    pub insts: Vec<Inst>,
+    pub sets: Vec<CharSet>,
+    pub start: u32,
+    pub ignore_case: bool,
+    /// Bytes that every matching line contains (empty when unknown).
+    pub needle: Vec<u8>,
+    /// The pattern is exactly `needle`: finding it is the whole match.
+    pub literal: bool,
 }
 
-/// True when `pat` contains any regex metacharacter.
-pub fn has_meta(pat: str) -> bool {
-    let b: Vec<u8> = std.bytes.of_str(pat)
-    for c in b {
-        if c == 46u8 || c == 42u8 || c == 43u8 || c == 63u8 || c == 124u8 || c == 40u8 || c == 41u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8 || c == 94u8 || c == 36u8 || c == 92u8 {
-            return true
-        }
+@derive(Copy)
+pub struct Syntax {
+    pub fixed: bool = false,
+    pub ignore_case: bool = false,
+    pub word: bool = false,
+}
+
+const MAX_INSTS: u64 = 50000
+const MAX_DEPTH: u64 = 200
+const NEWLINE: u32 = 10
+/// Stands for the end of input.
+const END: u32 = 0x110000
+/// Stands for a byte that is not valid UTF-8: no atom matches it.
+const INVALID: u32 = 0x110001
+
+/// Compile `pattern`.
+pub fn compile(pattern: str, syntax: Syntax) -> Regex fails { RegexError } {
+    let root: Node = if syntax.fixed { .Concat(literal_nodes(pattern)) } else {
+        let p = Parser { chars: scalars(pattern), at: 0, depth: 0 }
+        let node: Node = parse_alt(mut p)?
+        if p.at != p.chars.len() { fail .BadPattern }
+        node
     }
-    false
-}
-
-/// Compile `pat`. Fails with `RegexError.BadPattern` on unbalanced
-/// groups/classes, dangling quantifiers, or bad escapes.
-pub fn compile(pattern: str) -> Regex fails { RegexError } {
-    let pat: Vec<u8> = std.bytes.of_str(pattern)
-    let (root, pos) = parse_alt(pat, 0)?
-    if pos != pat.len() { fail .BadPattern }
-    Regex { root, prefix: literal_prefix(pat) }
-}
-
-/// Literal bytes before the first metacharacter. A byte followed by a
-/// quantifier (`*`, `+`, `?`, `{`) is not part of the prefix: "ab*c"
-/// has prefix "a", not "ab".
-priv fn literal_prefix(pat: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let i: u64 = 0
-    while i < pat.len() {
-        let c: u8 = pat[i]
-        if c == 46u8 || c == 42u8 || c == 43u8 || c == 63u8 || c == 124u8 || c == 40u8 || c == 41u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8 || c == 94u8 || c == 36u8 || c == 92u8 {
-            break
-        }
-        out.push(c)
-        i += 1
+    let needle: Vec<u8> = []
+    let whole: bool = false
+    if !syntax.ignore_case {
+        whole = required_literal(root, mut needle) && !needle.is_empty() && !syntax.word
     }
-    if i < pat.len() && !out.is_empty() && (pat[i] == 42u8 || pat[i] == 43u8 || pat[i] == 63u8 || pat[i] == 123u8) {
-        out = out.slice(0, out.len() - 1)
+    if syntax.word { root = .Concat([.At(.WordStart), root, .At(.WordEnd)]) }
+    let re = Regex { insts: [.Match], sets: [], start: 0, ignore_case: syntax.ignore_case, needle, literal: whole }
+    re.start = emit(mut re, root, 0)?
+    re
+}
+
+priv fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let v: u32 = c
+        out.push(v)
     }
     out
 }
 
-/// alt := concat ('|' concat)*
-priv fn parse_alt(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
-    let (first, p1) = parse_concat(pat, pos)?
-    if p1 < pat.len() && pat[p1] == 124u8 {
-        let branches: Vec<Node> = [first]
-        let p: u64 = p1 + 1
-        loop {
-            let (branch, p2) = parse_concat(pat, p)?
-            branches.push(branch)
-            p = p2
-            if p < pat.len() && pat[p] == 124u8 { p += 1 } else { break }
-        }
-        (.Alt(branches), p)
-    } else {
-        (first, p1)
-    }
+priv fn literal_nodes(s: str) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for c in scalars(s) { out.push(.Char(c)) }
+    out
 }
 
-/// concat := repeat* (stops at '|', ')' or end of pattern)
-priv fn parse_concat(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
+// ---- parser ----------------------------------------------------------
+
+priv struct Parser {
+    chars: Vec<u32>,
+    at: u64,
+    depth: u64,
+}
+
+priv fn peek(p: Parser) -> u32 { if p.at < p.chars.len() { p.chars[p.at] } else { END } }
+
+priv fn eat(mut p: Parser, c: u32) -> bool {
+    if peek(p) != c { return false }
+    p.at += 1
+    true
+}
+
+/// alt := concat ('|' concat)*
+priv fn parse_alt(mut p: Parser) -> Node fails { RegexError } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail .TooBig }
+    let branches: Vec<Node> = []
+    branches.push(parse_concat(mut p)?)
+    while eat(mut p, '|') { branches.push(parse_concat(mut p)?) }
+    p.depth -= 1
+    if branches.len() == 1 { branches[0].clone() } else { .Alt(branches) }
+}
+
+/// concat := repeat*, up to '|', ')' or the end
+priv fn parse_concat(mut p: Parser) -> Node fails { RegexError } {
     let items: Vec<Node> = []
-    let p: u64 = pos
-    while p < pat.len() && pat[p] != 124u8 && pat[p] != 41u8 {
-        let (item, p2) = parse_repeat(pat, p)?
-        // Splice group Concat children so matchers stay sequential.
-        if item is .Concat(children) {
-            for child in children { items.push(child.clone()) }
-        } else {
-            items.push(item)
-        }
-        p = p2
+    while true {
+        let c: u32 = peek(p)
+        if c == END || c == '|' || c == ')' { break }
+        items.push(parse_repeat(mut p)?)
     }
-    if items.len() == 1 {
-        (items[0].clone(), p)
-    } else {
-        (.Concat(items), p)
-    }
+    .Concat(items)
 }
 
 /// repeat := atom ('*' | '+' | '?' | '{n}' | '{n,}' | '{n,m}')*
-priv fn parse_repeat(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
-    let (atom, p1) = parse_atom(pat, pos)?
-    let node: Node = atom
-    let p: u64 = p1
-    while p < pat.len() {
-        let c: u8 = pat[p]
-        if c == 42u8 {
-            node = .Repeat(node, 0, .None)
-            p += 1
-        } else if c == 43u8 {
-            node = .Repeat(node, 1, .None)
-            p += 1
-        } else if c == 63u8 {
-            node = .Repeat(node, 0, .Some(1))
-            p += 1
-        } else if c == 123u8 {
-            let (lo, hi, p2) = parse_braces(pat, p)?
+/// A lazy `?` suffix parses as one more optional repeat, which is the
+/// same thing when only "does it match" matters.
+priv fn parse_repeat(mut p: Parser) -> Node fails { RegexError } {
+    let node: Node = parse_atom(mut p)?
+    while true {
+        if eat(mut p, '*') { node = .Repeat(node, 0, .None) }
+        else if eat(mut p, '+') { node = .Repeat(node, 1, .None) }
+        else if eat(mut p, '?') { node = .Repeat(node, 0, .Some(1)) }
+        else if eat(mut p, '{') {
+            let lo: u64 = parse_number(mut p)?
+            let hi: Option<u64> = .Some(lo)
+            if eat(mut p, ',') { hi = if peek(p) == '}' { .None } else { .Some(parse_number(mut p)?) }  }
+            if !eat(mut p, '}') { fail .BadPattern }
+            if hi is .Some(h) { if h < lo { fail .BadPattern } }
             node = .Repeat(node, lo, hi)
-            p = p2
-        } else {
-            break
-        }
+        } else { break }
     }
-    (node, p)
+    node
 }
 
-/// '{' digits (',' digits?)? '}' -> (min, max Option, next pos)
-priv fn parse_braces(pat: [u8], pos: u64) -> (u64, Option<u64>, u64) fails { RegexError } {
-    let p: u64 = pos + 1
-    if p >= pat.len() || !is_digit(pat[p]) { fail .BadPattern }
-    let lo: u64 = 0
-    while p < pat.len() && is_digit(pat[p]) {
-        lo = lo * 10 + (pat[p] - 48u8).to_u64()
-        p += 1
+priv fn parse_number(mut p: Parser) -> u64 fails { RegexError } {
+    let from: u64 = p.at
+    let n: u64 = 0
+    while peek(p) >= '0' && peek(p) <= '9' {
+        n = n * 10 + (peek(p) - '0').to_u64()
+        if n > MAX_INSTS { fail .TooBig }
+        p.at += 1
     }
-    if p < pat.len() && pat[p] == 125u8 { return (lo, .Some(lo), p + 1) }
-    if p >= pat.len() || pat[p] != 44u8 { fail .BadPattern }
-    p += 1
-    if p < pat.len() && pat[p] == 125u8 { return (lo, .None, p + 1) }
-    if p >= pat.len() || !is_digit(pat[p]) { fail .BadPattern }
-    let hi: u64 = 0
-    while p < pat.len() && is_digit(pat[p]) {
-        hi = hi * 10 + (pat[p] - 48u8).to_u64()
-        p += 1
-    }
-    if p >= pat.len() || pat[p] != 125u8 || hi < lo { fail .BadPattern }
-    (lo, .Some(hi), p + 1)
-}
-
-priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
-
-/// atom := '(' alt ')' | '[' class ']' | '.' | '^' | '$' | escape | literal
-priv fn parse_atom(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
-    if pos >= pat.len() { fail .BadPattern }
-    let c: u8 = pat[pos]
-    if c == 40u8 {
-        let (inner, p1) = parse_alt(pat, pos + 1)?
-        if p1 >= pat.len() || pat[p1] != 41u8 { fail .BadPattern }
-        (inner, p1 + 1)
-    } else if c == 91u8 {
-        parse_class(pat, pos)?
-    } else if c == 46u8 {
-        (.Any, pos + 1)
-    } else if c == 94u8 {
-        (.Start, pos + 1)
-    } else if c == 36u8 {
-        (.End, pos + 1)
-    } else if c == 92u8 {
-        parse_escape(pat, pos)?
-    } else if c == 42u8 || c == 43u8 || c == 63u8 || c == 123u8 {
-        fail .BadPattern
-    } else {
-        (.Char(c), pos + 1)
-    }
-}
-
-/// Escape after '\': \d \w \s \D \W \S \n \t \r, or any other byte
-/// taken literally (covers \( \) \\ \. etc.).
-priv fn parse_escape(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
-    if pos + 1 >= pat.len() { fail .BadPattern }
-    let e: u8 = pat[pos + 1]
-    if e == 100u8 { (.Class(digit_ranges(), false), pos + 2) }
-    else if e == 119u8 { (.Class(word_ranges(), false), pos + 2) }
-    else if e == 115u8 { (.Class(space_ranges(), false), pos + 2) }
-    else if e == 68u8 { (.Class(digit_ranges(), true), pos + 2) }
-    else if e == 87u8 { (.Class(word_ranges(), true), pos + 2) }
-    else if e == 83u8 { (.Class(space_ranges(), true), pos + 2) }
-    else if e == 110u8 { (.Char(10u8), pos + 2) }
-    else if e == 116u8 { (.Char(9u8), pos + 2) }
-    else if e == 114u8 { (.Char(13u8), pos + 2) }
-    else { (.Char(e), pos + 2) }
-}
-
-priv fn digit_ranges() -> Vec<Range> { [Range { lo: 48u8, hi: 57u8 }] }
-priv fn word_ranges() -> Vec<Range> { [Range { lo: 48u8, hi: 57u8 }, Range { lo: 65u8, hi: 90u8 }, Range { lo: 95u8, hi: 95u8 }, Range { lo: 97u8, hi: 122u8 }] }
-priv fn space_ranges() -> Vec<Range> { [Range { lo: 9u8, hi: 13u8 }, Range { lo: 32u8, hi: 32u8 }] }
-
-/// '[' '^'? item* ']' where item is a range, a class escape, or a byte.
-priv fn parse_class(pat: [u8], pos: u64) -> (Node, u64) fails { RegexError } {
-    let p: u64 = pos + 1
-    let neg: bool = false
-    if p < pat.len() && pat[p] == 94u8 { neg = true; p += 1 }
-    let ranges: Vec<Range> = []
-    let first: bool = true
-    while p < pat.len() && (pat[p] != 93u8 || first) {
-        first = false
-        if pat[p] == 92u8 {
-            if p + 1 >= pat.len() { fail .BadPattern }
-            let e: u8 = pat[p + 1]
-            if e == 100u8 { for r in digit_ranges() { ranges.push(move r) }; p += 2 }
-            else if e == 119u8 { for r in word_ranges() { ranges.push(move r) }; p += 2 }
-            else if e == 115u8 { for r in space_ranges() { ranges.push(move r) }; p += 2 }
-            else if e == 68u8 || e == 87u8 || e == 83u8 { fail .BadPattern }
-            else { let lo: u8 = class_escape_byte(e); p = class_range(pat, p + 2, lo, mut ranges) }
-        } else {
-            let lo: u8 = pat[p]
-            p = class_range(pat, p + 1, lo, mut ranges)
-        }
-    }
-    if p >= pat.len() || pat[p] != 93u8 { fail .BadPattern }
-    (.Class(ranges, neg), p + 1)
-}
-
-/// After reading `lo` at position `p`, consume an optional `-hi` range.
-priv fn class_range(pat: [u8], p: u64, lo: u8, mut ranges: Vec<Range>) -> u64 {
-    if p + 1 < pat.len() && pat[p] == 45u8 && pat[p + 1] != 93u8 {
-        let hi: u8 = if pat[p + 1] == 92u8 && p + 2 < pat.len() { class_escape_byte(pat[p + 2]) } else { pat[p + 1] }
-        ranges.push(Range { lo, hi: if hi < lo { lo } else { hi } })
-        if pat[p + 1] == 92u8 { p + 3 } else { p + 2 }
-    } else {
-        ranges.push(Range { lo, hi: lo })
-        p
-    }
-}
-
-priv fn class_escape_byte(e: u8) -> u8 {
-    if e == 110u8 { 10u8 } else if e == 116u8 { 9u8 } else if e == 114u8 { 13u8 } else { e }
-}
-
-priv fn class_matches(ranges: [Range], neg: bool, c: u8) -> bool {
-    if c == 10u8 { return false }
-    let hit: bool = false
-    for r in ranges {
-        if c >= r.lo && c <= r.hi { hit = true; break }
-    }
-    if neg { !hit } else { hit }
-}
-
-/// Whether `inner` is a single-byte atom (Char/Any/Class).
-priv fn is_atomic(inner: Node) -> bool {
-    match inner {
-        .Char(_) => true,
-        .Any => true,
-        .Class(_, _) => true,
-        _ => false,
-    }
-}
-
-/// Whether `inner` matches exactly one byte of `data` at `pos`.
-/// Only Char/Any/Class are atomic; other nodes return false.
-priv fn atomic_matches(inner: Node, data: [u8], pos: u64) -> bool {
-    if pos >= data.len() { return false }
-    match inner {
-        .Char(c) => data[pos] == c,
-        .Any => data[pos] != 10u8,
-        .Class(ranges, neg) => class_matches(ranges, neg, data[pos]),
-        _ => false,
-    }
-}
-
-/// Length of the run of `inner` bytes starting at `pos` (0 if not atomic).
-@overflow(wrap)
-priv fn atomic_run(inner: Node, data: [u8], pos: u64) -> u64 {
-    if !atomic_matches(inner, data, pos) { return 0 }
-    let n: u64 = 1
-    while pos + n < data.len() && atomic_matches(inner, data, pos + n) { n += 1 }
+    if p.at == from { fail .BadPattern }
     n
 }
 
-priv fn push_unique(mut out: Vec<u64>, v: u64) {
-    for x in out {
-        if x == v { return }
+priv fn parse_atom(mut p: Parser) -> Node fails { RegexError } {
+    let c: u32 = peek(p)
+    p.at += 1
+    if c == '(' {
+        if eat(mut p, '?') { if !eat(mut p, ':') { fail .BadPattern } }
+        let inner: Node = parse_alt(mut p)?
+        if !eat(mut p, ')') { fail .BadPattern }
+        return inner
     }
-    out.push(v)
+    if c == '[' { return .Set(parse_set(mut p)?) }
+    if c == '.' { return .Any }
+    if c == '^' { return .At(.LineStart) }
+    if c == '$' { return .At(.LineEnd) }
+    if c == '*' || c == '+' || c == '?' || c == '{' { fail .BadPattern }
+    if c != '\\' { return .Char(c) }
+    if peek(p) == 'b' { p.at += 1; return .At(.Boundary) }
+    if peek(p) == 'B' { p.at += 1; return .At(.NotBoundary) }
+    if parse_kind(mut p) is .Some(k) { return .Set(CharSet { ranges: [], kinds: [k], negated: false }) }
+    .Char(parse_escape(mut p)?)
 }
 
-/// All end positions a node can match from `pos`, greedy-first.
-pub fn match_all(node: Node, data: [u8], pos: u64) -> Vec<u64> {
+/// `\d \w \s \D \W \S`, with the backslash already consumed.
+priv fn parse_kind(mut p: Parser) -> Option<KindItem> {
+    let c: u32 = peek(p)
+    let item: KindItem =
+        if c == 'd' { KindItem { kind: .Digit, negated: false } }
+        else if c == 'w' { KindItem { kind: .Word, negated: false } }
+        else if c == 's' { KindItem { kind: .Space, negated: false } }
+        else if c == 'D' { KindItem { kind: .Digit, negated: true } }
+        else if c == 'W' { KindItem { kind: .Word, negated: true } }
+        else if c == 'S' { KindItem { kind: .Space, negated: true } }
+        else { return .None }
+    p.at += 1
+    .Some(item)
+}
+
+/// A single-character escape, with the backslash already consumed.
+/// Unknown letters and digits are errors rather than guesses.
+priv fn parse_escape(mut p: Parser) -> u32 fails { RegexError } {
+    let c: u32 = peek(p)
+    if c == END { fail .BadPattern }
+    p.at += 1
+    if c == 'n' { return 10 }
+    if c == 't' { return 9 }
+    if c == 'r' { return 13 }
+    if c == 'f' { return 12 }
+    if c == 'v' { return 11 }
+    if c == 'a' { return 7 }
+    if c == 'x' {
+        let braced: bool = eat(mut p, '{')
+        let v: u32 = 0
+        let n: u64 = 0
+        while n < (if braced { 6 } else { 2 }) {
+            let d: u32 = hex_value(peek(p))
+            if d > 15 { break }
+            v = v * 16 + d
+            p.at += 1
+            n += 1
+        }
+        if n == 0 || (!braced && n != 2) { fail .BadPattern }
+        if braced && !eat(mut p, '}') { fail .BadPattern }
+        return v
+    }
+    if c < 128 && std.text.is_ascii_alpha(c.to_u8()) { fail .BadPattern }
+    if c >= '0' && c <= '9' { fail .BadPattern }
+    c
+}
+
+priv fn hex_value(c: u32) -> u32 {
+    if c >= '0' && c <= '9' { c - '0' }
+    else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+    else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+    else { 99 }
+}
+
+/// '[' '^'? item+ ']', with the '[' already consumed.
+priv fn parse_set(mut p: Parser) -> CharSet fails { RegexError } {
+    let set = CharSet { ranges: [], kinds: [], negated: eat(mut p, '^') }
+    let first: bool = true
+    while first || peek(p) != ']' {
+        first = false
+        if peek(p) == END { fail .BadPattern }
+        // Nested sets, `[:alpha:]` and `&&` are not supported.
+        if peek(p) == '[' || (peek(p) == '&' && p.at + 1 < p.chars.len() && p.chars[p.at + 1] == '&') { fail .BadPattern }
+        if eat(mut p, '\\') {
+            if parse_kind(mut p) is .Some(k) { set.kinds.push(k); continue }
+            p.at -= 1
+        }
+        let lo: u32 = parse_set_char(mut p)?
+        let hi: u32 = lo
+        if peek(p) == '-' && p.at + 1 < p.chars.len() && p.chars[p.at + 1] != ']' {
+            p.at += 1
+            hi = parse_set_char(mut p)?
+            if hi < lo { fail .BadPattern }
+        }
+        set.ranges.push(Range { lo, hi })
+    }
+    p.at += 1
+    set
+}
+
+priv fn parse_set_char(mut p: Parser) -> u32 fails { RegexError } {
+    if eat(mut p, '\\') { return parse_escape(mut p)? }
+    let c: u32 = peek(p)
+    if c == END { fail .BadPattern }
+    p.at += 1
+    c
+}
+
+// ---- required literal ------------------------------------------------
+
+/// Put the longest run of plain characters that every match must contain
+/// into `best`. Returns true when `node` is nothing but that run.
+priv fn required_literal(node: Node, mut best: Vec<u8>) -> bool {
+    let run: Vec<u8> = []
+    let plain: bool = literal_runs(node, mut run, mut best)
+    keep_longer(mut best, run)
+    plain
+}
+
+priv fn literal_runs(node: Node, mut run: Vec<u8>, mut best: Vec<u8>) -> bool {
     match node {
         .Char(c) => {
-            if pos < data.len() && data[pos] == c { [pos + 1] } else { [] }
-        },
-        .Any => {
-            if pos < data.len() && data[pos] != 10u8 { [pos + 1] } else { [] }
-        },
-        .Class(ranges, neg) => {
-            if pos < data.len() && class_matches(ranges, neg, data[pos]) { [pos + 1] } else { [] }
-        },
-        .Start => {
-            if pos == 0 { [pos] } else { [] }
-        },
-        .End => {
-            if pos == data.len() { [pos] } else { [] }
-        },
-        .Alt(branches) => {
-            let out: Vec<u64> = []
-            for b in branches {
-                for e in match_all(b, data, pos) { push_unique(mut out, e) }
-            }
-            out
+            if c == NEWLINE { return false }
+            push_utf8(mut run, c)
+            true
         },
         .Concat(items) => {
-            let starts: Vec<u64> = [pos]
+            let plain: bool = true
             for item in items {
-                let next: Vec<u64> = []
-                for s in starts {
-                    for e in match_all(item, data, s) { push_unique(mut next, e) }
-                }
-                if next.is_empty() { return [] }
-                starts = next
+                if !literal_runs(item, mut run, mut best) { plain = false }
             }
-            starts
+            plain
+        },
+        .Repeat(inner, min, _) => {
+            // One pass through the body is required when min > 0, but what
+            // follows need not touch it.
+            keep_longer(mut best, run)
+            run.clear()
+            if min > 0 {
+                let _ = required_literal(inner, mut best)
+            }
+            false
+        },
+        // Zero-width: the characters on either side still touch.
+        .At(_) => false,
+        _ => {
+            keep_longer(mut best, run)
+            run.clear()
+            false
+        },
+    }
+}
+
+priv fn keep_longer(mut best: Vec<u8>, run: Vec<u8>) {
+    if run.len() > best.len() { best = run.clone() }
+}
+
+priv fn push_utf8(mut out: Vec<u8>, c: u32) {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_scalar(c)
+    for x in b.view_of() { out.push(x) }
+}
+
+// ---- compiler --------------------------------------------------------
+
+/// Add `node` so that it continues at `next`; returns its entry point.
+priv fn emit(mut re: Regex, node: Node, next: u32) -> u32 fails { RegexError } {
+    match node {
+        .Char(c) => push_inst(mut re, .Char(if re.ignore_case { fold(c) } else { c }, next))?,
+        .Any => push_inst(mut re, .Any(next))?,
+        .Set(set) => {
+            re.sets.push(set.clone())
+            push_inst(mut re, .Set((re.sets.len() - 1).to_u32(), next))?
+        },
+        .At(look) => push_inst(mut re, .At(look, next))?,
+        .Concat(items) => {
+            let at: u32 = next
+            let i: u64 = items.len()
+            while i > 0 {
+                i -= 1
+                at = emit(mut re, items[i], at)?
+            }
+            at
+        },
+        .Alt(branches) => {
+            let i: u64 = branches.len() - 1
+            let at: u32 = emit(mut re, branches[i], next)?
+            while i > 0 {
+                i -= 1
+                let branch: u32 = emit(mut re, branches[i], next)?
+                at = push_inst(mut re, .Split(branch, at))?
+            }
+            at
         },
         .Repeat(inner, min, max) => {
-            // Fast path for single-byte atoms: one run scan, then emit
-            // the end positions from the greedy bound down to min.
-            // The generic path below builds one set per repetition
-            // count and is O(n^2) on long runs like [a-z]{10,100}.
-            if atomic_matches(inner, data, pos) {
-                let run: u64 = atomic_run(inner, data, pos)
-                if run < min { return [] }
-                let hi: u64 = if max is .Some(m) && m < run { m } else { run }
-                let out: Vec<u64> = []
-                let k: u64 = hi
-                loop {
-                    out.push(pos + k)
-                    if k <= min { break }
-                    k -= 1
+            let at: u32 = next
+            if max is .Some(m) {
+                for _ in min..m {
+                    let body: u32 = emit(mut re, inner, at)?
+                    at = push_inst(mut re, .Split(body, next))?
                 }
-                return out
+            } else {
+                let again: u32 = push_inst(mut re, .Split(next, next))?
+                let body: u32 = emit(mut re, inner, again)?
+                re.insts[again.to_u64()] = .Split(body, next)
+                at = again
             }
-            // ends[k] = all end positions after exactly k repetitions.
-            let by_count: Vec<Vec<u64>> = [[pos]]
-            let cap: u64 = max ?? (data.len() - pos + 1)
-            let k: u64 = 1
-            while k <= cap {
-                let next: Vec<u64> = []
-                for s in by_count[k - 1] {
-                    for e in match_all(inner, data, s) {
-                        if e > s { push_unique(mut next, e) }
-                    }
-                }
-                if next.is_empty() { break }
-                by_count.push(next)
-                k += 1
+            for _ in 0..min {
+                let size: u64 = re.insts.len()
+                at = emit(mut re, inner, at)?
+                // An empty body adds nothing, so stop repeating it.
+                if re.insts.len() == size { break }
             }
-            // Greedy: highest counts first.
-            let out: Vec<u64> = []
-            let idx: u64 = by_count.len()
-            while idx > 0 {
-                idx -= 1
-                if idx >= min {
-                    for e in by_count[idx] { push_unique(mut out, e) }
-                }
-            }
-            out
+            at
         },
     }
 }
 
-/// Existence check without allocating end-position vectors: the
-/// grep hot path only needs "does this line match", not every end.
-@overflow(wrap)
-priv fn match_seq(items: [Node], idx: u64, data: [u8], pos: u64) -> bool {
-    if idx >= items.len() { return true }
-    match items[idx] {
-        .Repeat(inner, min, max) => match_reps(inner, min, max, data, pos, items, idx + 1, 0),
-        .Alt(branches) => {
-            for b in branches {
-                for e in match_all(b, data, pos) {
-                    if match_seq(items, idx + 1, data, e) { return true }
-                }
-            }
-            false
-        },
-        .Concat(sub) => {
-            for e in match_all(items[idx], data, pos) {
-                if match_seq(items, idx + 1, data, e) { return true }
-            }
-            false
-        },
-        other => {
-            if !match_one(other, data, pos) { return false }
-            let end: u64 = advance_one(other, data, pos)
-            match_seq(items, idx + 1, data, end)
+priv fn push_inst(mut re: Regex, inst: Inst) -> u32 fails { RegexError } {
+    if re.insts.len() >= MAX_INSTS { fail .TooBig }
+    re.insts.push(inst)
+    (re.insts.len() - 1).to_u32()
+}
+
+// ---- character tests -------------------------------------------------
+
+priv fn is_word(c: u32) -> bool {
+    if c < 128 { return c == '_' || std.text.is_ascii_alpha(c.to_u8()) || (c >= '0' && c <= '9') }
+    if c >= END { return false }
+    if c >= 0x300 && c <= 0x36F { return true }
+    if std.text.Char.check(c) is .Some(ch) { std.text.is_alphanumeric(ch) } else { false }
+}
+
+priv fn kind_matches(kind: Kind, c: u32) -> bool {
+    match kind {
+        .Digit => c >= '0' && c <= '9',
+        .Word => is_word(c),
+        .Space => {
+            if c < 128 { return c == 32 || (c >= 9 && c <= 13) }
+            if std.text.Char.check(c) is .Some(ch) { std.text.is_whitespace(ch) } else { false }
         },
     }
 }
 
-/// Single-byte nodes: whether they match at `pos`, and the next pos.
-@inline
-priv fn match_one(node: Node, data: [u8], pos: u64) -> bool {
-    match node {
-        .Char(c) => pos < data.len() && data[pos] == c,
-        .Any => pos < data.len() && data[pos] != 10u8,
-        .Class(ranges, neg) => pos < data.len() && class_matches(ranges, neg, data[pos]),
-        .Start => pos == 0,
-        .End => pos == data.len(),
-        _ => false,
-    }
+priv fn fold(c: u32) -> u32 {
+    if c < 128 { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+    if std.text.Char.check(c) is .Some(ch) { std.text.fold_char(ch) } else { c }
 }
 
-@inline
-priv fn advance_one(node: Node, data: [u8], pos: u64) -> u64 {
-    match node {
-        .Start => pos,
-        .End => pos,
-        _ => pos + 1,
-    }
+priv fn upper(c: u32) -> u32 {
+    if c < 128 { return if c >= 'a' && c <= 'z' { c - 32 } else { c } }
+    if std.text.Char.check(c) is .Some(ch) { std.text.upper_char(ch) } else { c }
 }
 
-/// Greedy repetition with continuation: try extending first, then
-/// stop once `min` repetitions are satisfied.
-@overflow(wrap)
-priv fn match_reps(inner: Node, min: u64, max: Option<u64>, data: [u8], pos: u64, items: [Node], next: u64, used: u64) -> bool {
-    // Lone atomic repeat (no continuation): existence is run >= min.
-    if next >= items.len() && is_atomic(inner) {
-        return atomic_run(inner, data, pos) >= min
-    }
-    let allowed: bool = match max { .Some(m) => used < m, .None => true }
-    if allowed {
-        if is_atomic(inner) {
-            if atomic_matches(inner, data, pos) && match_reps(inner, min, max, data, pos + 1, items, next, used + 1) { return true }
-        } else {
-            for e in match_all(inner, data, pos) {
-                if e > pos && match_reps(inner, min, max, data, e, items, next, used + 1) { return true }
-            }
-        }
-    }
-    used >= min && match_seq(items, next, data, pos)
-}
-
-/// Whether `node` matches starting exactly at `pos` (any end).
-pub fn match_bool(node: Node, data: [u8], pos: u64) -> bool {
-    match node {
-        .Concat(items) => match_seq(items, 0, data, pos),
-        .Alt(branches) => {
-            for b in branches {
-                if match_bool(b, data, pos) { return true }
-            }
-            false
-        },
-        .Repeat(inner, min, max) => match_reps(inner, min, max, data, pos, [], 0, 0),
-        other => match_one(other, data, pos),
-    }
-}
-
-/// Whether `re` matches anywhere in the line `data[start..end]`.
-/// `start` is treated as the line start for `^` and `end` as line end.
-pub fn line_matches(re: Regex, data: [u8], start: u64, end: u64) -> bool {
-    let slice: [u8] = data[start..end]
-    // Fast path for a lone atomic repeat (e.g. [a-z]{10,100}): scan
-    // runs once instead of trying match_all at every start position.
-    match re.root {
-        .Repeat(inner, min, _max) => {
-            if is_atomic(inner) {
-                let pos: u64 = 0
-                while pos < slice.len() {
-                    let run: u64 = atomic_run(inner, slice, pos)
-                    if run >= min { return true }
-                    if run == 0 { pos += 1 } else { pos += run }
-                }
-                return false
-            }
-        },
-        _ => {},
-    }
-    if re.prefix.len() > 0 {
-        let from: u64 = 0
-        while from < slice.len() {
-            let hit: u64 = std.bytes.find(slice, from, slice.len(), re.prefix)
-            if hit == slice.len() { return false }
-            if match_bool(re.root, slice, hit) { return true }
-            from = hit + 1
-        }
-        return false
-    }
-    let at: u64 = 0
-    while at <= slice.len() {
-        if match_bool(re.root, slice, at) { return true }
-        at += 1
-    }
+priv fn set_has(set: CharSet, c: u32) -> bool {
+    for r in set.ranges { if c >= r.lo && c <= r.hi { return true } }
+    for k in set.kinds { if kind_matches(k.kind, c) != k.negated { return true } }
     false
 }
 
-test "literal and alternation" {
-    let re: Regex = compile("fn (main|helper)")?
-    assert line_matches(re, std.bytes.of_str("pub fn main() {}"), 0, 16)
-    assert !line_matches(re, std.bytes.of_str("pub fn other() {}"), 0, 17)
+priv fn set_matches(set: CharSet, c: u32, ignore_case: bool) -> bool {
+    let hit: bool = set_has(set, c) || (ignore_case && (set_has(set, fold(c)) || set_has(set, upper(c))))
+    hit != set.negated
+}
+
+// ---- lazy DFA --------------------------------------------------------
+
+/// Table entries below this are not states.
+const UNKNOWN: u32 = 0
+const MATCHED: u32 = 1
+/// One table row per state, one entry per byte value.
+const ROW: u64 = 256
+const MAX_STATES: u64 = 4096
+/// Flags stored as the last element of a state's key.
+const AT_LINE_START: u32 = 1
+const AFTER_WORD: u32 = 2
+
+/// The table for one worker. State `s` is the row at `s * ROW`; row 0 is
+/// unused so that a zero entry can mean "not worked out yet".
+pub struct Dfa {
+    table: Vec<u32>,
+    states: Vec<Vec<u32>>,
+    ids: Map<Vec<u32>, u32>,
+    /// Steps on characters above ASCII, keyed by row and scalar.
+    wide: Map<u64, u32>,
+    first: u32,
+    // Scratch space for `step`.
+    mark: Vec<u32>,
+    round: u32,
+    stack: Vec<u32>,
+}
+
+pub fn Dfa.new(re: Regex) -> Dfa {
+    let d = Dfa {
+        table: [], states: [], ids: Map.new(), wide: Map.new(), first: 0,
+        mark: Vec.filled<u32>(re.insts.len(), 0), round: 0, stack: [],
+    }
+    reset(mut d, re)
+    d
+}
+
+priv fn reset(mut d: Dfa, re: Regex) {
+    d.table.clear()
+    d.states.clear()
+    d.ids.clear()
+    d.wide.clear()
+    for _ in 0..ROW { d.table.push(UNKNOWN) }
+    d.states.push([])
+    d.first = state_id(mut d, [re.start, AT_LINE_START])
+}
+
+priv fn state_id(mut d: Dfa, move key: Vec<u32>) -> u32 {
+    if d.ids.lookup(key) is .Some(row) { return row }
+    let row: u32 = (d.states.len() * ROW).to_u32()
+    for _ in 0..ROW { d.table.push(UNKNOWN) }
+    d.states.push(key.clone())
+    d.ids.insert(key, row)
+    row
+}
+
+/// Work out where state `row` goes on character `c`: `MATCHED`, or the
+/// row of the next state. The state holds the instructions waiting to
+/// run; zero-width checks are settled here, where both sides are known.
+priv fn step(mut d: Dfa, re: Regex, row: u32, c: u32) -> u32 {
+    let key: Vec<u32> = d.states[row.to_u64() / ROW].clone()
+    let flags: u32 = key[key.len() - 1]
+    let line_start: bool = flags & AT_LINE_START != 0
+    let before: bool = flags & AFTER_WORD != 0
+    let line_end: bool = c == NEWLINE || c == END
+    let after: bool = is_word(c)
+    let folded: u32 = if re.ignore_case { fold(c) } else { c }
+    d.round += 1
+    let next: Vec<u32> = []
+    d.stack.clear()
+    for pc in key.view_of()[..key.len() - 1] { d.stack.push(pc) }
+    while !d.stack.is_empty() {
+        let pc: u32 = d.stack[d.stack.len() - 1]
+        d.stack.truncate(d.stack.len() - 1)
+        if d.mark[pc.to_u64()] == d.round { continue }
+        d.mark[pc.to_u64()] = d.round
+        match re.insts[pc.to_u64()] {
+            .Match => return MATCHED,
+            .Split(a, b) => { d.stack.push(b); d.stack.push(a) },
+            .At(look, to) => {
+                let ok: bool = match look {
+                    .LineStart => line_start,
+                    .LineEnd => line_end,
+                    .Boundary => before != after,
+                    .NotBoundary => before == after,
+                    .WordStart => !before,
+                    .WordEnd => !after,
+                }
+                if ok { d.stack.push(to) }
+            },
+            .Char(want, to) => if !line_end && folded == want { next.push(to) },
+            .Any(to) => if !line_end && c != INVALID { next.push(to) },
+            .Set(set, to) => if !line_end && c != INVALID && set_matches(re.sets[set.to_u64()], c, re.ignore_case) { next.push(to) },
+        }
+    }
+    if line_end { return d.first }
+    // A match may also begin at the next character.
+    next.push(re.start)
+    next.sort()
+    let uniq: Vec<u32> = []
+    for pc in next { if uniq.is_empty() || uniq[uniq.len() - 1] != pc { uniq.push(pc) } }
+    uniq.push(if after { AFTER_WORD } else { 0 })
+    state_id(mut d, uniq)
+}
+
+/// Scan `data[from..to]`, which starts at a line start and ends at a line
+/// end. Returns an offset inside (or at the end of) the first matching line.
+@overflow(wrap)
+pub fn Dfa.scan(mut d: Dfa, re: Regex, data: [u8], from: u64, to: u64) -> Option<u64> {
+    let row: u32 = d.first
+    let at: u64 = from
+    while at < to {
+        let b: u8 = data[at]
+        let next: u32 = d.table[row.to_u64() + b.to_u64()]
+        if next > MATCHED {
+            row = next
+            at += 1
+            continue
+        }
+        if next == MATCHED { return .Some(at) }
+        if d.states.len() > MAX_STATES {
+            // Start the table again, keeping only the current state.
+            let key: Vec<u32> = d.states[row.to_u64() / ROW].clone()
+            reset(mut d, re)
+            row = state_id(mut d, key)
+        }
+        if b < 128 {
+            next = step(mut d, re, row, b.to_u32())
+            d.table[row.to_u64() + b.to_u64()] = next
+            if next == MATCHED { return .Some(at) }
+            at += 1
+        } else {
+            let (c, width) = decode(data, at, to)
+            let wide_key: u64 = (row.to_u64() << 24) | c.to_u64()
+            if d.wide.lookup(wide_key) is .Some(known) { next = known } else {
+                if d.wide.len() > 65536 { d.wide.clear() }
+                next = step(mut d, re, row, c)
+                d.wide.insert(wide_key, next)
+            }
+            if next == MATCHED { return .Some(at) }
+            at += width
+        }
+        row = next
+    }
+    // The last line may have no newline.
+    if to > from && data[to - 1] == 10u8 { return .None }
+    if step(mut d, re, row, END) == MATCHED { .Some(to) } else { .None }
+}
+
+/// Decode one scalar; a malformed byte comes back as `INVALID`, width 1.
+priv fn decode(data: [u8], at: u64, to: u64) -> (u32, u64) {
+    let b0: u32 = data[at].to_u32()
+    let width: u64 = if b0 >= 0xF0 { 4 } else if b0 >= 0xE0 { 3 } else { 2 }
+    if b0 < 0xC2 || b0 > 0xF4 || at + width > to { return (INVALID, 1) }
+    let c: u32 = b0 & (if width == 2 { 0x1F } else if width == 3 { 0x0F } else { 0x07 })
+    for i in 1..width {
+        let b: u32 = data[at + i].to_u32()
+        if b & 0xC0 != 0x80 { return (INVALID, 1) }
+        c = (c << 6) | (b & 0x3F)
+    }
+    if (width == 3 && c < 0x800) || (width == 4 && c < 0x10000) || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF) { return (INVALID, 1) }
+    (c, width)
+}
+
+// ---- tests -----------------------------------------------------------
+
+/// Whether `pattern` matches the single line `line`.
+priv fn matches(pattern: str, line: str, syntax: Syntax) -> bool fails { RegexError } {
+    let re: Regex = compile(pattern, syntax)?
+    let d = Dfa.new(re)
+    let data: Vec<u8> = std.bytes.of_str(line)
+    if data.is_empty() { return step(mut d, re, d.first, END) == MATCHED }
+    Dfa.scan(mut d, re, data, 0, data.len()) is .Some(_)
+}
+
+test "alternation at any level" {
+    let s = Syntax {}
+    assert matches("foo|bar", "a bar", s)?
+    assert matches("foo|bar", "a foo", s)?
+    assert !matches("foo|bar", "a baz", s)?
+    assert matches("fn (main|helper)", "pub fn helper()", s)?
+    assert !matches("fn (main|helper)", "pub fn other()", s)?
 }
 
 test "classes, quantifiers and escapes" {
-    assert line_matches(compile("fn [a-z_]+\\(")?, std.bytes.of_str("fn worker_foo("), 0, 14)
-    assert line_matches(compile(r"\d+")?, std.bytes.of_str("abc123"), 0, 6)
-    assert line_matches(compile(r"\w+")?, std.bytes.of_str("a_b9"), 0, 4)
-    assert line_matches(compile("a{2,3}")?, std.bytes.of_str("caaab"), 0, 5)
-    assert !line_matches(compile("a{2,3}")?, std.bytes.of_str("cab"), 0, 3)
-    assert line_matches(compile("[0-9]+")?, std.bytes.of_str("x42"), 0, 3)
-    assert line_matches(compile("[^0-9]+")?, std.bytes.of_str("abc"), 0, 3)
+    let s = Syntax {}
+    assert matches("fn [a-z_]+\\(", "fn worker_foo(", s)?
+    assert matches(r"\d+", "abc123", s)?
+    assert matches("^a{2,3}$", "aaa", s)?
+    assert !matches("^a{2,3}$", "aaaa", s)?
+    assert !matches("a{2,3}", "cab", s)?
+    assert matches("ab*c", "ac", s)?
+    assert matches(r"[\W]x", "-x", s)?
+    assert matches(r"\x66oo", "foo", s)?
+    assert matches("x*", "", s)?
+    assert matches("^(a*){2}b", "b", s)?
 }
 
-test "dot, anchors and star" {
-    assert line_matches(compile("f.x")?, std.bytes.of_str("fax"), 0, 3)
-    assert line_matches(compile("^fn")?, std.bytes.of_str("fn x"), 0, 4)
-    assert !line_matches(compile("^fn")?, std.bytes.of_str("x fn"), 0, 4)
-    assert line_matches(compile("x$")?, std.bytes.of_str("fn x"), 0, 4)
-    assert line_matches(compile("ab*c")?, std.bytes.of_str("abbbbc"), 0, 6)
-    assert line_matches(compile("ab*c")?, std.bytes.of_str("ac"), 0, 2)
+test "characters, not bytes" {
+    let s = Syntax {}
+    assert matches("^caf.$", "café", s)?
+    assert matches(r"^\w+$", "naïve", s)?
+    assert matches("^[é]$", "é", s)?
+    assert !matches("^[é]$", "è", s)?
+}
+
+test "anchors and word boundaries" {
+    let s = Syntax {}
+    assert matches("^fn", "fn x", s)?
+    assert !matches("^fn", "x fn", s)?
+    assert matches("x$", "fn x", s)?
+    assert matches(r"\bbar\b", "a bar.", s)?
+    assert !matches(r"\bbar\b", "bar_x", s)?
+    assert matches(r"\Bar", "bar", s)?
+    let w = Syntax { word: true }
+    assert matches("bar", "a bar.", w)?
+    assert !matches("bar", "foobar", w)?
+}
+
+test "ignore case" {
+    let s = Syntax { ignore_case: true }
+    assert matches("école", "ÉCOLE", s)?
+    assert matches("BA[RZ]", "baz", s)?
+    assert !matches("[^a]", "AaA", s)?
+}
+
+test "nested repeats stay fast" {
+    let s = Syntax {}
+    assert !matches("(a+)+b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!", s)?
+    assert matches("(a|aa)+$", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", s)?
+}
+
+test "required literals" {
+    let s = Syntax {}
+    assert compile("foo", s)?.literal
+    assert compile(r"a\.b", s)?.literal
+    assert !compile("^foo", s)?.literal
+    assert compile("[ab]+hello x*", s)?.needle == std.bytes.of_str("hello ")
+    assert compile("foo|bar", s)?.needle.is_empty()
+    assert compile("(abc)?d", s)?.needle == std.bytes.of_str("d")
 }
 
 test "bad patterns fail" {
-    let r1 = try { compile("(unclosed")? }
-    assert r1.is_err()
-    let r2 = try { compile("a{2,1}")? }
-    assert r2.is_err()
-    let r3 = try { compile("[unclosed")? }
-    assert r3.is_err()
-    let r4 = try { compile("*dangling")? }
-    assert r4.is_err()
+    for p in ["(unclosed", "a{2,1}", "[unclosed", "*dangling", "a)", r"\q", "(((a{1000}){1000}){1000})"] {
+        let r = try { compile(p, Syntax {})? }
+        assert r.is_err()
+    }
 }

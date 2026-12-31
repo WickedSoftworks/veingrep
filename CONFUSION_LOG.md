@@ -1,5 +1,17 @@
 # Confusion log — veingrep development
 
+> The notes below describe the `main` branch. These claims in them turned out to be wrong:
+>
+> - **"Non-UTF-8 files are skipped (matches rg and bgrep)."** Both search them. The test file began
+>   with `FF FE`, a UTF-16 marker, which made ripgrep decode it as UTF-16 and find nothing.
+> - **"14/14 verified" did not cover the regex engine.** `foo|bar` only searched for `foo`, because
+>   the literal prefix stopped at `|` and was still required. Random patterns compared with
+>   ripgrep (`bench/parity.py`) find this kind of bug in seconds.
+> - **"Dir-only patterns prune."** `build/` only matched at the top level (its trailing slash made
+>   it anchored), `foo/**` matched nothing, and a second-level `.gitignore` was dropped in searches.
+> - `-i`, `-v` and other unknown flags were ignored, so those searches gave wrong answers with
+>   no warning.
+
 For comparing a rewrite (e.g. Claude) against this implementation:
 what tripped the model up, what was misleading, and what turned out
 to matter. Dates are session-relative; all numbers are Apple M5 Pro,
