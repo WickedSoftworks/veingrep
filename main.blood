@@ -565,6 +565,19 @@ test "binary files are skipped, other encodings are not" {
     assert search_data(m, mut dfa, b"caf\xE9 foo", "f", false, mut out)
 }
 
+test "byte-order marks" {
+    let m: Matcher = matcher("^fn", .Matches, false)?
+    let dfa = Dfa.new(m.re)
+    for data in [b"\xFF\xFEf\0n\0\n\0\xE9\0".to_vec(), b"\xFE\xFF\0f\0n\0\n\0\xE9".to_vec(), b"\xEF\xBB\xBFfn\n".to_vec()] {
+        let out = std.bytes.Bytes.new()
+        assert search_data(m, mut dfa, data, "f", false, mut out)
+        assert out.to_str()? == "f:1:fn\n"
+    }
+    // An odd last byte is a broken character.
+    assert decode_utf16(b"\xFF\xFEa\0b").unwrap_or(std.bytes.Bytes.new()).to_str()? == "a\u{FFFD}"
+    assert decode_utf16(b"fn").is_none()
+}
+
 test "arguments" {
     let o: Options = parse_args(["-il", "fn ", "a", "b"])?
     assert o.mode == .FilesWithMatches && o.syntax.ignore_case
