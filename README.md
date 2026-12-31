@@ -108,6 +108,10 @@ $ vg --tree path_separator -g '*.blood'
 `--icons` is `--fancy` with an icon before each name, and also works with `--tree`. The terminal has
 to use a [Nerd Font](https://www.nerdfonts.com).
 
+Like colors, `--fancy` and `--icons` do nothing when the output goes to a file or another program, so
+that gets the same as without them. `--color=always` keeps them on, for example for `less -R`. A
+`--tree` stays a tree, without icons.
+
 To have it without typing it each time, make an alias, such as `alias vgf='vg --fancy'`. `--json`,
 `--vimgrep` and `-0` are for other programs, so `--fancy` leaves them as they are.
 
