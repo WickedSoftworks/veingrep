@@ -144,6 +144,9 @@ u = mix(["a", "b", "x", "\n"], 3000000)
 put("big/words", mix(["a", "b", " ", "\n", "\u00e9", "ab", "c\n", "1"], 7000000))
 put("big/long", u + "q" + "a\n" * 1600000 + "Q" + u)
 put("big/log", "".join(f"2026-12-31T08:{i // 60 % 60:02d}:{i % 60:02d}Z worker_{i % 8} batch {i} {big.choice(['ok', 'ok', 'ERROR here', 'timeout'])} bytes={big.randrange(9000)}\n" for i in range(220000)))
+# What JSON has to escape or write in Base64, at every distance from the start of a line.
+odd = [b"a", b"foo", b" ", b"x" * 31, b"y" * 33, b'"', b"\\", b"\t", b"\r", b"\x01", b"\x1f", b"\x7f", "\u00e9".encode(), "\U0001f600".encode()]
+put("big/odd", b"\n".join(b"".join(big.choices(odd + [b"\xff"] * (i % 5 == 0), k=big.randrange(9))) for i in range(3000)) * 90 + b'\nfoo"' + b'"foo\x02' * 3000)
 large = []
 def add(files, opts, pats, every):
     for i, o in enumerate(opts):
@@ -154,6 +157,7 @@ add(["words", "long", "log"], ["-U", "-U -c", "-U -o", "-U --count-matches", "-U
     [r"a[^b]*\n+b", r"\n\n", r"(a\n)+", r"\s+", r"^$", r"b\n(\w)", r"(?s)q.*Q", r"(?s)a.{0,300}b\n", r"q(a\n)+Q", r"\n", r"ERROR here (bytes=\d+\n)", r"[^\u00e9]+\u00e9", r"x*", r"\b\n\b", r"zzz\n"], 6)
 add(["log", "words"], ["", "-c", "-l", "-o", "--count-matches", "--column", "-C2", "-m100", "-v", "-vc", "-b", "--color always", "-r X", "-i", "-w", "--heading", "--vimgrep", "-N", "-M 60", "--trim", "-x", "--passthru -m5", "-A1 -m1000", "--files-without-match", "--stats", "--stats -l", "--stats -c", "--stats -q", "--json"],
     ["ERROR", r"[a-z]+_[0-9]+", "zzzznope", r"^\S+ \S+", r"(?i)timeout", r"\d{3}\b", "a.b"], 3)
+add(["odd"], ["--json", "--json -v", "--json -w", "--json -i", "--json -N", "--json -r '\"$0'", "--json -C1", "--json -m9", "--json -P", "--json -j3"], ["foo", '"', "a", r"[^a]oo|\u00e9", r"fo+$"], 3)
 compare("large files", large, 4)
 
 # ---- random patterns -------------------------------------------------

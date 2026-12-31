@@ -39,13 +39,48 @@ pub struct Tools {
     /// looked for ahead of time.
     pub known: Vec<Span>,
     pub known_size: u64,
+    /// In the data at hand, there is no needle from the first offset up to
+    /// the second, where there is one. Not known yet if they are swapped.
+    ahead: (u64, u64),
 }
 
 const NEWLINE_BYTE: u8 = 10
 const STDIN_NAME: str = "<stdin>"
 
 pub fn Tools.new(m: Matcher) -> Tools {
-    Tools { dfa: Dfa.new(m.re), spans: Spans.new(m.re), pcre: if m.pcre is .Some(p) { .Some(p.scratch()) } else { .None }, gave_up: false, known: [], known_size: 0 }
+    Tools { dfa: Dfa.new(m.re), spans: Spans.new(m.re), pcre: if m.pcre is .Some(p) { .Some(p.scratch()) } else { .None }, gave_up: false, known: [], known_size: 0, ahead: UNSEEN }
+}
+
+const UNSEEN: (u64, u64) = (1u64, 0u64)
+
+/// The first needle in `data` from `at` on, remembered for the next time.
+@inline
+priv fn next_needle(re: Regex, mut t: Tools, data: [u8], at: u64) -> u64 {
+    if at < t.ahead.0 || at > t.ahead.1 { t.ahead = (at, find_near(data, at, re.needle)) }
+    t.ahead.1
+}
+
+/// Like `std.bytes.find`, which is made for needles that are far apart. This
+/// one is quicker for the first few steps.
+@inline
+@overflow(wrap)
+priv fn find_near(data: [u8], from: u64, needle: [u8]) -> u64 {
+    let last: u64 = needle.len() - 1
+    let first: simd<u8, 64> = std.simd.u8x64.splat(needle[0])
+    let end: simd<u8, 64> = std.simd.u8x64.splat(needle[last])
+    let at: u64 = from
+    while at < from + 256 && at + last + 64 <= data.len() {
+        let maybe: u64 = ((std.simd.u8x64.load_slice(data, at) == first) & (std.simd.u8x64.load_slice(data, at + last) == end)).bitmask()
+        while maybe != 0 {
+            let hit: u64 = at + maybe.trailing_zeros()
+            let i: u64 = 1
+            while i < last && data[hit + i] == needle[i] { i += 1 }
+            if i >= last { return hit }
+            maybe &= maybe - 1
+        }
+        at += 64
+    }
+    std.bytes.find(data, at, data.len(), needle)
 }
 
 /// Offset of the first NUL in the first 64 KiB, or `None` for text.
@@ -74,7 +109,7 @@ struct Finder {
 /// skipped.
 pub fn can_jump(re: Regex) -> bool { !re.needle.is_empty() || re.filter.is_some() }
 
-priv fn Finder.new(from: u64) -> Finder { Finder { hits: [], next: 0, at: from } }
+priv fn Finder.new(mut t: Tools, from: u64) -> Finder { t.ahead = UNSEEN; Finder { hits: [], next: 0, at: from } }
 
 @overflow(wrap)
 priv fn Finder.step(mut f: Finder, m: Matcher, mut t: Tools, data: [u8]) -> Option<(u64, u64)> {
@@ -104,7 +139,7 @@ priv fn Finder.candidate(mut f: Finder, m: Matcher, mut t: Tools, data: [u8]) ->
     // to that first.
     while f.at < data.len() {
         let (hit, sure): (u64, bool) = if m.re.filter is .Some(filter) { filter.next(data, f.at) } else {
-            (std.bytes.find(data, f.at, data.len(), m.re.needle), m.re.literal)
+            (next_needle(m.re, mut t, data, f.at), m.re.literal)
         }
         if hit == data.len() { break }
         let start: u64 = line_start(data, f.at, hit, eol)
@@ -128,7 +163,7 @@ priv fn line_count(data: [u8], eol: u8) -> u64 {
 
 /// Number of selected lines.
 pub fn count_lines(m: Matcher, mut t: Tools, data: [u8]) -> u64 {
-    let f = Finder.new(0)
+    let f = Finder.new(mut t, 0)
     let n: u64 = 0
     while f.step(m, mut t, data) is .Some(_) { n += 1 }
     if m.invert { line_count(data, m.print.eol) - n } else { n }
@@ -142,7 +177,7 @@ pub fn emit_lines(m: Matcher, mut t: Tools, data: [u8], prefix: [u8], first_line
     let at: u64 = 0
     // The last row is from a line without an end.
     let open: bool = false
-    let f = Finder.new(0)
+    let f = Finder.new(mut t, 0)
     while at < data.len() {
         let (start, end) = f.step(m, mut t, data) ?? (data.len(), data.len())
         if m.invert {
@@ -171,6 +206,38 @@ priv fn push_row(mut out: std.bytes.Bytes, prefix: [u8], numbers: bool, line: u6
     if numbers { out.push_u64(line); out.push_byte(':') }
     out.push_bytes(text)
     out.push_byte(NEWLINE_BYTE)
+}
+
+/// Whether JSON messages only depend on the line they are about.
+pub fn emits_json(m: Matcher) -> bool {
+    let p: Print = m.print
+    m.mode == .Json && !m.invert && !m.multiline && p.replace.is_none() && !p.shows_context() && !p.passthru && p.max_count.is_none() && !p.stop_on_nonmatch && !p.multiline
+}
+
+/// Write a JSON message for every matching line to `out`, whose length is
+/// only the room there is, and return where it ends. `data` starts `base`
+/// bytes into the file.
+@overflow(wrap)
+pub fn emit_json(m: Matcher, mut t: Tools, data: [u8], heads: Heads, first_line: u64, base: u64, mut out: std.bytes.Bytes, mut tally: Tally) -> u64 {
+    let line: u64 = first_line
+    let done: u64 = 0
+    let at: u64 = 0
+    let marks: Vec<Span> = []
+    let f = Finder.new(mut t, 0)
+    while f.step(m, mut t, data) is .Some(found) {
+        let (start, end) = found
+        let next: u64 = std.num.min(end + 1, data.len())
+        if start > done { line += std.bytes.count_byte(data[done..start], m.print.eol) }
+        marks.clear()
+        line_spans(m, mut t, data, start, end, mut marks)
+        if !marks.is_empty() && marks[marks.len() - 1].start >= next - start { marks.truncate(marks.len() - 1) }
+        lay_json_block(mut out, mut at, m.print, heads, data, start, next, marks, [], true, line, base + start)
+        tally.lines += 1
+        tally.matches += marks.len()
+        line += 1
+        done = next
+    }
+    at
 }
 
 // ---- where on the line -----------------------------------------------
@@ -212,6 +279,19 @@ pub fn all_spans(m: Matcher, mut t: Tools, hay: [u8], mut into: Vec<Span>) {
         } else { at = s.end }
         last = .Some(s.end)
         into.push(s)
+    }
+}
+
+/// The matches on the line `data[from..to]`.
+@inline
+@overflow(wrap)
+priv fn line_spans(m: Matcher, mut t: Tools, data: [u8], from: u64, to: u64, mut into: Vec<Span>) {
+    if !m.re.literal || m.pcre.is_some() || m.multiline || m.crlf { all_spans(m, mut t, trimmed(m, data[from..to]), mut into); return }
+    let size: u64 = m.re.needle.len()
+    let at: u64 = next_needle(m.re, mut t, data, from)
+    while at < to {
+        into.push(Span { start: at - from, end: at - from + size })
+        at = next_needle(m.re, mut t, data, at + size)
     }
 }
 
@@ -329,10 +409,16 @@ pub struct Pager {
     wary: bool,
     quits: bool,
     nul: Option<u64>,
+    /// For JSON, once something was printed.
+    heads: Option<Heads>,
+    /// The message at hand.
+    room: std.bytes.Bytes,
+    /// The matches on the line at hand.
+    marks: Vec<Span>,
 }
 
 pub fn Pager.new(line: u64, base: u64) -> Pager {
-    Pager { base, line, counted: 0, shown: 0, owed: 0, any: false, gap: false, done: false, last: .None, blocks: 0, tally: Tally {}, hush: std.u64.MAX, hushed: false, wary: false, quits: false, nul: .None }
+    Pager { base, line, counted: 0, shown: 0, owed: 0, any: false, gap: false, done: false, last: .None, blocks: 0, tally: Tally {}, hush: std.u64.MAX, hushed: false, wary: false, quits: false, nul: .None, heads: .None, room: std.bytes.Bytes.new(), marks: [] }
 }
 
 /// For a piece of a file that follows others.
@@ -392,16 +478,17 @@ priv fn Pager.put(mut g: Pager, m: Matcher, mut t: Tools, data: [u8], path: str,
         if m.mode == .Json { push_begin(mut out, p, path) }
         else if p.heading && p.path { push_path_line(mut out, p, path) }
     }
-    let spans: Vec<Span> = []
+    g.marks.clear()
     // Inverted, it is the lines of context that contain matches.
     if m.spans && matched != m.invert {
-        if m.multiline && !m.invert { for s in known { spans.push(Span { start: s.start - from, end: std.num.min(s.end, to) - from }) } } else {
+        if m.multiline && !m.invert { for s in known { g.marks.push(Span { start: s.start - from, end: std.num.min(s.end, to) - from }) } } else {
             let end: u64 = if block[block.len() - 1] == p.eol && !m.multiline { block.len() - 1 } else { block.len() }
-            all_spans(m, mut t, trimmed(m, block[..end]), mut spans)
+            line_spans(m, mut t, data, from, from + end, mut g.marks)
         }
         // A match right at the end of the file is on no line.
-        if !spans.is_empty() && spans[spans.len() - 1].start >= block.len() { spans.truncate(spans.len() - 1) }
+        if !g.marks.is_empty() && g.marks[g.marks.len() - 1].start >= block.len() { g.marks.truncate(g.marks.len() - 1) }
     }
+    let spans: [Span] = g.marks
     if matched {
         g.tally.matches += if m.invert { 0 } else if m.spans { spans.len() } else { 1 }
         g.tally.lines += if m.multiline { line_count(block, p.eol) } else { 1 }
@@ -416,7 +503,10 @@ priv fn Pager.put(mut g: Pager, m: Matcher, mut t: Tools, data: [u8], path: str,
                 replaced.push(r)
             }
         }
-        push_json_block(mut out, p, path, block, spans, replaced, matched, g.line, g.base + from)
+        if g.heads.is_none() { g.heads = .Some(Heads.new(p, path)) }
+        let size: u64 = 0
+        if g.heads is .Some(heads) { lay_json_block(mut g.room, mut size, p, heads, data, from, to, spans, replaced, matched, g.line, g.base + from) }
+        out.push_bytes(g.room.view_range(0, size))
         return
     }
     if p.replace is .Some(parts) { if !spans.is_empty() {
@@ -488,7 +578,7 @@ pub fn Pager.run(mut g: Pager, m: Matcher, mut t: Tools, data: [u8], path: str, 
     let p: Print = m.print
     if p.max_count == .Some(0) { g.done = true }
     if m.multiline { g.run_blocks(m, mut t, data, path, mut out) } else {
-        let f = Finder.new(from)
+        let f = Finder.new(mut t, from)
         let at: u64 = from
         while !g.done {
             let hit: Option<(u64, u64)> = f.step(m, mut t, data)
@@ -515,6 +605,7 @@ pub fn Pager.run(mut g: Pager, m: Matcher, mut t: Tools, data: [u8], path: str, 
                 let start: u64 = g.shown
                 let line: [u8] = if m.multiline { without_eol(data[start..next], p.eol) } else { data[start..next] }
                 let hit: bool = if m.multiline { match_from(m, mut t, line, 0).is_some() } else { any_line(m, mut t, line) }
+                t.ahead = UNSEEN
                 let spans: Vec<Span> = []
                 if hit && m.multiline && m.spans {
                     all_spans(m, mut t, line, mut spans)
@@ -604,7 +695,7 @@ priv fn count_matches(m: Matcher, mut t: Tools, data: [u8], most: Option<u64>) -
         let end: u64 = if !spans.is_empty() && spans[spans.len() - 1].start == data.len() { spans.len() - 1 } else { spans.len() }
         return if end == 0 && !spans.is_empty() && !data.is_empty() && data[data.len() - 1] != m.print.eol { 1 } else { std.num.min(end, most ?? end) }
     }
-    let f = Finder.new(0)
+    let f = Finder.new(mut t, 0)
     let lines: u64 = 0
     while most != .Some(lines) {
         let (start, end) = f.step(m, mut t, data) ?? { break }
@@ -627,7 +718,7 @@ pub fn any_line(m: Matcher, mut t: Tools, data: [u8]) -> bool {
     if m.invert { return count_lines(m, mut t, data) > 0 }
     // One match is enough here, so do not look for them all.
     if !can_jump(m.re) && m.pcre.is_none() { return !data.is_empty() && Dfa.scan(mut t.dfa, m.re, data, 0, data.len()) is .Some(_) }
-    let f = Finder.new(0)
+    let f = Finder.new(mut t, 0)
     f.step(m, mut t, data) is .Some(_)
 }
 
@@ -640,7 +731,7 @@ pub fn total(m: Matcher, mut t: Tools, data: [u8], most: Option<u64>) -> u64 {
     }
     if m.multiline || (m.mode == .CountMatches && !m.invert) { return count_matches(m, mut t, data, most) }
     if most is .Some(limit) { if !m.invert {
-        let f = Finder.new(0)
+        let f = Finder.new(mut t, 0)
         let n: u64 = 0
         while n < limit && f.step(m, mut t, data) is .Some(_) { n += 1 }
         return n
@@ -660,7 +751,7 @@ pub fn tally_all(m: Matcher, mut t: Tools, data: [u8], most: Option<u64>, mut in
     if m.multiline {
         for b in matched_lines(m, mut t, data) { into.lines += line_count(data[b.start..b.end], m.print.eol) }
     } else if most is .Some(limit) {
-        let f = Finder.new(0)
+        let f = Finder.new(mut t, 0)
         let n: u64 = 0
         while n < limit && f.step(m, mut t, data) is .Some(_) { n += 1 }
         into.lines += n
@@ -718,7 +809,7 @@ priv fn last_needed(m: Matcher, mut t: Tools, data: [u8]) -> Option<u64> {
     if m.print.passthru || (m.multiline && m.invert) { return .None }
     let eol: u8 = m.print.eol
     let to: u64 = 0
-    let f = Finder.new(0)
+    let f = Finder.new(mut t, 0)
     let at: u64 = 0
     let left: u64 = most
     while left > 0 {
@@ -842,4 +933,19 @@ pub fn push_binary(mut out: std.bytes.Bytes, p: Print, path: str, at: u64, skipp
     out.push_str(" (found \"\\0\" byte around offset ")
     out.push_u64(at)
     out.push_str(")\n")
+}
+
+test "needles near and far" {
+    let data: Vec<u8> = Vec.filled<u8>(700, 'a')
+    for at in [0u64, 1, 62, 63, 64, 255, 256, 257, 500, 695] {
+        let text: Vec<u8> = data.clone()
+        text[at + 1] = 'b'
+        text[at + 2] = 'c'
+        text[at + 4] = 'b'
+        for needle in ["b", "bc", "bca", "abcab", "cab"] {
+            let n: [u8] = std.bytes.of_str(needle)
+            for from in [0u64, 1, at, at + 1, at + 3] { assert find_near(text, from, n) == std.bytes.find(text, from, text.len(), n) }
+        }
+        assert find_near(text, 0, b"bb") == text.len()
+    }
 }
