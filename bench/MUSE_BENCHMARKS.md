@@ -67,6 +67,49 @@ column of the table above. bgrep and rg were timed again.
   to 10.3 ms, too small a gap to be sure of.
 - On a small folder there was no gain (this repository: about 3 ms either way).
 
+## Rerun with the filter for patterns without fixed text
+
+Same scripts and machine, still 2026-12-30, after adding `filter.blood`, with the ordinary Blood
+0.0.28 library. "Before" is the "now" column above.
+
+| Search | before | now | bgrep | rg |
+|---|---|---|---|---|
+| log, literal `fn ` | 5.0 | 4.8 | 6.2 | 7.9 |
+| log, literal `worker` | 11.4 | 9.9 | 11.4 | 26.9 |
+| log, literal `batch` | 10.6 | 9.9 | 14.6 | 26.7 |
+| log, `fn worker_[0-9]+` | 5.8 | 5.7 | 8.7 | 8.4 |
+| log, `[a-z]{10,100}` (no matches) | 6.4 | 5.6 | 11.7 | 70.8 |
+| tree, literal `fn ` | 58.3 | 56.6 | 80.3 | 76.5 |
+| tree, `worker` | 55.2 | 53.0 | 80.3 | 79.1 |
+| tree, `-l fn` | 54.5 | 52.6 | 79.4 | 76.5 |
+| tree, `-c fn` | 56.4 | 54.4 | 79.6 | 76.3 |
+| tree, `fn [a-z_]+\(` | 59.6 | 57.4 | 80.5 | 76.3 |
+| tree, `fn [a-z_]+` | 58.9 | 56.8 | 80.5 | 76.8 |
+| tree, `struct [a-z_]+ \{` | 56.7 | 53.9 | 80.3 | 79.5 |
+| tree, `[a-z]{10,100}` | 71.1 | 61.6 | 77.2 | 83.0 |
+| tree, `--files` | 9.8 | 8.5 | 12.6 | 14.2 |
+
+Muse's scripts have only one pattern without fixed text, so here are more. They also show the build
+with patches 0002 and 0003 to Blood's library (see `patches/`). Medians of 12 alternating rounds of
+5 runs, in milliseconds. This was a separate run, so compare within this table only:
+
+| Search | before | now | now, patched library |
+|---|---|---|---|
+| tree, literal `fn ` | 58.1 | 58.0 | 57.3 |
+| tree, literal `let ` | 72.6 | 72.8 | 71.8 |
+| tree, no matches | 55.5 | 53.8 | 53.2 |
+| tree, `[a-z]{10,100}` | 72.8 | 63.2 | 62.2 |
+| tree, `TODO\|FIXME` | 69.5 | 57.8 | 57.9 |
+| tree, `--files` | 8.2 | 8.3 | 8.1 |
+| log, literal `worker` | 9.1 | 8.7 | 8.6 |
+
+The patches gain up to 1 ms, about 1%, and nothing on `TODO|FIXME`. In a separate run, `-i error`, `-i task`, `-i self`, `-wi fn` and
+`[0-9]{3}` were each 13 to 16% faster than before, and patterns the filter does not cover were
+unchanged.
+
+Both builds pass `diff_test.py` (14 of 14) and `bench/parity.py` (73 of 73, and 1,500 of 1,500
+random patterns each), and print the same as ripgrep in 13 searches of the whole Blood repository.
+
 ## Reading the raw output
 
 - Startup looks slower for `improvements` on empty input (2.7 against 2.0). A repeat with 60
@@ -639,6 +682,176 @@ rg --files tree              median    14.48 ms  min    13.50  exit=0
 ```
 
 ## Raw: `diff_test.py`, rerun with faster folder searches
+
+```
+fixture: diffcorpus (22 files)
+note: veingrep has no .gitignore support, so gitignore-related DIFFs are expected/limitations.
+
+[PASS] literal 'fn ' whole tree
+    exit: veingrep=0 rg=0 bgrep=0   rows: veingrep=16 rg=16 bgrep=16
+[PASS] regex 'fn [a-z_]+\(' whole tree
+    exit: veingrep=0 rg=0 bgrep=0   rows: veingrep=14 rg=14 bgrep=14
+[PASS] regex '\d+' whole tree
+    exit: veingrep=0 rg=0 bgrep=0   rows: veingrep=1 rg=1 bgrep=1
+[PASS] -l 'fn' whole tree
+    exit: veingrep=0 rg=0 bgrep=0   rows: veingrep=8 rg=8 bgrep=8
+[PASS] -c 'fn' whole tree
+    exit: veingrep=0 rg=0 bgrep=0   rows: veingrep=8 rg=8 bgrep=8
+[PASS] --files whole tree
+    exit: veingrep=0 rg=0 bgrep=0   rows: veingrep=12 rg=12 bgrep=12
+[PASS] literal 'fn ' single file badutf8.txt
+    exit: veingrep=1 rg=1 bgrep=1   rows: veingrep=0 rg=0 bgrep=0
+[PASS] literal 'fn ' single file bin_early.bin
+    exit: veingrep=0 rg=0 bgrep=0   rows: veingrep=1 rg=1 bgrep=1
+[PASS] literal 'fn ' single file bin_late.bin
+    exit: veingrep=0 rg=0 bgrep=0   rows: veingrep=1 rg=1 bgrep=1
+[PASS] literal 'fn ' single file huge.txt
+    exit: veingrep=0 rg=0 bgrep=0   rows: veingrep=2 rg=2 bgrep=2
+[PASS] literal 'fn ' single file crlf.txt
+    exit: veingrep=0 rg=0 bgrep=0   rows: veingrep=2 rg=2 bgrep=2
+[PASS] literal 'fn ' single file nonewline.txt
+    exit: veingrep=0 rg=0 bgrep=0   rows: veingrep=1 rg=1 bgrep=1
+[PASS] literal 'fn ' single file unicode.txt
+    exit: veingrep=0 rg=0 bgrep=0   rows: veingrep=2 rg=2 bgrep=2
+[PASS] literal 'fn ' sub/ only (nested gitignore)
+    exit: veingrep=0 rg=0 bgrep=0   rows: veingrep=3 rg=3 bgrep=3
+```
+
+## Raw: `bench_all_three.py`, rerun with the filter
+
+```
+corpus: /tmp/bench50.log = 53.7 MB; tree = ~/dev/blood
+=== 1. 50 MB log: literal 'fn ' ===
+dripgrep -F 'fn ' log              median     4.784 ms  min     4.747  exit=0
+bgrep -F 'fn ' log                 median     6.202 ms  min     5.834  exit=0
+rg -F 'fn ' log                    median     7.942 ms  min     7.808  exit=0
+=== 2. 50 MB log: regex 'fn worker_[0-9]+' (dripgrep: literal-only, skipped) ===
+bgrep regex log                    median     8.611 ms  min     8.580  exit=0
+rg regex log                       median     8.258 ms  min     8.144  exit=0
+   counts: bgrep (6702, 0) rg (6702, 0)
+=== 3. Blood tree: literal 'fn ' ===
+dripgrep -F 'fn ' tree             median    56.615 ms  min    56.175  exit=0
+bgrep -F 'fn ' tree                median    80.263 ms  min    79.682  exit=0
+rg -F 'fn ' tree                   median    76.461 ms  min    76.053  exit=0
+   counts: dripgrep (194184, 0) bgrep (194184, 0) rg (194184, 0)
+=== 4. Blood tree: regex 'fn [a-z_]+\(' ===
+bgrep regex tree                   median    80.569 ms  min    80.471  exit=0
+rg regex tree                      median    76.389 ms  min    74.806  exit=0
+   counts: bgrep (151305, 0) rg (151305, 0)
+=== 5. Blood tree: -l 'fn' ===
+dripgrep -l 'fn' tree              median    52.597 ms  min    52.202  exit=0
+bgrep -l 'fn' tree                 median    79.391 ms  min    79.140  exit=0
+rg -l 'fn' tree                    median    76.545 ms  min    75.130  exit=0
+=== 6. Blood tree: -c 'fn' ===
+dripgrep -c 'fn' tree              median    54.369 ms  min    53.901  exit=0
+bgrep -c 'fn' tree                 median    79.646 ms  min    79.409  exit=0
+rg -c 'fn' tree                    median    76.293 ms  min    75.238  exit=0
+=== 7. Blood tree: --files ===
+dripgrep --files tree              median     8.543 ms  min     8.315  exit=0
+bgrep --files tree                 median    12.613 ms  min    12.379  exit=0
+rg --files tree                    median    14.247 ms  min    13.225  exit=0
+=== parity spot-checks (sorted sets, line numbers stripped for matches) ===
+  tree literal sets: dripgrep 190018 bgrep 190018 rg 190018 | all equal: True
+  -l sets equal: True
+  --files sets equal: True
+```
+
+## Raw: `bench_regex.py`, rerun with the filter
+
+```
+=== 50 MB log: regex 'fn worker_[0-9]+' ===
+dripgrep regex log                     median      5.714 ms  min      5.564  exit=0
+bgrep regex log                        median      8.732 ms  min      8.553  exit=0
+rg regex log                           median      8.435 ms  min      8.274  exit=0
+=== Blood tree: regex 'fn [a-z_]+\(' ===
+dripgrep regex tree                    median     57.442 ms  min     57.038  exit=0
+bgrep regex tree                       median     80.541 ms  min     80.200  exit=0
+rg regex tree                          median     76.322 ms  min     75.343  exit=0
+=== Blood tree: regex 'fn [a-z_]+' (no paren, no prefix jump beyond 'fn ') ===
+dripgrep regex tree2                   median     56.844 ms  min     56.470  exit=0
+bgrep regex tree2                      median     80.461 ms  min     80.158  exit=0
+rg regex tree2                         median     76.834 ms  min     75.912  exit=0
+=== parity ===
+log regex: dripgrep 6702, bgrep 6702, rg 6702, all equal: False
+  only dripgrep: ['/tmp/bench50.log:2026-12-30T10:19:13Z fn worker_646699 processed batch 646699 ok status=200 bytes=1087', '/tmp/bench50.log:2026-12-30T10:30:30Z fn worker_241530 processed batch 241530 ok status=200 bytes=7890', '/tmp/bench50.log:2026-12-30T10:07:49Z fn worker_229987 processed batch 229987 ok status=200 bytes=1831'] only bgrep: [] only rg: []
+tree regex: dripgrep 147393, bgrep 147393, rg 147393, all equal: True
+```
+
+## Raw: `bench_tips.py`, rerun with the filter
+
+```
+=== 1. struct [a-z_]+ \{  (Blood tree) ===
+dripgrep                                   median     53.900 ms  min     52.971  exit=0
+bgrep                                      median     80.342 ms  min     80.156  exit=0
+rg                                         median     79.535 ms  min     79.067  exit=0
+  counts: 117 117 117
+=== 2. [a-z]{10,100}  (Blood tree) ===
+dripgrep                                   median     61.600 ms  min     60.850  exit=0
+bgrep                                      median     77.194 ms  min     77.063  exit=0
+rg                                         median     83.023 ms  min     81.711  exit=0
+  counts: 233236 233236 233236
+=== 3. [a-z]{10,100}  (50 MB log) ===
+dripgrep                                   median      5.555 ms  min      5.276  exit=1
+bgrep                                      median     11.708 ms  min     11.535  exit=1
+rg                                         median     70.798 ms  min     70.650  exit=1
+  counts: 0 0 0
+=== 4. plain word: 'worker' (50 MB log) ===
+dripgrep -F                                median      9.903 ms  min      9.612  exit=0
+bgrep -F                                   median     11.402 ms  min     11.243  exit=0
+rg -F                                      median     26.884 ms  min     26.687  exit=0
+=== 5. plain word: 'batch' (50 MB log) ===
+dripgrep -F                                median      9.867 ms  min      9.403  exit=0
+bgrep -F                                   median     14.642 ms  min     14.414  exit=0
+rg -F                                      median     26.666 ms  min     26.417  exit=0
+=== 6. plain word regex: 'worker' (no -F, tree) ===
+dripgrep                                   median     53.020 ms  min     52.031  exit=0
+bgrep                                      median     80.304 ms  min     74.474  exit=0
+rg                                         median     79.126 ms  min     78.414  exit=0
+=== 7. PCRE backreference: '(\w+)\s+\1' (tree; dripgrep has no -P) ===
+bgrep -P                                   median    495.712 ms  min    474.939  exit=2
+rg -P                                      median   1037.925 ms  min    999.756  exit=0
+  counts: 279479 279503
+=== parity: struct pattern (content sets) ===
+  dripgrep 112, bgrep 115, rg 115, all equal: False
+```
+
+## Raw: `bench_startup.py`, rerun with the filter
+
+```
+=== pure startup: no matches, empty input ===
+dripgrep 'zzz' empty stdin                 median   2.075 ms  min   1.819  exit=1
+rg 'zzz' empty stdin                       median   2.742 ms  min   2.485  exit=1
+=== tiny dir: --files (walk only, no reading) ===
+dripgrep --files tiny                      median   2.032 ms  min   1.913  exit=0
+rg --files tiny                            median   5.716 ms  min   4.452  exit=0
+=== tiny dir: no-match search ===
+dripgrep 'zzz' tiny                        median   2.361 ms  min   2.125  exit=1
+rg 'zzz' tiny                              median   5.865 ms  min   4.558  exit=1
+=== tiny dir: one match ===
+dripgrep 'hello' tiny                      median   2.362 ms  min   2.082  exit=0
+rg 'hello' tiny                            median   5.842 ms  min   4.515  exit=0
+```
+
+## Raw: `bench_dripgrep.py`, rerun with the filter
+
+```
+log size MB: 53.7
+--- 50 MB single file, literal 'fn ' (their headline regex was 36.3ms vs rg 86.2ms on M5 Max) ---
+dripgrep 'fn ' file          median     5.11 ms  min     4.84  exit=0
+rg -F 'fn ' file             median     8.22 ms  min     8.01  exit=0
+rg 'fn [a-z_]+\(' file (their regex) median     7.95 ms  min     7.90  exit=1
+--- Blood repo tree walk (literal, like their 2,530-file table) ---
+dripgrep 'fn ' tree          median    56.19 ms  min    55.81  exit=0
+rg -F 'fn ' tree             median    75.69 ms  min    75.17  exit=0
+dripgrep -l 'fn' tree        median    53.03 ms  min    52.59  exit=0
+rg -l 'fn' tree              median    76.40 ms  min    74.87  exit=0
+dripgrep -c 'fn' tree        median    55.54 ms  min    55.17  exit=0
+rg -c 'fn' tree              median    75.39 ms  min    74.76  exit=0
+dripgrep --files tree        median     8.85 ms  min     8.70  exit=0
+rg --files tree              median    14.53 ms  min    13.25  exit=0
+```
+
+## Raw: `diff_test.py`, rerun with the filter
 
 ```
 fixture: diffcorpus (22 files)
