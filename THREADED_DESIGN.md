@@ -12,6 +12,7 @@ Behavior only; no text, art or code was taken.
 - One effect: the heart and its vessels. Scrolling walks once around it. Everything on top is quiet.
 - A panel turns flat when it is used. Commands that people copy never decode.
 - Red marks blood, matches and the main button. Vessels returning to the heart are blue.
+  Yellow and green are only for kinds of files in `--fancy` output.
 - No decorative gradients, no emoji, no invented numbers. Every result shown is recorded from `vg`.
 - Funnel Display for headings, Funnel Sans for text, Martian Mono for code.
 - Short sentences. The jokes are about blood, and there are few of them.

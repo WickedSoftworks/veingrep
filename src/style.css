@@ -23,6 +23,8 @@
   --on-blood: oklch(.15 .03 var(--hue));
   --spent: oklch(.72 var(--spent-chroma) var(--spent-hue));
   --found: oklch(.36 calc(var(--chroma) * .55) var(--hue));
+  --kind-y: oklch(.84 .13 90);
+  --kind-g: oklch(.8 .13 150);
 
   --field-paper: var(--bg);
   --field-faint: oklch(.5 .03 var(--hue));
@@ -59,6 +61,8 @@
   --on-blood: oklch(.985 .005 var(--hue));
   --spent: oklch(.47 var(--spent-chroma) var(--spent-hue));
   --found: oklch(.9 calc(var(--chroma) * .35) var(--hue));
+  --kind-y: oklch(.48 .1 80);
+  --kind-g: oklch(.46 .11 150);
   --field-faint: oklch(.72 .02 var(--hue));
   --field-vein: oklch(.6 var(--spent-chroma) var(--spent-hue));
   --field-hot: oklch(.3 calc(var(--chroma) * .6) var(--hue));
@@ -208,7 +212,9 @@ section:focus { outline: 0 }
 .shell__output { height: 23em; padding: 8px 16px 16px; overflow: auto; overscroll-behavior: contain; color: var(--ink-2); font-size: .8125rem; line-height: 1.7; tab-size: 4 }
 .shell__output:focus-visible { outline-offset: -3px }
 .p { color: var(--spent) }
-.l { color: var(--ink-3) }
+.l, .d { color: var(--ink-3) }
+.y { color: var(--kind-y) }
+.g { color: var(--kind-g) }
 .m { color: var(--blood-strong); font-weight: 700 }
 
 /* Race */
