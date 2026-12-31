@@ -1,21 +1,71 @@
 // The background: vg's source as a grid of characters, lit by a heart and its
-// vessels. One pass works out how bright each character is, a second draws them.
+// vessels. The first pass draws the vessels and the second adds the heart, both
+// at one pixel per character. The third turns that light into characters.
 
-import { growVeins } from "./veins.js";
+import { growVeins, POINT } from "./veins.js";
 
 const BEATS = 12;
-const PULSE_SPEED = 900; // pixels a second
+const QUIET = 12;
+const CAMERA = "8."; // heart units from the middle of the heart
 
 const FULL_SCREEN = `#version 300 es
 void main() { gl_Position = vec4(vec2[3](vec2(-1), vec2(3, -1), vec2(-1, 3))[gl_VertexID], 0, 1); }`;
 
+const VESSEL_POINTS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 place;
+layout(location = 1) in vec3 about; // radius, distance from the heart, kind
+uniform mat3 turn;
+uniform vec3 heart;
+uniform vec2 cell, grid;
+uniform float top, time, beats[${BEATS}];
+flat out float radius, strength, shine, depth;
+flat out float kind;
+void main() {
+  vec3 v = place * turn;
+  float near = ${CAMERA} / (${CAMERA} - v.z);
+  vec2 at = heart.xy + vec2(v.x, -v.y) * near * heart.z;
+  radius = max(about.x * heart.z * near, 1.2);
+  strength = (.3 + .62 * min(1., radius / 9.)) * clamp(.78 + v.z * .15, .22, 1.1);
+  kind = about.z;
+  float glow = 0., late = 0.;
+  for (int i = 0; i < ${BEATS}; i++) {
+    float age = time - beats[i];
+    if (age < 0.) continue;
+    glow += exp(-pow((about.y - age * 4.5) / .45, 2.));
+    // The veins answer later, on the way back.
+    late += exp(-pow((about.y - 9. + (age - .4) * 4.5) / .55, 2.));
+  }
+  shine = mix(.4 + 1. * glow, .38 + .65 * late + .25 * glow, kind);
+  depth = v.z / 16. + .5;
+  gl_PointSize = 2. * (radius + 11.) / cell.x;
+  gl_Position = v.z > 5.6 ? vec4(2, 2, 2, 1) : vec4((at - vec2(0, top)) / cell / grid * 2. - 1., 0, 1);
+}`;
+
+const VESSELS = `#version 300 es
+precision highp float;
+uniform vec2 cell;
+flat in float radius, strength, shine, depth, kind;
+out vec4 result;
+void main() {
+  float away = length((gl_PointCoord - .5) * 2. * (radius + 11.) / cell.x * cell);
+  if (away > radius + 11.) discard;
+  float value = strength * (away < radius ? 1. - .4 * pow(away / radius, 2.) : .6 * pow(1. - (away - radius) / 11., 2.));
+  // The strongest vessel at each character wins.
+  gl_FragDepth = 1. - value * .7;
+  result = vec4(value * shine / 1.6, kind, depth, value);
+}`;
+
 const LIGHT = `#version 300 es
 precision highp float;
-uniform sampler2D veins;
+uniform sampler2D vessels;
 uniform vec2 cell, pointer;
-uniform vec3 heart;   // x, y, size in page pixels
-uniform float firstRow, time, sway;
+uniform vec3 heart; // x, y, size in pixels on the screen
+uniform mat3 turn;  // from the viewer's directions to the heart's
+uniform float top, drift, time;
 uniform float beats[${BEATS}];
+uniform vec4 quiet[${QUIET}];
+uniform float quietness[${QUIET}];
 out vec4 result;
 
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
@@ -76,55 +126,54 @@ vec3 slope(vec3 p) {
 }
 
 void main() {
-  vec2 at = vec2(gl_FragCoord.x, firstRow + gl_FragCoord.y) * cell;
-  ivec2 spot = ivec2(at / cell);
-  vec4 vein = all(lessThan(spot, textureSize(veins, 0))) ? texelFetch(veins, spot, 0) : vec4(0, 0, 0, 1);
-
-  float glow = 0., late = 0.;
-  for (int i = 0; i < ${BEATS}; i++) {
-    float age = time - beats[i];
-    if (age < 0.) continue;
-    float gap = (vein.y - age * ${PULSE_SPEED}.) / 90.;
-    glow += exp(-gap * gap) * exp(-vein.y / 9000.);
-    // The vein answers later, on the way back up.
-    late += exp(-pow((vein.y - 5200. + (age - 1.) * ${PULSE_SPEED}.) / 110., 2.));
-  }
-  float strong = vein.x * mix(.44 + .95 * glow, .42 + .6 * late + .25 * glow, vein.z);
-  float patches = smoothstep(.42, .85, noise(at * .0042 + vec2(time * .03, 0)) * .65 + noise(at * .013 - vec2(0, time * .04)) * .35);
+  vec2 at = gl_FragCoord.xy * cell + vec2(0, top);
+  vec2 page = at + vec2(0, drift);
+  vec4 vessel = texelFetch(vessels, ivec2(gl_FragCoord.xy), 0);
+  float strong = vessel.r * 1.6;
+  float patches = smoothstep(.42, .85, noise(page * .0042 + vec2(time * .03, 0)) * .65 + noise(page * .013 - vec2(0, time * .04)) * .35);
   float light = max(strong, .05 + patches * .13);
-  float kind = mix(0., vein.z, smoothstep(.12, .3, strong));
+  float kind = mix(0., vessel.g, smoothstep(.12, .3, strong));
   light += .22 * exp(-dot(at - pointer, at - pointer) / 9000.);
-  light *= vein.w;
-  float solid = step(.3, vein.x * vein.w);
+  float solid = step(.3, vessel.a);
 
-  vec3 ray = vec3((at - heart.xy) / heart.z, 0) * vec3(1, -1, 1);
-  if (dot(ray.xy, ray.xy) < 3.2) {
+  vec2 ray = (at - heart.xy) / heart.z * vec2(1, -1);
+  if (dot(ray, ray) < 4.4) {
     squeeze = 0.;
     for (int i = 0; i < ${BEATS}; i++) if (time >= beats[i]) squeeze = max(squeeze, thump(time - beats[i]));
-    float c = cos(sway), s = sin(sway);
-    mat3 turn = mat3(c, 0, s, 0, 1, 0, -s, 0, c);
-    vec3 p = turn * vec3(ray.xy * (1. - squeeze * .015), 2.);
-    vec3 dir = turn * vec3(0, 0, -1);
-    float gone = 0.;
+    vec3 eye = vec3(0, 0, ${CAMERA});
+    vec3 look = normalize(vec3(ray * (1. - squeeze * .015), 0) - eye);
+    vec3 from = turn * eye, dir = turn * look;
+    float gone = ${CAMERA} - 2.2;
     vec2 hit;
-    for (int i = 0; i < 44; i++) {
-      hit = shape(p + dir * gone);
-      if (hit.x < .006 || gone > 4.) break;
+    for (int i = 0; i < 48; i++) {
+      hit = shape(from + dir * gone);
+      if (hit.x < .006 || gone > ${CAMERA} + 2.4) break;
       gone += hit.x * .92;
     }
     if (hit.x < .02) {
-      vec3 n = slope(p + dir * gone);
-      vec3 eye = -dir;
-      float key = max(dot(n, turn * normalize(vec3(-.55, .75, .6))), 0.);
-      float edge = pow(1. - max(dot(n, eye), 0.), 2.4);
-      float shine = pow(max(dot(reflect(dir, n), turn * normalize(vec3(-.4, .7, .7))), 0.), 14.);
-      light = .2 + key * .62 + edge * .3 + shine * .7 + squeeze * .18;
-      kind = hit.y;
-      solid = 1.;
+      float ahead = (vessel.b - .5) * 16. - (eye + look * gone).z;
+      if (vessel.a < .3 || ahead < .2) {
+        vec3 n = slope(from + dir * gone);
+        float key = max(dot(n, turn * normalize(vec3(-.55, .75, .6))), 0.);
+        float edge = pow(1. - max(dot(n, -dir), 0.), 2.4);
+        float shine = pow(max(dot(reflect(dir, n), turn * normalize(vec3(-.4, .7, .7))), 0.), 14.);
+        light = .2 + key * .62 + edge * .3 + shine * .7 + squeeze * .18;
+        kind = hit.y;
+        solid = 1.;
+      }
     } else {
       light *= smoothstep(0., .16, hit.x) * .6 + .4;
     }
   }
+
+  // Fade everything that sits under text.
+  float loud = 1.;
+  for (int i = 0; i < ${QUIET}; i++) {
+    float away = length(max(max(quiet[i].xy - at, at - quiet[i].zw), 0.));
+    loud = min(loud, 1. - quietness[i] * (1. - pow(min(1., away / 46.), 1.5)));
+  }
+  light *= loud;
+  solid *= step(.5, loud);
   result = vec4(light / 1.6, kind, solid, 1);
 }`;
 
@@ -132,12 +181,13 @@ const DRAW = `#version 300 es
 precision highp float;
 uniform sampler2D light, letters, words;
 uniform vec2 cellPixels, atlasGrid;
-uniform float height, scrollPixels, firstRow, cols, length, denseLength, wave;
+uniform float height, driftPixels, firstRow, cols, length, denseLength, wave;
 uniform vec2 waveFrom;
 uniform vec3 paper, faint, artery, vein, hot;
 out vec4 color;
 void main() {
-  vec2 page = vec2(gl_FragCoord.x, height - gl_FragCoord.y + scrollPixels);
+  vec2 screen = vec2(gl_FragCoord.x, height - gl_FragCoord.y);
+  vec2 page = screen + vec2(0, driftPixels);
   vec2 spot = floor(page / cellPixels);
   ivec2 inside = ivec2(page - spot * cellPixels);
   vec4 lit = texelFetch(light, ivec2(spot.x, spot.y - firstRow), 0);
@@ -149,11 +199,10 @@ void main() {
   int packed = int(mod(spot.y * cols + spot.x, denseLength));
   if (lit.b > .5 && word.g < .5) word.r = texelFetch(words, ivec2(packed % across, packed / across), 0).b * 255.;
 
-  float away = distance(page, waveFrom);
+  float away = distance(screen, waveFrom);
   float found = step(.5, word.g) * step(away, wave);
   float front = found * exp(-(wave - away) / (cellPixels.x * 22.));
-  float quiet = smoothstep(.0, .09, bright);
-  bright = max(bright, found * (.5 + front * .8) * quiet);
+  bright = max(bright, found * (.5 + front * .8) * smoothstep(0., .09, bright));
 
   int letter = int(word.r) - 33;
   if (letter < 0) { color = vec4(paper, 1); return; }
@@ -167,9 +216,9 @@ void main() {
   color = vec4(mix(paper, tone, ink * clamp(bright * 1.5, 0., 1.)), 1);
 }`;
 
-function program(gl, fragment) {
+function program(gl, fragment, vertex = FULL_SCREEN) {
   const made = gl.createProgram();
-  for (const [kind, source] of [[gl.VERTEX_SHADER, FULL_SCREEN], [gl.FRAGMENT_SHADER, fragment]]) {
+  for (const [kind, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
     const shader = gl.createShader(kind);
     gl.shaderSource(shader, source);
     gl.compileShader(shader);
@@ -201,14 +250,35 @@ function toRgb(name) {
   return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3).map((v) => v / 255);
 }
 
-/** Returns null where WebGL 2 is missing; the page works without it. */
-export function createField(canvas, text, measure) {
+/** The viewer's directions in the heart's space, after going around it by `yaw` and up by `pitch`. */
+function turning(yaw, pitch) {
+  const [c, s, u, v] = [Math.cos(yaw), Math.sin(yaw), Math.cos(pitch), Math.sin(pitch)];
+  return [c, 0, s, s * v, u, -c * v, -s * u, v, c * u];
+}
+
+/**
+ * `look(time)` says what to show, in pixels on the screen: `heart` (x, y, size),
+ * `yaw`, `pitch`, `drift` (how far the text has moved up), and the areas under
+ * text, `quiet` (left, top, right, bottom) with a `quietness` for each.
+ *
+ * Returns null where WebGL 2 is missing; the page works without it.
+ */
+export function createField(canvas, text, look) {
   const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, powerPreference: "low-power" });
   if (!gl) return null;
 
+  const vesselPass = program(gl, VESSELS, VESSEL_POINTS);
   const lightPass = program(gl, LIGHT);
   const drawPass = program(gl, DRAW);
+
+  const vessels = growVeins();
   gl.bindVertexArray(gl.createVertexArray());
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, vessels, gl.STATIC_DRAW);
+  for (const place of [0, 1]) {
+    gl.enableVertexAttribArray(place);
+    gl.vertexAttribPointer(place, 3, gl.FLOAT, false, POINT * 4, place * 12);
+  }
 
   function texture(unit) {
     const made = gl.createTexture();
@@ -219,12 +289,12 @@ export function createField(canvas, text, measure) {
     }
     return made;
   }
-  const [VEINS, LIGHT_MAP, LETTERS, WORDS] = [0, 1, 2, 3];
-  texture(VEINS);
-  const lightMap = texture(LIGHT_MAP);
+  const [VESSEL_MAP, LIGHT_MAP, LETTERS, WORDS] = [0, 1, 2, 3];
+  const maps = [VESSEL_MAP, LIGHT_MAP].map((unit) => ({ unit, map: texture(unit), target: gl.createFramebuffer() }));
+  const [vesselMap, lightMap] = maps;
+  const depth = gl.createRenderbuffer();
   texture(LETTERS);
   texture(WORDS);
-  const target = gl.createFramebuffer();
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
   const across = 1024;
@@ -233,7 +303,7 @@ export function createField(canvas, text, measure) {
   const dense = text.replace(/[^A-Za-z0-9]/g, "");
   for (let i = 0; i < dense.length; i++) words[i * 4 + 2] = dense.charCodeAt(i);
 
-  let cellW, cellH, ratio, cols, viewRows, grid, layout, colors;
+  let cellW, cellH, ratio, cols, viewRows, colors;
   let pointer = [-1e4, -1e4];
   let wave = { from: [0, 0], start: -1e9 };
   let beats = new Float32Array(BEATS).fill(-1e6);
@@ -292,14 +362,16 @@ export function createField(canvas, text, measure) {
     atlas = drawLetters();
     cols = Math.ceil(canvas.width / cellW) + 1;
     viewRows = Math.ceil(canvas.height / cellH) + 2;
-    gl.activeTexture(gl.TEXTURE0 + LIGHT_MAP);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cols, viewRows, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, lightMap, 0);
-    layout = measure();
-    grid = growVeins({ ...layout, cellW: cellW / ratio, cellH: cellH / ratio });
-    gl.activeTexture(gl.TEXTURE0 + VEINS);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, grid.cols, grid.rows, 0, gl.RGBA, gl.FLOAT, grid.grid);
+    for (const { unit, map, target } of maps) {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cols, viewRows, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, map, 0);
+    }
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, cols, viewRows);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, vesselMap.target);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
     draw();
   }
 
@@ -309,21 +381,45 @@ export function createField(canvas, text, measure) {
   }
 
   function draw() {
-    if (!grid || !colors) return;
-    const scroll = Math.round(window.scrollY * ratio);
-    const firstRow = Math.floor(scroll / cellH);
-    const { made: light, places: l } = lightPass;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    if (!cols || !colors) return;
+    const view = look(time);
+    const drift = Math.round(view.drift * ratio);
+    const firstRow = Math.floor(drift / cellH);
+    const top = (firstRow * cellH - drift) / ratio;
+    const sway = Math.sin(time * 0.5) * 0.16 + (pointer[0] > 0 ? (pointer[0] / canvas.clientWidth - 0.5) * 0.4 : 0);
+    const turn = turning(view.yaw + sway, view.pitch);
     gl.viewport(0, 0, cols, viewRows);
+
+    const { made: draws, places: v } = vesselPass;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, vesselMap.target);
+    gl.enable(gl.DEPTH_TEST);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(draws);
+    gl.uniformMatrix3fv(v.turn, false, turn);
+    gl.uniform3f(v.heart, view.heart.x, view.heart.y, view.heart.size);
+    gl.uniform2f(v.cell, cellW / ratio, cellH / ratio);
+    gl.uniform2f(v.grid, cols, viewRows);
+    gl.uniform1f(v.top, top);
+    gl.uniform1f(v.time, time);
+    gl.uniform1fv(v.beats, beats);
+    gl.drawArrays(gl.POINTS, 0, vessels.length / POINT);
+    gl.disable(gl.DEPTH_TEST);
+
+    const { made: light, places: l } = lightPass;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, lightMap.target);
     gl.useProgram(light);
-    gl.uniform1i(l.veins, VEINS);
+    gl.uniform1i(l.vessels, VESSEL_MAP);
     gl.uniform2f(l.cell, cellW / ratio, cellH / ratio);
-    gl.uniform2f(l.pointer, pointer[0], pointer[1] + window.scrollY);
-    gl.uniform3f(l.heart, layout.heart.x, layout.heart.y, layout.heart.size);
-    gl.uniform1f(l.firstRow, firstRow);
+    gl.uniform2f(l.pointer, ...pointer);
+    gl.uniform3f(l.heart, view.heart.x, view.heart.y, view.heart.size);
+    gl.uniformMatrix3fv(l.turn, false, turn);
+    gl.uniform1f(l.top, top);
+    gl.uniform1f(l.drift, drift / ratio);
     gl.uniform1f(l.time, time);
-    gl.uniform1f(l.sway, Math.sin(time * 0.5) * 0.22 + (pointer[0] > 0 ? (pointer[0] / layout.width - 0.5) * 0.5 : 0));
     gl.uniform1fv(l.beats, beats);
+    gl.uniform4fv(l.quiet, view.quiet);
+    gl.uniform1fv(l.quietness, view.quietness);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     const { made: draw, places: d } = drawPass;
@@ -336,7 +432,7 @@ export function createField(canvas, text, measure) {
     gl.uniform2f(d.cellPixels, cellW, cellH);
     gl.uniform2f(d.atlasGrid, ...atlas);
     gl.uniform1f(d.height, canvas.height);
-    gl.uniform1f(d.scrollPixels, scroll);
+    gl.uniform1f(d.driftPixels, drift);
     gl.uniform1f(d.firstRow, firstRow);
     gl.uniform1f(d.cols, cols);
     gl.uniform1f(d.length, text.length);
@@ -376,7 +472,7 @@ export function createField(canvas, text, measure) {
       else draw();
     },
     point(x, y) { pointer = [x, y]; },
-    /** Mark the characters in `ranges` (start, end, start, end...), spreading from a point on the page. */
+    /** Mark the characters in `ranges` (start, end, start, end...), spreading from a point on the screen. */
     mark(ranges, from) {
       for (let i = 1; i < words.length; i += 4) words[i] = 0;
       for (let i = 0; i < ranges.length; i += 2) {

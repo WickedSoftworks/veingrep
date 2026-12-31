@@ -1,6 +1,6 @@
 # The vg website
 
-One page, built with Vite. No framework, and no packages in what visitors load.
+One page, built with Vite. No framework. Visitors load one package, Lenis, which smooths the scrolling.
 
 ```sh
 bun install
@@ -11,6 +11,9 @@ bun run preview   # look at dist/
 
 - `index.html`, `src/style.css` and `src/main.js` are the page and its panels.
 - `src/field.js` and `src/veins.js` draw the background: a heart and vessels, lit onto `vg`'s source code with WebGL.
+- `src/stage.js` ties that background to the scrolling. `VIEWS` at its top says where each section looks from.
+- `src/decode.js` is the text that settles out of random letters. `src/word.js` is the name in the footer.
+- With reduced motion, or without WebGL, the page scrolls normally and nothing tilts, decodes or springs.
 - `src/search-worker.js` runs the search box. It uses the browser's regex engine, not `vg`'s.
 - `src/recorded.js` and `src/source.txt` are written by `record.py`. They hold what `vg` really printed.
   After changing `vg`'s output, run `python3 record.py PATH_TO_VG`.
@@ -27,4 +30,4 @@ To move to another domain, replace `veingrep.wickedsoft.works` in `index.html`,
 `index.html`.
 
 The fonts are Funnel Display, Funnel Sans and Martian Mono, under the SIL Open Font License
-(`public/fonts`).
+(`public/fonts`). Lenis is under the MIT License (`public/lenis-license.txt`).

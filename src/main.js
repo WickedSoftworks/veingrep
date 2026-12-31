@@ -1,3 +1,4 @@
+import { decode, textOf } from "./decode.js";
 import { files, filters, kept, outputs, patterns } from "./recorded.js";
 import sourceUrl from "./source.txt?url";
 
@@ -91,7 +92,7 @@ const lanes = tools.map((name) => {
   return { row, time, bar };
 });
 let racing = 0;
-let raceIndex = 0;
+let raceIndex = null;
 function race(index, play = true) {
   raceIndex = index;
   cancelAnimationFrame(racing);
@@ -116,15 +117,8 @@ function race(index, play = true) {
   };
   racing = requestAnimationFrame(step);
 }
-let raced = false;
-choices($("#race-picks"), "race", races.map(([command]) => el("code", {}, `vg ${command}`)), (i) => race(i, raced));
+choices($("#race-picks"), "race", races.map(([command]) => el("code", {}, `vg ${command}`)), (i) => race(i, raceIndex !== null));
 $("#race-again").addEventListener("click", () => race(raceIndex));
-new IntersectionObserver((seen, observer) => {
-  if (!seen[0].isIntersecting) return;
-  raced = true;
-  race(raceIndex);
-  observer.disconnect();
-}, { threshold: 0.6 }).observe($("#race-lanes"));
 
 // ---- Patterns and output ----
 
@@ -172,7 +166,8 @@ const DIFFERENT = 17;
 function drawMarks() {
   const canvas = $("#marks");
   const width = canvas.clientWidth;
-  const size = width < 700 ? 6 : 7;
+  // Small enough that they all fit on a short screen, next to the numbers.
+  const size = Math.max(3.5, Math.min(5, Math.sqrt((width * root.clientHeight * 0.44) / MARKS)));
   const across = Math.floor(width / size);
   const height = Math.ceil(MARKS / across) * size;
   const ratio = Math.min(devicePixelRatio || 1, 2);
@@ -181,18 +176,18 @@ function drawMarks() {
   canvas.style.height = `${height}px`;
   const context = canvas.getContext("2d");
   const style = getComputedStyle(root);
-  context.scale(ratio, ratio);
+  context.scale((ratio * size) / 5, (ratio * size) / 5);
   const line = (points) => { points.forEach(([x, y], i) => (i ? context.lineTo(x, y) : context.moveTo(x, y))); };
   for (const [from, to, color, weight] of [[0, MARKS - DIFFERENT, "--line-strong", 1], [MARKS - DIFFERENT, MARKS, "--blood-strong", 1.6]]) {
     context.beginPath();
     context.lineWidth = weight;
     context.strokeStyle = style.getPropertyValue(color);
     for (let i = from; i < to; i++) {
-      const x = (i % across) * size + 1;
-      const y = Math.floor(i / across) * size + 1;
-      line([[x, y + 1.5], [x + size - 3, y + 1.5]]);
-      line([[x, y + 4], [x + size - 3, y + 4]]);
-      if (from) line([[x + size - 4, y - 0.8], [x + 1, y + 6.3]]);
+      const x = (i % across) * 5 + 1;
+      const y = Math.floor(i / across) * 5 + 1;
+      line([[x, y + 1], [x + 3, y + 1]]);
+      line([[x, y + 3], [x + 3, y + 3]]);
+      if (from) line([[x + 2.4, y - 0.4], [x + 0.6, y + 4.4]]);
     }
     context.stroke();
   }
@@ -233,6 +228,7 @@ function paint(blood = root.dataset.blood) {
   $("meta[name=theme-color]").content = `rgb(${bytes(getComputedStyle(root).backgroundColor).join(" ")})`;
   drawMarks();
   field?.recolor();
+  word?.recolor();
 }
 
 const themeButton = $("#theme");
@@ -250,39 +246,13 @@ themeButton.addEventListener("click", () => {
 // ---- Background ----
 
 let field = null;
-const box = (element, pad = 0) => {
-  const { x, y, width, height } = element.getBoundingClientRect();
-  return { x: x - pad, y: y + scrollY - pad, width: width + pad * 2, height: height + pad * 2 };
-};
-/** Where the heart, the vessels and the quiet areas go. */
-function measure() {
-  const width = root.clientWidth;
-  const hole = box($(".hero__heart"));
-  const size = Math.min(hole.height / 2.75, hole.width / 1.7);
-  const heart = { x: hole.x + hole.width / 2, y: hole.y + hole.height / 2 + size * 0.26, size };
-  const parts = [...document.querySelectorAll(".part")];
-  const wide = width > 1000;
-  const stops = [];
-  for (const part of parts) {
-    const [copy, panel] = [box(part.querySelector(".part__copy")), box(part.querySelector(".panel"))];
-    const x = wide ? (copy.x + copy.width + panel.x) / 2 : width * (stops.length % 4 ? 0.22 : 0.78);
-    stops.push([x, copy.y - 20], [x, panel.y + panel.height]);
-  }
-  const [checks, marks, bloodsPanel, last] = [".checks__copy", ".checks__marks", ".bloods__panel", ".last__copy"].map((s) => box($(s)));
-  const word = box($(".foot__word"));
-  stops.push(
-    [wide ? checks.x + checks.width + 150 : width * 0.85, checks.y + checks.height / 2],
-    [width * (wide ? 0.72 : 0.5), marks.y + marks.height / 2],
-    [wide ? bloodsPanel.x - 110 : 14, bloodsPanel.y + bloodsPanel.height / 2],
-    [wide ? last.x + last.width + 120 : width - 14, last.y + last.height / 2],
-    [width / 2, word.y + word.height * 0.2],
-  );
-  return {
-    width, height: root.scrollHeight, heart, stops,
-    panels: wide ? parts.map((part) => { const p = box(part.querySelector(".panel")); return { x: p.x, y: p.y + p.height * 0.3 }; }) : [],
-    quiet: [...document.querySelectorAll("[data-quiet] > *")].map((e) => box(e, 6)),
-    word: { ...word, text: width < 700 ? "vg" : "veingrep" },
-  };
+let stage = null;
+let word = null;
+
+const DECODED = "legend, .pick span, .switch, .shell__command, .shell__output, .files__name, .files__state, .lane__name, .checks__key dt, .checks__key dd";
+function arrive(panel) {
+  decode([...panel.querySelectorAll(DECODED)], () => highlight(foundInPage));
+  if (panel.matches(".race")) race(raceIndex);
 }
 
 function setPlaying(playing) {
@@ -300,6 +270,7 @@ let asked = 0;
 let stopper;
 let source = "";
 let nodes = [];
+let foundInPage = [];
 
 function pageText() {
   nodes = [];
@@ -308,7 +279,7 @@ function pageText() {
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (node.parentElement.closest(".prompt, .hidden, .copy")) continue;
     nodes.push([text.length, node]);
-    text += `${node.data}\n`;
+    text += `${textOf(node)}\n`;
   }
   return text;
 }
@@ -338,8 +309,9 @@ function startWorker() {
       count.textContent = data.error;
       return;
     }
-    const onPage = highlight(data.inPage);
-    const line = box($(".prompt__line"));
+    foundInPage = data.inPage;
+    const onPage = highlight(foundInPage);
+    const line = $(".prompt__line").getBoundingClientRect();
     field.mark(data.inSource, [line.x + line.width / 2, line.y]);
     const total = data.inSource.length / 2 + onPage;
     count.textContent = input.value ? `${total.toLocaleString("en")} ${total === 1 ? "match" : "matches"}` : "";
@@ -352,7 +324,7 @@ function search() {
   stopper = setTimeout(() => {
     worker.terminate();
     worker = null;
-    highlight([]);
+    highlight(foundInPage = []);
     field.mark([], [0, 0]);
     count.textContent = input.value === "(\\w+ ?)+#$" ? "your browser gave up; vg took 2 ms" : "too slow for your browser";
   }, 1000);
@@ -371,21 +343,27 @@ async function startField() {
   $(".prompt").hidden = false;
   try {
     // Loaded apart from the rest, so the text never waits for it.
-    const [{ createField }, text] = await Promise.all([
+    const [{ createField }, { createStage }, { createWord }, text] = await Promise.all([
       import("./field.js"),
+      import("./stage.js"),
+      import("./word.js"),
       fetch(sourceUrl).then((reply) => (reply.ok ? reply.text() : Promise.reject(new Error(reply.status)))),
       ...["400 16px 'Martian Mono'", "700 16px 'Martian Mono'", "700 16px 'Funnel Display'", "600 16px 'Funnel Display'", "16px 'Funnel Sans'"].map((font) => document.fonts.load(font)),
     ]);
     source = text;
-    field = createField($(".field"), text, measure);
+    word = createWord($(".foot__word"), "veingrep", text.replace(/[^A-Za-z0-9]/g, ""), calm);
+    stage = createStage(arrive);
+    field = createField($(".field"), text, stage.look);
   } catch (error) {
     console.warn("The background could not start:", error);
   }
   if (!field) {
+    root.classList.remove("pinned");
     $(".prompt").hidden = true;
     $("#pulse").hidden = true;
     return;
   }
+  stage.pinned = !calm.matches;
   field.recolor();
   field.resize();
   setPlaying(!calm.matches);
@@ -393,20 +371,28 @@ async function startField() {
 
   let waiting;
   let was = "";
-  new ResizeObserver(() => {
+  const settle = () => {
+    stage.measure();
     clearTimeout(waiting);
     waiting = setTimeout(() => {
-      const now = `${root.clientWidth} ${root.scrollHeight}`;
+      const now = `${root.clientWidth} ${innerHeight}`;
       if (now === was) return;
       was = now;
       drawMarks();
+      word.resize();
+      stage.measure();
       field.resize();
     }, 150);
-  }).observe(document.body);
+  };
+  new ResizeObserver(settle).observe(document.body);
+  addEventListener("resize", settle);
   addEventListener("scroll", field.draw, { passive: true });
   addEventListener("pointermove", (event) => { if (event.pointerType === "mouse") field.point(event.clientX, event.clientY); }, { passive: true });
   $("#pulse").addEventListener("click", () => setPlaying(!field.playing));
-  calm.addEventListener("change", () => setPlaying(!calm.matches));
+  calm.addEventListener("change", () => {
+    stage.pinned = !calm.matches;
+    setPlaying(!calm.matches);
+  });
 }
 
 // ---- Bar ----
