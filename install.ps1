@@ -15,11 +15,16 @@
 function Add-VgLook($Dir) {
     $ErrorActionPreference = 'Continue'
     $look = "$env:VG_ALIAS_VG"
+    $file = Join-Path (Convert-Path -LiteralPath $Dir) 'vg.conf'
+    $now = if ($env:VG_CONFIG_PATH) { $env:VG_CONFIG_PATH } else { [Environment]::GetEnvironmentVariable('VG_CONFIG_PATH', 'User') }
+    # If an earlier vg.conf was deleted, vg would complain about it in every search.
+    if ($now -eq $file -and -not (Test-Path -LiteralPath $file)) {
+        [Environment]::SetEnvironmentVariable('VG_CONFIG_PATH', [NullString]::Value, 'User')
+        $env:VG_CONFIG_PATH = $now = ''
+    }
     if ($look -eq 'no') { return }
     # Older versions do not have them, or do not leave them out for other programs.
     if ("$('x' | & "$Dir\vg.exe" --no-config --icons x 2>$null)" -ne '1:x') { return }
-    $file = Join-Path (Convert-Path -LiteralPath $Dir) 'vg.conf'
-    $now = if ($env:VG_CONFIG_PATH) { $env:VG_CONFIG_PATH } else { [Environment]::GetEnvironmentVariable('VG_CONFIG_PATH', 'User') }
     if ($look -notin 'fancy', 'icons') {
         if ($now -or [Console]::IsInputRedirected) { return }
         Write-Host "`nvg can print nicer output. With 'fancy', names are colored by file type and"

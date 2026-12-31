@@ -81,7 +81,7 @@ for name in FILES:
     status, out = on_terminal([shell, *new, "-c", "vg -l word | cat"], env, code)
     check("but not in a pipe", ("main.blood" in out and ICON not in out) or out)
     check("options get through", run("vg -c -e 'w.r[d]' -- main.blood", *new), "main.blood:1")
-    check("grep has no icons", run("grep --color=always -l word", *new) == run("command vg --color=always -l word", *new) != run("vg --color=always -l word", *new))
+    check("grep has no icons", run("grep --color=always -l word", *new) == run(os.path.join(home, ".local/bin/vg") + " --color=always -l word", *new) != run("vg --color=always -l word", *new))
 
     check("fancy instead of icons", install(VG_ALIAS_VG="fancy"), (0, False, False, 4))
     status, out = on_terminal([shell, *new, "-c", "vg word"], env, code)
