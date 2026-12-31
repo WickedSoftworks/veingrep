@@ -1,0 +1,421 @@
+namespace veingrep
+
+// The looks of `--fancy`, `--icons` and `--tree`, after eza: columns that
+// line up, names colored by what they are, and trees. Nothing here runs
+// without those options.
+
+pub struct Fancy {
+    /// Put an icon before each name. They need a Nerd Font.
+    pub icons: bool = false,
+    /// Color names by what they are, as nobody asked for another color.
+    pub kinds: bool = true,
+    /// The looks of all kinds of files, first that of any other file.
+    looks: Vec<NameLook> = [NameLook { codes: "\u{1B}[1m", icon_codes: "\u{1B}[1m", icon: "\u{F15B}" }],
+    /// Where in `looks` a name or an ending is.
+    known: std.Map<str, u64> = std.Map.new(),
+}
+
+priv struct NameLook { codes: str, icon_codes: str, icon: str }
+
+const DIM: str = "\u{1B}[2m"
+const FOLDER: str = "\u{1B}[1;34m"
+/// Rows start this far in.
+const INDENT: u64 = 2
+
+/// Files that say how to build something. Their names are underlined.
+priv const BUILD_FILES: str = " makefile cmakelists.txt cargo.toml package.json package.blood dockerfile justfile build.gradle go.mod pom.xml gemfile rakefile pyproject.toml "
+/// Names, or what comes after the last dot, with the color of such a name
+/// and its Nerd Font icon.
+priv const NAME_KINDS: [(str, str, str); 47] = [
+    // Source code.
+    (" blood ", "33", "\u{F043}"),
+    (" rs ", "33", "\u{E7A8}"),
+    (" py pyi ipynb ", "33", "\u{E606}"),
+    (" js mjs cjs ", "33", "\u{E781}"),
+    (" ts mts cts ", "33", "\u{E628}"),
+    (" jsx tsx ", "33", "\u{E7BA}"),
+    (" html htm ", "33", "\u{F13B}"),
+    (" css scss sass less ", "33", "\u{E749}"),
+    (" vue ", "33", "\u{E6A0}"),
+    (" svelte ", "33", "\u{E697}"),
+    (" go ", "33", "\u{E65E}"),
+    (" java ", "33", "\u{E738}"),
+    (" kt kts ", "33", "\u{E634}"),
+    (" scala ", "33", "\u{E737}"),
+    (" swift ", "33", "\u{E755}"),
+    (" c h ", "33", "\u{E61E}"),
+    (" cc cpp cxx hh hpp ", "33", "\u{E61D}"),
+    (" cs ", "33", "\u{F031B}"),
+    (" rb ", "33", "\u{E739}"),
+    (" php ", "33", "\u{E73D}"),
+    (" pl pm ", "33", "\u{E769}"),
+    (" lua ", "33", "\u{E620}"),
+    (" hs ", "33", "\u{E777}"),
+    (" zig ", "33", "\u{E6A9}"),
+    (" ex exs ", "33", "\u{E62D}"),
+    (" vim ", "33", "\u{E62B}"),
+    (" sql ", "33", "\u{F1C0}"),
+    (" sh bash zsh fish ", "33", "\u{F489}"),
+    (" ps1 psm1 bat cmd ", "33", "\u{F0A0A}"),
+    (" asm s ml mli clj erl dart r jl nim v d ll f90 m mm ", "33", "\u{F15C}"),
+    // Settings and data.
+    (" json jsonl json5 ", "36", "\u{E60B}"),
+    (" toml ", "36", "\u{E6B2}"),
+    (" yaml yml ", "36", "\u{E6A8}"),
+    (" ini conf cfg env properties ", "36", "\u{F013}"),
+    (" xml csv tsv plist proto graphql ", "36", "\u{F15C}"),
+    (" gitignore gitattributes gitmodules ", "36", "\u{E702}"),
+    (" lock ", "2", "\u{F023}"),
+    (" log ", "2", "\u{F15C}"),
+    // To read.
+    (" license license.md license.txt copying ", "32", "\u{F02D}"),
+    (" readme readme.md readme.txt ", "32", "\u{F02D}"),
+    (" md markdown mdx ", "32", "\u{F48A}"),
+    (" txt rst adoc tex org ", "32", "\u{F15C}"),
+    (" pdf ", "32", "\u{F1C1}"),
+    // The rest.
+    (" svg png jpg jpeg gif webp ico bmp avif ", "35", "\u{F03E}"),
+    (" zip gz tgz bz2 xz zst 7z br lz4 ", "31", "\u{F1C6}"),
+    (" makefile justfile ", "33", "\u{F013}"),
+    (" dockerfile ", "33", "\u{F308}"),
+]
+
+/// Work out all looks once, so that each name only has to be looked up.
+pub fn Fancy.new(icons: bool, kinds: bool) -> Fancy {
+    let f = Fancy { icons, kinds }
+    for (words, color, icon) in NAME_KINDS {
+        let codes: str = if color == "2" { DIM.clone() } else { "\u{1B}[1;${color}m" }
+        for word in words.trim().split(" ") { f.known.insert(word.clone(), f.looks.len()) }
+        f.looks.push(NameLook { codes: codes.clone(), icon_codes: codes, icon: icon.clone() })
+    }
+    for word in BUILD_FILES.trim().split(" ") {
+        let icon: str = f.look_of(word).icon.clone()
+        f.known.insert(word.clone(), f.looks.len())
+        f.looks.push(NameLook { codes: "\u{1B}[1;4;33m", icon_codes: "\u{1B}[1;33m", icon })
+    }
+    f
+}
+
+/// How to show a file name. A whole name says more than its ending.
+priv fn Fancy.look_of(f: Fancy, name: str) -> view NameLook {
+    let low: str = std.text.ascii_lower_str(name)
+    if std.Map.get_view_str(f.known, low) is .Some(i) { return f.looks[i] }
+    if std.bytes.rfind_byte(std.bytes.of_str(low), '.') is .Some(at) {
+        if std.Map.get_view_str(f.known, low[at + 1..]) is .Some(i) { return f.looks[i] }
+    }
+    f.looks[0]
+}
+
+/// `text` in a color, if there are colors.
+@inline
+priv fn push_in(mut out: std.bytes.Bytes, colored: bool, codes: str, text: str) {
+    let on: bool = colored && !codes.is_empty()
+    if on { out.push_str(codes) }
+    out.push_str(text)
+    if on { out.push_str(RESET) }
+}
+
+priv fn push_spaces(mut out: std.bytes.Bytes, n: u64) { for _ in 0..n { out.push_byte(' ') } }
+
+priv fn digits(n: u64) -> u64 {
+    let count: u64 = 1
+    let left: u64 = n / 10
+    while left > 0 { count += 1; left /= 10 }
+    count
+}
+
+/// A path as `Print.shown` has it: folders in one color, the name in that
+/// of its kind.
+pub fn push_nice_path(mut out: std.bytes.Bytes, p: Print, f: Fancy, shown: str) {
+    if p.color.is_none() && !f.icons { out.push_str(shown); return }
+    let name: u64 = if std.bytes.rfind_byte(std.bytes.of_str(shown), p.path_separator ?? '/') is .Some(i) { i + 1 } else { 0 }
+    let look: view NameLook = f.look_of(shown[name..])
+    let .Some(colors) = p.color else {
+        out.push_str(look.icon)
+        out.push_byte(' ')
+        out.push_str(shown)
+        return
+    }
+    if f.icons { push_in(mut out, true, if f.kinds { look.icon_codes } else { colors.path }, look.icon); out.push_byte(' ') }
+    if name > 0 { push_in(mut out, true, if f.kinds { "\u{1B}[34m" } else { colors.path }, shown[..name]) }
+    push_in(mut out, true, if f.kinds { look.codes } else { colors.path }, shown[name..])
+}
+
+/// The line above a file's rows: its path and what was found in it.
+pub fn push_title(mut out: std.bytes.Bytes, p: Print, path: str, t: Tally, invert: bool) {
+    push_path(mut out, p, path)
+    let what: str = if invert { counted(t.lines, "line") } else { counted(t.matches, "match") }
+    out.push_str("  ")
+    push_in(mut out, p.color.is_some(), DIM, what)
+    out.push_byte(NEWLINE_BYTE)
+}
+
+/// A file's number for `-c`, in a column before its path.
+pub fn push_count(mut out: std.bytes.Bytes, p: Print, path: str, n: u64) {
+    push_spaces(mut out, 7 - std.num.min(digits(n), 7))
+    push_in(mut out, p.color.is_some(), if p.color is .Some(c) { c.line } else { "" }, "$n")
+    if p.path { out.push_str("  "); push_path(mut out, p, path) }
+    out.push_byte(NEWLINE_BYTE)
+}
+
+/// "1 match", "2 matches".
+priv fn counted(n: u64, what: str) -> str {
+    let digits: str = "$n"
+    let out: str = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    "$out $what${if n == 1 { "" } else if what == "match" { "es" } else { "s" }}"
+}
+
+/// The line under all rows.
+pub fn total_line(p: Print, t: Tally, invert: bool, nanos: u64) -> str {
+    let what: str = if invert { counted(t.lines, "line") } else { counted(t.matches, "match") }
+    let time: str = if nanos < 1000000 { "under 1 ms" } else if nanos < 10000000000 { "${nanos / 1000000} ms" } else { "${nanos / 1000000000} s" }
+    let text: str = "in ${counted(t.files_matched, "file")}, ${counted(t.files, "file")} searched in $time"
+    if p.color.is_some() { "\n\u{1B}[1m$what$RESET $DIM$text$RESET\n" } else { "\n$what $text\n" }
+}
+
+/// How wide line numbers get in `data`, which `before` lines come before.
+pub fn gutter_of(p: Print, data: [u8], before: u64) -> u64 {
+    if p.line_number { std.num.max(digits(before + std.bytes.count_byte(data, p.eol)), 3) } else { 1 }
+}
+
+/// Everything on a row before the text.
+pub fn push_gutter(mut out: std.bytes.Bytes, p: Print, path: str, gutter: u64, matched: bool, line: u64, column: Option<u64>, offset: u64) {
+    let codes: str = if p.color is .Some(c) { if matched { c.line.clone() } else { DIM.clone() } } else { "" }
+    let colored: bool = p.color.is_some()
+    if p.line_number {
+        push_spaces(mut out, INDENT + gutter - std.num.min(digits(line), gutter))
+        let linked: bool = p.path && (if p.link is .Some(l) { l.format.contains("{line}") } else { false }) && open_link(mut out, p, path, .Some(line), column)
+        push_in(mut out, colored, codes, "$line")
+        if linked { close_link(mut out) }
+    } else { push_spaces(mut out, INDENT) }
+    if p.column { if column is .Some(n) { push_in(mut out, colored, DIM, ":$n") } }
+    if p.byte_offset { push_in(mut out, colored, DIM, " @$offset") }
+    push_in(mut out, colored, DIM, if p.line_number || p.column || p.byte_offset { " │ " } else { "│ " })
+}
+
+/// Lines were left out here.
+pub fn push_gap(mut out: std.bytes.Bytes, p: Print, gutter: u64) {
+    push_spaces(mut out, INDENT + (if p.line_number { gutter - 1 } else { 0 }))
+    push_in(mut out, p.color.is_some(), DIM, "⋮")
+    out.push_byte(NEWLINE_BYTE)
+}
+
+/// How many cells a terminal needs for a character.
+priv fn cells(c: u32) -> u64 {
+    if c == 9 { return 8 }
+    if c < 0x1100 { return 1 }
+    if c <= 0x115F || (c >= 0x2E80 && c <= 0xA4CF) || (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFE6F)
+        || (c >= 0xFF00 && c <= 0xFF60) || (c >= 0x1F300 && c <= 0x1FAFF) || (c >= 0x20000 && c <= 0x3FFFD) { 2 } else { 1 }
+}
+
+/// How far `bytes[from..to]` fits into `most` cells.
+priv fn fit(bytes: [u8], from: u64, to: u64, most: u64) -> u64 {
+    let at: u64 = from
+    let used: u64 = 0
+    while at < to {
+        let (c, width) = decode_utf8(bytes, at, to)
+        used += cells(c)
+        if used > most { break }
+        at += width
+    }
+    at
+}
+
+/// The part of the row `bytes[from..to]` to show in `most` cells. If the
+/// first match is far to the right, it starts shortly before that.
+pub fn row_part(bytes: [u8], from: u64, to: u64, spans: [Span], most: u64) -> (u64, u64) {
+    // Only a tab takes more cells than bytes.
+    if to - from <= most && (to - from) + 7 * std.bytes.count_byte(bytes[from..to], 9) <= most { return (from, to) }
+    let whole: u64 = fit(bytes, from, to, most)
+    if whole == to { return (from, to) }
+    // Room for the marks where something is missing.
+    let room: u64 = std.num.max(most, 12) - 2
+    let first: u64 = from
+    for s in spans {
+        if s.end <= from { continue }
+        if s.start < to && s.end > fit(bytes, from, to, room) {
+            // A third of the room for what is before it.
+            first = std.num.max(from, s.start - std.num.min(s.start, room / 3))
+            while first > from && first < to && bytes[first] & 0xC0u8 == 0x80u8 { first -= 1 }
+        }
+        break
+    }
+    (first, fit(bytes, first, to, room))
+}
+
+// ---- trees -----------------------------------------------------------
+
+/// A file in the tree: where its path is, and how much was found in it.
+@derive(Copy)
+priv struct Leaf { from: u64, to: u64, count: u64 }
+
+/// Folder by folder, ignoring case where it can.
+@overflow(wrap)
+priv fn leaf_order(a: [u8], b: [u8]) -> std.Ordering {
+    let i: u64 = 0
+    let n: u64 = std.num.min(a.len(), b.len())
+    while i < n && a[i] == b[i] { i += 1 }
+    // What tells names apart that only differ in case.
+    let exact: std.Ordering = .Equal
+    while true {
+        let x: u8 = if i < a.len() { a[i] } else { '/' }
+        let y: u8 = if i < b.len() { b[i] } else { '/' }
+        if x == '/' && y == '/' {
+            if exact != .Equal { return exact }
+            if i >= a.len() || i >= b.len() { return a.len().cmp(b.len()) }
+        } else {
+            if x == '/' { return .Less }
+            if y == '/' { return .Greater }
+            let (s, l): (u8, u8) = (std.text.ascii_lower(x), std.text.ascii_lower(y))
+            if s != l { return s.cmp(l) }
+            if exact == .Equal { exact = x.cmp(y) }
+        }
+        i += 1
+    }
+    .Equal
+}
+
+/// The tree of the files in `found`: paths that each end with a NUL and,
+/// if `counts`, a number and a newline.
+pub fn tree_text(p: Print, found: [u8], counts: bool) -> std.bytes.Bytes {
+    let leaves: Vec<Leaf> = []
+    let at: u64 = 0
+    let total: u64 = 0
+    while at < found.len() {
+        let end: u64 = std.bytes.find_byte(found, at, found.len(), 0)
+        let leaf = Leaf { from: at, to: end, count: 0 }
+        at = end + 1
+        if counts {
+            while at < found.len() && found[at] != NEWLINE_BYTE { leaf.count = leaf.count * 10 + (found[at] - '0').to_u64(); at += 1 }
+            at += 1
+        }
+        total += leaf.count
+        leaves.push(leaf)
+    }
+    leaves.sort_by { a, b => leaf_order(found[a.from..a.to], found[b.from..b.to]) }
+    let out = std.bytes.Bytes.new()
+    if p.fancy is .Some(f) {
+        let before = std.bytes.Bytes.new()
+        push_branches(mut out, Drawing { p: p.clone(), f: f.clone(), found: found.to_vec(), width: if counts { digits(total) } else { 0 } }, leaves, 0, mut before)
+    }
+    out
+}
+
+priv struct Drawing { p: Print, f: Fancy, found: Vec<u8>, width: u64 }
+
+/// Where the part of a path that starts at `at` ends.
+priv fn Drawing.part_end(w: Drawing, leaf: Leaf, at: u64) -> u64 { std.bytes.find_byte(w.found, at, leaf.to, '/') }
+
+/// Everything in `leaves`, which are the same in the first `skip` bytes.
+/// `before` is what stands before their branches.
+priv fn push_branches(mut out: std.bytes.Bytes, w: Drawing, leaves: [Leaf], skip: u64, mut before: std.bytes.Bytes) {
+    let colored: bool = w.p.color.is_some()
+    let top: bool = skip == 0
+    let from: u64 = 0
+    while from < leaves.len() {
+        let head: Leaf = leaves[from]
+        let end: u64 = w.part_end(head, head.from + skip)
+        // All with the same next part are one file or one folder.
+        let part: [u8] = w.found[head.from + skip..end]
+        let is_file: bool = end == head.to
+        let to: u64 = from + 1
+        let sum: u64 = head.count
+        while to < leaves.len() {
+            let l: Leaf = leaves[to]
+            if w.part_end(l, l.from + skip) - l.from != end - head.from || w.found[l.from + skip..l.from + (end - head.from)] != part { break }
+            sum += l.count
+            to += 1
+        }
+        let last: bool = to == leaves.len()
+        if w.width > 0 {
+            push_spaces(mut out, w.width - digits(sum))
+            if w.p.color is .Some(c) { push_number(mut out, if is_file { c.line } else { DIM }, sum) } else { out.push_u64(sum) }
+            out.push_str("  ")
+        }
+        if !top {
+            if colored { out.push_str(DIM) }
+            out.push_bytes(before.view_of())
+            out.push_str(if last { "└── " } else { "├── " })
+            if colored { out.push_str(RESET) }
+        }
+        if is_file {
+            let linked: bool = w.p.link.is_some() && open_link(mut out, w.p, std.text.from_utf8_lossy(w.found[head.from..head.to]), .None, .None)
+            push_nice_path(mut out, w.p, w.f, std.text.from_utf8_lossy(part))
+            if linked { close_link(mut out) }
+            out.push_byte(NEWLINE_BYTE)
+        } else {
+            // A folder with nothing but one folder in it shares its line.
+            let tail: Leaf = leaves[to - 1]
+            let stop: u64 = end - head.from
+            while part != b"." {
+                let next: u64 = w.part_end(head, head.from + stop + 1)
+                let other: u64 = w.part_end(tail, tail.from + stop + 1)
+                if next == head.to || other == tail.to || w.found[head.from + stop + 1..next] != w.found[tail.from + stop + 1..other] { break }
+                stop = next - head.from
+            }
+            if colored { out.push_str(FOLDER) }
+            if w.f.icons { out.push_str("\u{F07B} ") }
+            if stop == 0 { out.push_byte('/') } else { out.push_bytes(w.found[head.from + skip..head.from + stop]) }
+            if colored { out.push_str(RESET) }
+            out.push_byte(NEWLINE_BYTE)
+            let size: u64 = before.len()
+            if !top { before.push_str(if last { "    " } else { "│   " }) }
+            push_branches(mut out, w, leaves[from..to], stop + 1, mut before)
+            before.truncate(size)
+        }
+        from = to
+    }
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, codes: str, n: u64) {
+    out.push_str(codes)
+    out.push_u64(n)
+    if !codes.is_empty() { out.push_str(RESET) }
+}
+
+test "file kinds" {
+    let f = Fancy.new(true, true)
+    assert f.look_of("main.rs").codes == "\u{1B}[1;33m" && f.look_of("MAIN.RS").icon == "\u{E7A8}"
+    // A whole name says more than its ending.
+    assert f.look_of("Cargo.toml").codes == "\u{1B}[1;4;33m" && f.look_of("Cargo.toml").icon == "\u{E6B2}" && f.look_of("Cargo.lock").codes == DIM
+    assert f.look_of("Makefile").codes == "\u{1B}[1;4;33m" && f.look_of("Makefile").icon == "\u{F013}"
+    assert f.look_of(".gitignore").icon == "\u{E702}"
+    assert f.look_of("what").codes == "\u{1B}[1m" && f.look_of("a b.").icon == "\u{F15B}" && f.look_of("").icon == "\u{F15B}"
+}
+
+test "numbers with a name" {
+    assert counted(1, "match") == "1 match" && counted(1234567, "match") == "1,234,567 matches"
+    assert counted(0, "line") == "0 lines" && counted(100, "file") == "100 files"
+}
+
+test "the part of a row that fits" {
+    let row: [u8] = b"0123456789abcdefghijklmnopqrstuvwxyz"
+    let none: Vec<Span> = []
+    assert row_part(row, 0, 36, none, 36) == (0, 36)
+    assert row_part(row, 0, 36, none, 20) == (0, 18)
+    // The match is in it, wherever it is.
+    assert row_part(row, 0, 36, [Span { start: 30, end: 33 }], 20) == (24, 36)
+    assert row_part(row, 0, 36, [Span { start: 3, end: 5 }], 20) == (0, 18)
+    // Wide characters take two cells and are not cut in half.
+    let wide: [u8] = std.bytes.of_str("日本語日本語日本語")
+    let (from, to) = row_part(wide, 0, wide.len(), none, 13)
+    assert from == 0 && to == 15
+}
+
+test "a tree" {
+    let p = Print { fancy: .Some(Fancy.new(false, true)) }
+    let found = std.bytes.Bytes.new()
+    for (path, n) in [("./b/c/two.rs", 10u64), ("./a.txt", 2u64), ("./b/c/One.rs", 1u64), ("./B.txt", 3u64)] {
+        found.push_str(path)
+        found.push_byte(0)
+        found.push_str("$n\n")
+    }
+    assert tree_text(p, found.view_of(), true).to_str()? == "16  .\n 2  ├── a.txt\n11  ├── b/c\n 1  │   ├── One.rs\n10  │   └── two.rs\n 3  └── B.txt\n"
+    let names: Vec<u8> = b"x/y\x00x/z/w\x00".to_vec()
+    assert tree_text(p, names, false).to_str()? == "x\n├── y\n└── z\n    └── w\n"
+    assert tree_text(p, [], false).is_empty()
+}

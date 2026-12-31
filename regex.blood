@@ -914,6 +914,15 @@ pub fn Spans.find_before(mut s: Spans, re: Regex, hay: [u8], from: u64, limit: u
         let hit: u64 = std.bytes.find(hay, from, hay.len(), re.needle)
         return if hit == hay.len() { .None } else { .Some(Span { start: hit, end: hit + re.needle.len() }) }
     }
+    let .Some(end) = s.end_before(re, hay, from, limit) else { return .None }
+    if re.width is .Some(w) { return .Some(Span { start: end - w, end }) }
+    .Some(Span { start: s.start_of(re, hay, from, end), end })
+}
+
+/// Where that match ends, which is quicker to find out. Not for a literal.
+@inline
+@overflow(wrap)
+pub fn Spans.end_before(mut s: Spans, re: Regex, hay: [u8], from: u64, limit: u64) -> Option<u64> {
     let at: u64 = from
     let found: Option<u64> = .None
     s.open = false
@@ -957,9 +966,27 @@ pub fn Spans.find_before(mut s: Spans, re: Regex, hay: [u8], from: u64, limit: u
     }
     s.open = !dead
     if !dead { if entry(mut s.ahead, re, row, END) & ENDS != 0 { found = .Some(hay.len()) } }
-    let .Some(end) = found else { return .None }
-    if re.width is .Some(w) { return .Some(Span { start: end - w, end }) }
-    .Some(Span { start: s.start_of(re, hay, from, end), end })
+    found
+}
+
+/// Whether a match may be empty.
+pub fn Regex.may_be_empty(re: Regex) -> bool {
+    let seen: Vec<bool> = Vec.filled<bool>(re.insts.len(), false)
+    let left: Vec<u32> = [re.start]
+    while !left.is_empty() {
+        let pc: u32 = left.pop() ?? re.start
+        if seen[pc.to_u64()] { continue }
+        seen[pc.to_u64()] = true
+        match re.insts[pc.to_u64()] {
+            .Match => return true,
+            .Split(a, b) => { left.push(a); left.push(b) },
+            .Save(_, to) => left.push(to),
+            .At(_, _, to) => left.push(to),
+            .Char(_, _) => {},
+            .Set(_, _) => {},
+        }
+    }
+    false
 }
 
 /// The leftmost start, not before `from`, of a match that ends at `end`.
