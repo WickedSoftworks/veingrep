@@ -5,6 +5,31 @@ A command-line tool that searches files for lines matching a pattern, written in
 checked against ripgrep, and the fastest times in the searches measured below on an Apple M5 Pro.
 The command is `vg`.
 
+## Install
+
+On macOS or Linux:
+
+```
+curl -fsSL https://raw.githubusercontent.com/WickedSoftworks/veingrep/main/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```
+irm https://raw.githubusercontent.com/WickedSoftworks/veingrep/main/install.ps1 | iex
+```
+
+| System | Works on |
+|---|---|
+| macOS | Apple silicon, macOS 15 or newer |
+| Linux | x86-64 with AVX2, glibc 2.34 or newer (Ubuntu 22.04, Debian 12) |
+| Windows | x86-64 with AVX2 |
+
+There are no builds for Intel Macs, or for Linux and Windows on ARM. The scripts check the download
+against its checksum, need no administrator rights, and put `vg` in `~/.local/bin`
+(`%LOCALAPPDATA%\Programs\vg` on Windows, which is added to your `PATH`). Set `VG_VERSION` or
+`VG_INSTALL_DIR` to choose another version or folder. To uninstall, delete that file.
+
 ## Usage
 
 ```
@@ -48,6 +73,7 @@ These stop with an error instead of giving wrong results.
   from folders above the one being searched.
 - A binary file that you name directly is searched, but only reported as matching.
 - UTF-16 files that start with a byte-order mark are converted, and matches print as UTF-8.
+- On Windows, paths print with `/`, and files are hidden only if their name starts with a dot.
 
 ## Accuracy
 
@@ -156,8 +182,9 @@ version in `package.blood`, which `VERSION` in `main.blood` must match.
 git tag v0.1.0-rc.1 && git push origin v0.1.0-rc.1
 ```
 
-- Each one has a macOS (Apple silicon, macOS 15 or newer) and a Linux (x86-64 with AVX2) build, plus
-  `SHA256SUMS.txt`. Nothing is published unless the tests and `bench/parity.py` pass on both.
+- Each one has a macOS, a Linux and a Windows build, plus `SHA256SUMS.txt`. Nothing is published
+  unless the tests, `bench/parity.py` and the install script pass on all three. Pull requests run the
+  same checks without publishing.
 - After a full release, raise the version before the next push to `main`.
 - Changes to only documents, `bench/` or `patches/` do not publish anything. The "Run workflow"
   button on GitHub's Actions page makes a prerelease at any time.
