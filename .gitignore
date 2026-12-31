@@ -8,3 +8,5 @@
 *.obj
 /veingrep
 /veingrep-bin
+/vg
+/dist/

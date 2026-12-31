@@ -27,7 +27,7 @@ in a temporary copy.
       cp -r <veingrep> /tmp/blood-v0028/apps/veingrep
       cd /tmp/blood-v0028 && git apply <patch>
       blood test std/bytes/ops_tests.blood
-      blood check apps/veingrep && blood build veingrep.main -o /tmp/vg-patched --opt=3 --lto=full
+      blood check apps/veingrep && blood build veingrep.main -o /tmp/vg --opt=3 --lto=full
 
 ## Patches
 

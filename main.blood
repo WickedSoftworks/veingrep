@@ -16,6 +16,7 @@ pub struct Options {
     pub syntax: Syntax = Syntax {},
     pub invert: bool = false,
     pub help: bool = false,
+    pub version: bool = false,
 }
 
 pub struct UsageError { pub message: str }
@@ -27,7 +28,10 @@ pub struct Matcher {
     pub invert: bool,
 }
 
-const USAGE: str = "usage: veingrep [-FivwlcnE] [-e] PATTERN [PATH...]\n       veingrep --files [PATH...]\n\n  -F, --fixed-strings       PATTERN is plain text, not a regex\n  -i, --ignore-case         ignore upper and lower case\n  -v, --invert-match        select lines that do not match\n  -w, --word-regexp         match whole words only\n  -l, --files-with-matches  print only the names of matching files\n  -c, --count               print the number of matching lines per file\n  -e, --regexp PATTERN      use PATTERN even if it starts with '-'\n      --files               list the files that would be searched\n\nWithout PATH, reads standard input (--files lists the current directory).\n-n and -E are accepted; both are always on.\n"
+/// The release build replaces this with the full version, such as
+/// "0.1.0-rc.1" (.github/build.sh). Keep it the same as package.blood.
+const VERSION: str = "0.1.0"
+const USAGE: str = "usage: vg [-FivwlcnE] [-e] PATTERN [PATH...]\n       vg --files [PATH...]\n\n  -F, --fixed-strings       PATTERN is plain text, not a regex\n  -i, --ignore-case         ignore upper and lower case\n  -v, --invert-match        select lines that do not match\n  -w, --word-regexp         match whole words only\n  -l, --files-with-matches  print only the names of matching files\n  -c, --count               print the number of matching lines per file\n  -e, --regexp PATTERN      use PATTERN even if it starts with '-'\n      --files               list the files that would be searched\n  -V, --version             print the version\n\nWithout PATH, reads standard input (--files lists the current directory).\n-n and -E are accepted; both are always on.\n"
 
 /// Files at least this large are mapped and searched in parallel.
 const BIG_FILE: u64 = 8388608
@@ -69,6 +73,7 @@ pub fn parse_args(argv: [str]) -> Options fails { UsageError } {
                 else if a == "--extended-regexp" { 'E' }
                 else if a == "--files" { '0' }
                 else if a == "--help" { 'h' }
+                else if a == "--version" { 'V' }
                 else { fail UsageError { message: "unknown option $a" } }
             set_flag(mut opts, c)
             continue
@@ -93,6 +98,7 @@ priv fn set_flag(mut opts: Options, c: u8) -> bool {
     else if c == 'c' { opts.mode = .Count }
     else if c == '0' { opts.mode = .ListFiles }
     else if c == 'h' { opts.help = true }
+    else if c == 'V' { opts.version = true }
     else if c != 'n' && c != 'E' { return false }
     true
 }
@@ -554,7 +560,7 @@ priv fn run(opts: Options, m: Matcher) -> u8 needs { std.sys.Fs, std.sys.FsSys, 
             if hit is .Some(h) { if h { found = true } } else { errors.push(path.clone()) }
         }
     }
-    for e in errors { std.sys.Stdio.eprintln("veingrep: cannot read $e") }
+    for e in errors { std.sys.Stdio.eprintln("vg: cannot read $e") }
     if !errors.is_empty() { 2 } else if found { 0 } else { 1 }
 }
 
@@ -563,13 +569,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdi
         try {
             let opts: Options = parse_args(std.os.args())?
             if opts.help { std.sys.Stdio.write_out(std.bytes.of_str(USAGE))?; return 0 }
+            if opts.version { std.sys.Stdio.write_out(std.bytes.of_str("vg $VERSION\n"))?; return 0 }
             if opts.pattern.is_none() && opts.mode != .ListFiles { fail UsageError { message: "a PATTERN is required" } }
             let re: Regex = compile(opts.pattern ?? "", opts.syntax)?
             run(opts, Matcher { re, mode: opts.mode, invert: opts.invert })?
         } catch {
-            UsageError { message } => { std.sys.Stdio.eprintln("veingrep: $message (see --help)"); 2 },
-            RegexError.BadPattern => { std.sys.Stdio.eprintln("veingrep: invalid or unsupported pattern"); 2 },
-            RegexError.TooBig => { std.sys.Stdio.eprintln("veingrep: pattern is too large"); 2 },
+            UsageError { message } => { std.sys.Stdio.eprintln("vg: $message (see --help)"); 2 },
+            RegexError.BadPattern => { std.sys.Stdio.eprintln("vg: invalid or unsupported pattern"); 2 },
+            RegexError.TooBig => { std.sys.Stdio.eprintln("vg: pattern is too large"); 2 },
             std.sys.IoError { .. } => 2,
         }
     }
@@ -635,6 +642,7 @@ test "arguments" {
     assert parse_args(["--files", "/tree"])?.paths == ["/tree"]
     assert parse_args(["-e", "-x", "a"])?.pattern == .Some("-x")
     assert parse_args(["--", "-x"])?.pattern == .Some("-x")
+    assert parse_args(["-V"])?.version && parse_args(["--version"])?.version
     for bad in ["-q", "--nope", "-e"] {
         let r = try { parse_args([bad.clone()])? }
         assert r.is_err()
