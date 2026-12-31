@@ -1,0 +1,824 @@
+namespace veingrep
+
+// Patterns: from text to a tree. The syntax is that of Rust's `regex`
+// crate, which ripgrep uses. Every set of characters ends up as a plain
+// list of ranges, so the engine in `regex.blood` knows nothing about case,
+// Unicode classes or set operations.
+
+/// A pattern that cannot be used, and why.
+pub struct BadPattern { pub why: str }
+
+/// Inclusive range of Unicode scalars.
+@derive(Copy, Eq)
+pub struct Range {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+/// Zero-width conditions.
+@derive(Copy, Eq)
+pub enum Look {
+    LineStart,
+    LineEnd,
+    /// The same, where `\r\n` and a lone `\r` also end a line.
+    CrlfStart,
+    CrlfEnd,
+    TextStart,
+    TextEnd,
+    Boundary,
+    NotBoundary,
+    /// A word starts or ends here.
+    WordStart,
+    WordEnd,
+    /// No word character before, or after. `-w` needs these.
+    HalfStart,
+    HalfEnd,
+}
+
+/// Parsed pattern. Sets are sorted and their ranges do not touch.
+pub enum Node {
+    Char(u32),
+    Set(Vec<Range>),
+    /// A set of single bytes that need not be valid UTF-8 (`(?-u)`).
+    Bytes(Vec<Range>),
+    /// The flag says that only ASCII letters count as word characters.
+    At(Look, bool),
+    Concat(Vec<Node>),
+    Alt(Vec<Node>),
+    /// Body, least, most, and whether to prefer fewer.
+    Repeat(Node, u64, Option<u64>, bool),
+    Group(Node, u32),
+}
+
+@derive(Copy)
+pub struct Syntax {
+    pub fixed: bool = false,
+    pub ignore_case: bool = false,
+    /// Ignore case when the pattern has no upper-case letter.
+    pub smart_case: bool = false,
+    pub word: bool = false,
+    /// The whole line has to match.
+    pub line: bool = false,
+    pub unicode: bool = true,
+    /// Matches may span lines.
+    pub multiline: bool = false,
+    pub dotall: bool = false,
+    pub crlf: bool = false,
+    /// Lines end with a NUL byte.
+    pub null_data: bool = false,
+    /// Keep track of groups, for replacements.
+    pub captures: bool = false,
+    pub dialect: Dialect = .Rust,
+    /// How large a compiled pattern and its table of states may get.
+    pub max_insts: u64 = 1000000,
+    pub max_states: u64 = 4096,
+}
+
+@derive(Copy, Eq)
+pub enum Dialect {
+    Rust,
+    /// Only what means the same in PCRE2. Anything else is an error.
+    Pcre,
+    /// Like `Pcre`, but look-around, backreferences and so on are allowed
+    /// and count as matching: every line PCRE2 matches, this matches too.
+    Loose,
+}
+
+const MAX_DEPTH: u64 = 250
+const MAX_REPEAT: u64 = 1000000
+const TOP: u32 = 0x10FFFF
+/// Stands for the end of input.
+const END: u32 = 0x110000
+
+@derive(Copy)
+priv struct Flags {
+    icase: bool,
+    multi: bool,
+    dotall: bool,
+    swap: bool,
+    unicode: bool,
+    verbose: bool,
+    crlf: bool,
+}
+
+pub struct Parser {
+    chars: Vec<u32>,
+    at: u64,
+    depth: u64,
+    flags: Flags,
+    dialect: Dialect,
+    groups: u32,
+    names: Vec<(str, u32)>,
+    folds: Vec<regex.ucd.Fold>,
+    /// For smart case: whether the pattern names a letter or digit at all,
+    /// and whether one is upper-case.
+    literal: bool,
+    upper: bool,
+}
+
+pub fn Parser.new(pattern: str, s: Syntax, icase: bool) -> Parser {
+    Parser {
+        chars: scalars(pattern), at: 0, depth: 0, dialect: s.dialect, groups: 0, names: [], folds: [], literal: false, upper: false,
+        flags: Flags { icase, multi: true, dotall: s.multiline && s.dotall, swap: false, unicode: s.unicode, verbose: false, crlf: s.crlf },
+    }
+}
+
+/// Go on with another pattern; the groups are numbered on.
+pub fn Parser.restart(mut p: Parser, pattern: str, s: Syntax, icase: bool) {
+    let fresh: Parser = Parser.new(pattern, s, icase)
+    p.chars = fresh.chars.clone()
+    p.flags = fresh.flags
+    p.at = 0
+}
+
+priv fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let v: u32 = c
+        out.push(v)
+    }
+    out
+}
+
+/// The tree for the whole pattern, taken as plain text if `fixed`.
+pub fn Parser.parse(mut p: Parser, fixed: bool) -> Node fails { BadPattern } {
+    if fixed {
+        let out: Vec<Node> = []
+        for i in 0..p.chars.len() { out.push(p.literal_node(p.chars[i])) }
+        return .Concat(out)
+    }
+    let node: Node = parse_alt(mut p)?
+    if p.at != p.chars.len() { fail BadPattern { why: "unopened group" } }
+    node
+}
+
+priv fn peek(p: Parser) -> u32 { if p.at < p.chars.len() { p.chars[p.at] } else { END } }
+
+priv fn peek_at(p: Parser, ahead: u64) -> u32 { if p.at + ahead < p.chars.len() { p.chars[p.at + ahead] } else { END } }
+
+priv fn eat(mut p: Parser, c: u32) -> bool {
+    if peek(p) != c { return false }
+    p.at += 1
+    true
+}
+
+/// Under `(?x)`, skip white space and comments.
+priv fn skip_space(mut p: Parser) {
+    if !p.flags.verbose { return }
+    while true {
+        let c: u32 = peek(p)
+        if c == '#' {
+            while peek(p) != END && peek(p) != '\n' { p.at += 1 }
+        } else if (c >= 9 && c <= 13) || c == ' ' || c == 0x85 || c == 0x200E || c == 0x200F || c == 0x2028 || c == 0x2029 { p.at += 1 } else { return }
+    }
+}
+
+/// alt := concat ('|' concat)*. Flags set inside last until its end.
+priv fn parse_alt(mut p: Parser) -> Node fails { BadPattern } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail BadPattern { why: "the pattern is nested too deeply" } }
+    let outer: Flags = p.flags
+    let branches: Vec<Node> = []
+    branches.push(parse_concat(mut p)?)
+    while eat(mut p, '|') { branches.push(parse_concat(mut p)?) }
+    p.depth -= 1
+    p.flags = outer
+    if branches.len() == 1 { branches[0].clone() } else { .Alt(branches) }
+}
+
+/// concat := repeat*, up to '|', ')' or the end
+priv fn parse_concat(mut p: Parser) -> Node fails { BadPattern } {
+    let items: Vec<Node> = []
+    while true {
+        skip_space(mut p)
+        let c: u32 = peek(p)
+        if c == END || c == '|' || c == ')' { break }
+        if parse_flags(mut p)? { continue }
+        items.push(parse_repeat(mut p)?)
+    }
+    .Concat(items)
+}
+
+/// `(?flags)` changes the flags for the rest of the group. Anything else
+/// is left alone.
+priv fn parse_flags(mut p: Parser) -> bool fails { BadPattern } {
+    if peek(p) != '(' || peek_at(p, 1) != '?' { return false }
+    let n: u64 = 2
+    while is_letter(peek_at(p, n)) || peek_at(p, n) == '-' { n += 1 }
+    if peek_at(p, n) != ')' || n == 2 { return false }
+    p.at += 2
+    read_flags(mut p)?
+    p.at += 1
+    skip_space(mut p)
+    let c: u32 = peek(p)
+    if c == '*' || c == '+' || c == '?' || c == '{' { fail missing() }
+    true
+}
+
+priv fn missing() -> BadPattern { BadPattern { why: "repetition operator missing expression" } }
+
+priv fn is_letter(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn read_flags(mut p: Parser) fails { BadPattern } {
+    let on: bool = true
+    while is_letter(peek(p)) || peek(p) == '-' {
+        let c: u32 = peek(p)
+        p.at += 1
+        if c == '-' {
+            if !on { fail BadPattern { why: "flag negation operator repeated" } }
+            on = false
+        }
+        else if c == 'i' { p.flags.icase = on }
+        else if c == 'm' && p.dialect == .Rust { p.flags.multi = on }
+        else if c == 's' { p.flags.dotall = on }
+        else if c == 'U' && p.dialect == .Rust { p.flags.swap = on }
+        else if c == 'u' && p.dialect == .Rust { p.flags.unicode = on }
+        else if c == 'x' && p.dialect == .Rust { p.flags.verbose = on }
+        else if c == 'R' && p.dialect == .Rust { p.flags.crlf = on }
+        else { fail BadPattern { why: "unrecognized flag" } }
+    }
+}
+
+/// repeat := atom ('*' | '+' | '?' | '{n}' | '{n,}' | '{n,m}')*, each
+/// followed by '?' to prefer the shorter match.
+priv fn parse_repeat(mut p: Parser) -> Node fails { BadPattern } {
+    let node: Node = parse_atom(mut p)?
+    while true {
+        skip_space(mut p)
+        let least: u64 = 0
+        let most: Option<u64> = .None
+        if eat(mut p, '*') {}
+        else if eat(mut p, '+') { least = 1 }
+        else if eat(mut p, '?') { most = .Some(1) }
+        else if eat(mut p, '{') {
+            skip_space(mut p)
+            least = parse_number(mut p)?
+            most = .Some(least)
+            skip_space(mut p)
+            if eat(mut p, ',') {
+                skip_space(mut p)
+                most = if peek(p) == '}' { .None } else { .Some(parse_number(mut p)?) }
+                skip_space(mut p)
+            }
+            if !eat(mut p, '}') { fail BadPattern { why: "unclosed counted repetition" } }
+            if most is .Some(m) { if m < least { fail BadPattern { why: "invalid repetition count range, the start must be <= the end" } } }
+        } else { break }
+        let lazy: bool = eat(mut p, '?')
+        if p.dialect == .Pcre && peek(p) == '+' { fail BadPattern { why: "possessive repetition" } }
+        node = .Repeat(node, least, most, lazy != p.flags.swap)
+    }
+    node
+}
+
+priv fn parse_number(mut p: Parser) -> u64 fails { BadPattern } {
+    let from: u64 = p.at
+    let n: u64 = 0
+    while peek(p) >= '0' && peek(p) <= '9' {
+        n = n * 10 + (peek(p) - '0').to_u64()
+        if n > MAX_REPEAT { fail BadPattern { why: "the pattern is too large" } }
+        p.at += 1
+    }
+    if p.at == from { fail BadPattern { why: "repetition quantifier expects a valid decimal" } }
+    n
+}
+
+priv fn parse_atom(mut p: Parser) -> Node fails { BadPattern } {
+    let c: u32 = peek(p)
+    p.at += 1
+    if c == '(' { return parse_group(mut p)? }
+    if c == '[' {
+        let set: Vec<Range> = parse_set(mut p)?
+        return p.set_node(set)
+    }
+    if c == '.' {
+        let gaps: Vec<Range> = if p.flags.dotall { [] } else if p.flags.crlf { [one(10), one(13)] } else { [one(10)] }
+        return p.set_node(negate(gaps, p.top()))
+    }
+    if c == '^' { return .At(if !p.flags.multi { .TextStart } else if p.flags.crlf { .CrlfStart } else { .LineStart }, false) }
+    if c == '$' { return .At(if !p.flags.multi { .TextEnd } else if p.flags.crlf { .CrlfEnd } else { .LineEnd }, false) }
+    if c == '*' || c == '+' || c == '?' || c == '{' { fail missing() }
+    if c != '\\' { return p.literal_node(c) }
+    parse_escape_atom(mut p)?
+}
+
+priv fn parse_group(mut p: Parser) -> Node fails { BadPattern } {
+    let outer: Flags = p.flags
+    let index: Option<u32> = .None
+    let skip: bool = false
+    if eat(mut p, '?') {
+        let c: u32 = peek(p)
+        let named: bool = c == '<' && peek_at(p, 1) != '=' && peek_at(p, 1) != '!'
+        if c == 'P' && peek_at(p, 1) == '<' { p.at += 1; named = true }
+        if named {
+            p.at += 1
+            p.groups += 1
+            index = .Some(p.groups)
+            let name: str = group_name(mut p)?
+            for n in p.names { if n.0 == name { fail BadPattern { why: "duplicate capture group name" } } }
+            p.names.push((name, p.groups))
+        } else if c == '=' || c == '!' || c == '<' {
+            if p.dialect != .Loose { fail BadPattern { why: "look-around, including look-ahead and look-behind, is not supported (try -P)" } }
+            p.at += if c == '<' { 2 } else { 1 }
+            skip = true
+        } else if c == '>' && p.dialect == .Loose {
+            p.at += 1
+        } else {
+            read_flags(mut p)?
+            if !eat(mut p, ':') { fail BadPattern { why: "unrecognized flag" } }
+        }
+    } else {
+        p.groups += 1
+        index = .Some(p.groups)
+    }
+    let inner: Node = parse_alt(mut p)?
+    if !eat(mut p, ')') { fail BadPattern { why: "unclosed group" } }
+    p.flags = outer
+    if skip { return .Concat([]) }
+    if index is .Some(i) { .Group(inner, i) } else { inner }
+}
+
+priv fn group_name(mut p: Parser) -> str fails { BadPattern } {
+    let name = std.bytes.Bytes.new()
+    while peek(p) != '>' {
+        let c: u32 = peek(p)
+        let digit: bool = c >= '0' && c <= '9'
+        if c == END || !(is_letter(c) || c == '_' || c > 127 || ((digit || c == '.' || c == '[' || c == ']') && !name.is_empty())) {
+            fail BadPattern { why: "invalid capture group name" }
+        }
+        let _ = name.push_scalar(c)
+        p.at += 1
+    }
+    if name.is_empty() { fail BadPattern { why: "empty capture group name" } }
+    p.at += 1
+    name.to_str() ?? ""
+}
+
+/// An escape outside a set, with the backslash already consumed.
+priv fn parse_escape_atom(mut p: Parser) -> Node fails { BadPattern } {
+    let c: u32 = peek(p)
+    let ascii: bool = !p.flags.unicode
+    let look: Option<Look> = .None
+    if c == 'b' {
+        look = .Some(.Boundary)
+        if p.dialect == .Rust && peek_at(p, 1) == '{' {
+            for (name, l) in [("{start}", Look.WordStart), ("{end}", Look.WordEnd), ("{start-half}", Look.HalfStart), ("{end-half}", Look.HalfEnd)] {
+                if starts_with(p, 1, name) { p.at += name.len(); look = .Some(l) }
+            }
+        }
+    }
+    else if c == 'B' { look = .Some(.NotBoundary) }
+    else if p.dialect == .Rust {
+        if c == 'A' { look = .Some(.TextStart) }
+        else if c == 'z' { look = .Some(.TextEnd) }
+        else if c == '<' { look = .Some(.WordStart) }
+        else if c == '>' { look = .Some(.WordEnd) }
+    }
+    if look is .Some(l) {
+        p.at += 1
+        // PCRE2 has its own idea of a word character.
+        return if p.dialect == .Loose { .Concat([]) } else { .At(l, ascii) }
+    }
+    if p.dialect == .Loose {
+        // `\K`, and backreferences: `\1`, `\g{..}`, `\k<..>`.
+        if c == 'K' { p.at += 1; return .Concat([]) }
+        if (c >= '1' && c <= '9') || c == 'g' || c == 'k' {
+            p.at += 1
+            if c == 'g' || c == 'k' {
+                let open: u32 = peek(p)
+                let close: u32 = if open == '{' { '}' } else if open == '<' { '>' } else if open == '\'' { '\'' } else { fail BadPattern { why: "backreference" } }
+                p.at += 1
+                while peek(p) != close { if peek(p) == END { fail BadPattern { why: "backreference" } }; p.at += 1 }
+                p.at += 1
+            } else { while peek(p) >= '0' && peek(p) <= '9' { p.at += 1 } }
+            return .Repeat(.Set([Range { lo: 0, hi: TOP }]), 0, .None, false)
+        }
+    }
+    if parse_class(mut p)? is .Some(set) { return p.set_node(set.clone()) }
+    let hex: bool = c == 'x'
+    let v: u32 = parse_escape(mut p)?
+    if hex && !p.flags.unicode && v >= 128 && v < 256 { return .Bytes([one(v)]) }
+    p.literal_node(v)
+}
+
+priv fn starts_with(p: Parser, ahead: u64, text: str) -> bool {
+    for i in 0..text.len() { if peek_at(p, ahead + i) != text.byte(i).to_u32() { return false } }
+    true
+}
+
+/// `\d`, `\w`, `\s`, `\p{..}` and their opposites, with the backslash
+/// already consumed. `.None` if this is some other escape.
+priv fn parse_class(mut p: Parser) -> Option<Vec<Range>> fails { BadPattern } {
+    let c: u32 = peek(p)
+    let low: u32 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    let set: Vec<Range> = []
+    let negated: bool = c != low
+    if low == 'd' { set = if p.flags.unicode { of_table(regex.ucd.digit_ranges()) } else { [Range { lo: '0', hi: '9' }] } }
+    else if low == 's' {
+        set = if p.flags.unicode { of_table(regex.ucd.space_ranges()) } else { [Range { lo: 9, hi: 13 }, one(' ')] }
+        // U+180E is white space for PCRE2.
+        if p.flags.unicode && p.dialect != .Rust { set.push(one(0x180E)); normalize(mut set) }
+    }
+    else if low == 'w' { set = if p.flags.unicode { word_ranges(p.dialect) } else { ascii_word() } }
+    else if low == 'p' {
+        if !p.flags.unicode { fail BadPattern { why: "Unicode not allowed here" } }
+        p.at += 1
+        let (found, flipped) = parse_property(mut p)?
+        if flipped { negated = !negated }
+        return .Some(if negated { negate(found, TOP) } else { found.clone() })
+    }
+    else { return .None }
+    p.at += 1
+    .Some(if negated { negate(set, p.top()) } else { set })
+}
+
+priv fn ascii_word() -> Vec<Range> { [Range { lo: '0', hi: '9' }, Range { lo: 'A', hi: 'Z' }, one('_'), Range { lo: 'a', hi: 'z' }] }
+
+/// What `\w` and `\b` count as part of a word.
+pub fn word_ranges(dialect: Dialect) -> Vec<Range> {
+    if dialect == .Rust { return of_table(regex.ucd.word_ranges()) }
+    let out: Vec<Range> = [one('_')]
+    for name in ["L", "N", "Mn", "Pc"] { for r in of_table(regex.ucd.general_ranges(name)) { out.push(r) } }
+    normalize(mut out)
+    out
+}
+
+/// The name after `\p`, and whether it was written `name!=value`.
+priv fn parse_property(mut p: Parser) -> (Vec<Range>, bool) fails { BadPattern } {
+    let name: str = ""
+    let flipped: bool = false
+    if eat(mut p, '{') {
+        while peek(p) != '}' {
+            let c: u32 = peek(p)
+            if c == END { fail BadPattern { why: "Unicode property not found" } }
+            p.at += 1
+            if c == '!' && peek(p) == '=' { flipped = true; continue }
+            if c < 128 { name.push_byte(c.to_u8()) } else { fail BadPattern { why: "Unicode property not found" } }
+        }
+        p.at += 1
+    } else {
+        let c: u32 = peek(p)
+        if c >= 128 { fail BadPattern { why: "Unicode property not found" } }
+        name.push_byte(c.to_u8())
+        p.at += 1
+    }
+    match std.text.ascii_lower_str(name) {
+        "any" => return ([Range { lo: 0, hi: TOP }], flipped),
+        "ascii" => return ([Range { lo: 0, hi: 127 }], flipped),
+        "assigned" => return (negate(of_table(regex.ucd.general_ranges("Cn")), TOP), flipped),
+        _ => {},
+    }
+    if name.starts_with("^") { fail BadPattern { why: "Unicode property not found" } }
+    let mask: u64 = regex.ucd.gc_mask_fold(name)
+    if mask == 0 { mask = regex.ucd.gc_mask_long(name) }
+    if mask != 0 {
+        let unassigned: u64 = 1u64 << 29
+        let table: buf<u64> = regex.ucd.decode_gc()
+        let out: Vec<Range> = of_table(regex.ucd.general_ranges_from(table.view_of(), mask))
+        if mask & unassigned != 0 { for r in of_table(regex.ucd.general_ranges("Cn")) { out.push(r) } }
+        normalize(mut out)
+        return (out, flipped)
+    }
+    if regex.ucd.lookup_age_chars(name) is .Some(t) { return (of_table(t), flipped) }
+    if regex.ucd.lookup_prefixed_script_ext_chars(name) is .Some(t) { return (of_table(t), flipped) }
+    if regex.ucd.lookup_script_chars(name) is .Some(t) { return (of_table(t), flipped) }
+    fail BadPattern { why: "Unicode property not found" }
+}
+
+/// A single-character escape, with the backslash already consumed.
+/// Unknown letters and digits are errors rather than guesses.
+priv fn parse_escape(mut p: Parser) -> u32 fails { BadPattern } {
+    let c: u32 = peek(p)
+    if c == END { fail BadPattern { why: "incomplete escape sequence, reached end of pattern prematurely" } }
+    p.at += 1
+    if c == 'n' { return 10 }
+    if c == 't' { return 9 }
+    if c == 'r' { return 13 }
+    if c == 'f' { return 12 }
+    if c == 'a' { return 7 }
+    if c == 'v' && p.dialect == .Rust { return 11 }
+    if c == 'x' || ((c == 'u' || c == 'U') && p.dialect == .Rust) {
+        let braced: bool = eat(mut p, '{')
+        let want: u64 = if braced { 8 } else if c == 'x' { 2 } else if c == 'u' { 4 } else { 8 }
+        let v: u64 = 0
+        let n: u64 = 0
+        while n < want {
+            let d: u32 = hex_value(peek(p))
+            if d > 15 { break }
+            v = v * 16 + d.to_u64()
+            p.at += 1
+            n += 1
+        }
+        if n == 0 || (!braced && n != want) || (braced && !eat(mut p, '}')) { fail BadPattern { why: "invalid hexadecimal digit" } }
+        if v > TOP.to_u64() || (v >= 0xD800 && v <= 0xDFFF) { fail BadPattern { why: "hexadecimal literal is not a Unicode scalar value" } }
+        return v.to_u32()
+    }
+    if c >= '0' && c <= '9' { fail BadPattern { why: "backreferences are not supported (try -P)" } }
+    if c >= 128 || is_letter(c) || ((c == '<' || c == '>') && p.dialect != .Rust) { fail BadPattern { why: "unrecognized escape sequence" } }
+    c
+}
+
+priv fn hex_value(c: u32) -> u32 {
+    if c >= '0' && c <= '9' { c - '0' }
+    else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+    else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+    else { 99 }
+}
+
+// ---- sets ------------------------------------------------------------
+
+/// How the part of a set being read combines with what came before.
+@derive(Copy, Eq)
+priv enum SetOp { First, And, Minus, Either }
+
+/// '[' '^'? items ']', with the '[' already consumed. Items are joined
+/// until one of `&&`, `--` or `~~`, which apply from left to right.
+priv fn parse_set(mut p: Parser) -> Vec<Range> fails { BadPattern } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail BadPattern { why: "the pattern is nested too deeply" } }
+    skip_space(mut p)
+    let negated: bool = eat(mut p, '^')
+    let total: Vec<Range> = []
+    let op: SetOp = .First
+    let now: Vec<Range> = []
+    skip_space(mut p)
+    // Up front, `]` and `-` are ordinary characters.
+    if eat(mut p, ']') { now.push(one(']')) } else { while eat(mut p, '-') { now.push(one('-')) } }
+    while true {
+        skip_space(mut p)
+        let c: u32 = peek(p)
+        if c == END { fail BadPattern { why: "unclosed character class" } }
+        if c == ']' { p.at += 1; break }
+        if (c == '&' || c == '-' || c == '~') && peek_at(p, 1) == c {
+            if p.dialect != .Rust { fail BadPattern { why: "set operation" } }
+            p.fold(mut now)
+            total = combine(total, op, now)
+            op = if c == '&' { .And } else if c == '-' { .Minus } else { .Either }
+            now.clear()
+            p.at += 2
+            continue
+        }
+        if c == '[' {
+            if p.dialect != .Rust { fail BadPattern { why: "nested set" } }
+            p.at += 1
+            let inner: Vec<Range> = if parse_posix(mut p) is .Some(named) { named.clone() } else { parse_set(mut p)? }
+            for r in inner { now.push(r) }
+            continue
+        }
+        if c == '\\' {
+            p.at += 1
+            if parse_class(mut p)? is .Some(set) {
+                for r in set { now.push(r) }
+                if peek(p) == '-' && peek_at(p, 1) != ']' && peek_at(p, 1) != '-' { fail BadPattern { why: "invalid range boundary, must be a literal" } }
+                continue
+            }
+            p.at -= 1
+        }
+        let lo: u32 = set_char(mut p)?
+        let hi: u32 = lo
+        skip_space(mut p)
+        if peek(p) == '-' && peek_at(p, 1) != ']' && peek_at(p, 1) != '-' {
+            p.at += 1
+            skip_space(mut p)
+            hi = set_char(mut p)?
+            if hi < lo { fail BadPattern { why: "invalid character class range, the start must be <= the end" } }
+        }
+        now.push(Range { lo, hi })
+    }
+    p.depth -= 1
+    p.fold(mut now)
+    total = combine(total, op, now)
+    if negated { negate(total, p.top()) } else { total }
+}
+
+priv fn set_char(mut p: Parser) -> u32 fails { BadPattern } {
+    let c: u32 = peek(p)
+    if c == END { fail BadPattern { why: "unclosed character class" } }
+    p.at += 1
+    if c == '\\' { c = parse_escape(mut p)? }
+    p.note(c)
+    if !p.flags.unicode && c > 255 { fail BadPattern { why: "Unicode not allowed here" } }
+    c
+}
+
+/// `[:name:]` or `[:^name:]`, with the first '[' already consumed.
+priv fn parse_posix(mut p: Parser) -> Option<Vec<Range>> {
+    if peek(p) != ':' { return .None }
+    let at: u64 = 1
+    let negated: bool = peek_at(p, at) == '^'
+    if negated { at += 1 }
+    for name in ["alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "word", "xdigit"] {
+        if !starts_with(p, at, name) || !starts_with(p, at + name.len(), ":]") { continue }
+        p.at += at + name.len() + 2
+        let set: Vec<Range> = match name {
+            "alnum" => [Range { lo: '0', hi: '9' }, Range { lo: 'A', hi: 'Z' }, Range { lo: 'a', hi: 'z' }],
+            "alpha" => [Range { lo: 'A', hi: 'Z' }, Range { lo: 'a', hi: 'z' }],
+            "ascii" => [Range { lo: 0, hi: 127 }],
+            "blank" => [one(9), one(' ')],
+            "cntrl" => [Range { lo: 0, hi: 31 }, one(127)],
+            "digit" => [Range { lo: '0', hi: '9' }],
+            "graph" => [Range { lo: '!', hi: '~' }],
+            "lower" => [Range { lo: 'a', hi: 'z' }],
+            "print" => [Range { lo: ' ', hi: '~' }],
+            "punct" => [Range { lo: '!', hi: '/' }, Range { lo: ':', hi: '@' }, Range { lo: '[', hi: '`' }, Range { lo: '{', hi: '~' }],
+            "space" => [Range { lo: 9, hi: 13 }, one(' ')],
+            "upper" => [Range { lo: 'A', hi: 'Z' }],
+            "word" => ascii_word(),
+            _ => [Range { lo: '0', hi: '9' }, Range { lo: 'A', hi: 'F' }, Range { lo: 'a', hi: 'f' }],
+        }
+        return .Some(if negated { negate(set, p.top()) } else { set })
+    }
+    .None
+}
+
+priv fn one(c: u32) -> Range { Range { lo: c, hi: c } }
+
+priv fn Parser.top(p: Parser) -> u32 { if p.flags.unicode { TOP } else { 255 } }
+
+priv fn of_table(t: buf<regex.Chars>) -> Vec<Range> {
+    let out: Vec<Range> = Vec.with_capacity<Range>(t.len())
+    for r in t.view_of() { if r.hi > r.lo { out.push(Range { lo: r.lo.to_u32(), hi: (r.hi - 1).to_u32() }) } }
+    out
+}
+
+/// Sort, and join ranges that overlap or touch.
+pub fn normalize(mut set: Vec<Range>) {
+    let sorted: bool = true
+    for i in 1..std.num.max(set.len(), 1) { if set[i].lo <= set[i - 1].hi || set[i].lo - set[i - 1].hi < 2 { sorted = false } }
+    if sorted { return }
+    set.sort_by { (a: Range, b: Range) -> std.Ordering => a.lo.cmp(b.lo) }
+    let out: Vec<Range> = []
+    for r in set {
+        let n: u64 = out.len()
+        if n > 0 && r.lo <= out[n - 1].hi + 1 {
+            if r.hi > out[n - 1].hi { out[n - 1].hi = r.hi }
+        } else { out.push(r) }
+    }
+    set = out
+}
+
+pub fn negate(set: [Range], top: u32) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let from: u32 = 0
+    for r in set {
+        if r.lo > top { break }
+        if r.lo > from { out.push(Range { lo: from, hi: r.lo - 1 }) }
+        from = r.hi + 1
+    }
+    if from <= top { out.push(Range { lo: from, hi: top }) }
+    out
+}
+
+priv fn intersect(a: [Range], b: [Range]) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len() && k < b.len() {
+        let lo: u32 = std.num.max(a[i].lo, b[k].lo)
+        let hi: u32 = std.num.min(a[i].hi, b[k].hi)
+        if lo <= hi { out.push(Range { lo, hi }) }
+        if a[i].hi < b[k].hi { i += 1 } else { k += 1 }
+    }
+    out
+}
+
+priv fn combine(a: Vec<Range>, op: SetOp, b: Vec<Range>) -> Vec<Range> {
+    match op {
+        .First => b.clone(),
+        .And => intersect(a, b),
+        .Minus => intersect(a, negate(b, TOP)),
+        .Either => {
+            let out: Vec<Range> = intersect(a, negate(b, TOP))
+            for r in intersect(b, negate(a, TOP)) { out.push(r) }
+            normalize(mut out)
+            out
+        },
+    }
+}
+
+pub fn has(set: [Range], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = set.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if set[mid].hi < c { lo = mid + 1 } else { hi = mid }
+    }
+    lo < set.len() && set[lo].lo <= c
+}
+
+// ---- upper and lower case --------------------------------------------
+
+/// Remember what smart case has to know about a character in the pattern.
+priv fn Parser.note(mut p: Parser, c: u32) {
+    p.literal = true
+    if c < 128 { if c >= 'A' && c <= 'Z' { p.upper = true } }
+    else if regex.ucd.in_script("Uppercase", c) { p.upper = true }
+}
+
+/// Sort `set`, and under `-i` add every other case of its characters.
+priv fn Parser.fold(mut p: Parser, mut set: Vec<Range>) {
+    normalize(mut set)
+    if !p.flags.icase || set.is_empty() { return }
+    if !p.flags.unicode {
+        for r in set.clone() {
+            for c in r.lo..std.num.min(r.hi, 127) + 1 { if is_letter(c) { set.push(one(c ^ 32)) } }
+        }
+        normalize(mut set)
+        return
+    }
+    if p.folds.is_empty() {
+        let table: buf<regex.ucd.Fold> = regex.ucd.simple_folds()
+        for f in table.view_of() { p.folds.push(f) }
+    }
+    // Letters can have three cases (`k`, `K` and the Kelvin sign), all of
+    // which fold to one: add that one first, then all that lead to it.
+    for round in 0..2 {
+        let more: Vec<Range> = []
+        for f in p.folds {
+            let from: u64 = if round == 0 { f.plain } else { f.folded }
+            let to: u64 = if round == 0 { f.folded } else { f.plain }
+            if has(set, from.to_u32()) { more.push(one(to.to_u32())) }
+        }
+        for r in more { set.push(r) }
+        normalize(mut set)
+    }
+}
+
+priv fn Parser.literal_node(mut p: Parser, c: u32) -> Node {
+    p.note(c)
+    if !p.flags.icase { return .Char(c) }
+    // Most letters have just two cases.
+    if c < 128 && c != 'k' && c != 'K' && c != 's' && c != 'S' {
+        return if is_letter(c) { .Set([one(c & 95), one(c | 32)]) } else { .Char(c) }
+    }
+    if !p.flags.unicode && c >= 128 { return .Char(c) }
+    let set: Vec<Range> = [one(c)]
+    p.fold(mut set)
+    if set.len() == 1 && set[0].lo == set[0].hi { .Char(c) } else { .Set(set) }
+}
+
+/// A set read under the current flags. Without Unicode it is made of bytes.
+priv fn Parser.set_node(p: Parser, set: Vec<Range>) -> Node {
+    if p.flags.unicode || set.is_empty() || set[set.len() - 1].hi < 128 { .Set(set.clone()) } else { .Bytes(set.clone()) }
+}
+
+// ---- lines -----------------------------------------------------------
+
+/// `node` without the character that ends a line: it is taken out of sets
+/// and refused as a literal, like ripgrep.
+pub fn keep_off(node: Node, eol: u32) -> Node fails { BadPattern } {
+    match node {
+        .Char(c) => if c == eol { fail not_allowed(eol) } else { .Char(c) },
+        .Set(set) => .Set(take_out(set, eol)?),
+        .Bytes(set) => .Bytes(take_out(set, eol)?),
+        .At(look, ascii) => .At(look, ascii),
+        .Concat(items) => {
+            let out: Vec<Node> = []
+            for item in items { out.push(keep_off(item, eol)?) }
+            .Concat(out)
+        },
+        .Alt(items) => {
+            let out: Vec<Node> = []
+            for item in items { out.push(keep_off(item, eol)?) }
+            .Alt(out)
+        },
+        .Repeat(inner, least, most, lazy) => .Repeat(keep_off(inner, eol)?, least, most, lazy),
+        .Group(inner, i) => .Group(keep_off(inner, eol)?, i),
+    }
+}
+
+priv fn not_allowed(eol: u32) -> BadPattern {
+    if eol == 10 { return BadPattern { why: "the literal \"\\n\" is not allowed in a regex (try -U for matches across lines)" } }
+    BadPattern { why: if eol == 13 { "the literal \"\\r\" is not allowed in a regex" } else { "the literal \"\\0\" is not allowed in a regex" } }
+}
+
+priv fn take_out(set: Vec<Range>, eol: u32) -> Vec<Range> fails { BadPattern } {
+    if !has(set, eol) { return set.clone() }
+    if set.len() == 1 && set[0].lo == set[0].hi { fail not_allowed(eol) }
+    intersect(set, negate([one(eol)], TOP))
+}
+
+/// Whether some match of `node` could contain `c`.
+pub fn may_contain(node: Node, c: u32) -> bool {
+    match node {
+        .Char(x) => x == c,
+        .Set(set) => has(set, c),
+        .Bytes(set) => has(set, c),
+        .At(_, _) => false,
+        .Concat(items) => { for item in items { if may_contain(item, c) { return true } }; false },
+        .Alt(items) => { for item in items { if may_contain(item, c) { return true } }; false },
+        .Repeat(inner, _, _, _) => may_contain(inner, c),
+        .Group(inner, _) => may_contain(inner, c),
+    }
+}
+
+/// Whether `\A` or `\z` occurs, which only mean something in a whole file.
+pub fn looks_at_text(node: Node) -> bool {
+    match node {
+        .At(l, _) => l == .TextStart || l == .TextEnd,
+        .Concat(items) => { for item in items { if looks_at_text(item) { return true } }; false },
+        .Alt(items) => { for item in items { if looks_at_text(item) { return true } }; false },
+        .Repeat(inner, _, _, _) => looks_at_text(inner),
+        .Group(inner, _) => looks_at_text(inner),
+        _ => false,
+    }
+}

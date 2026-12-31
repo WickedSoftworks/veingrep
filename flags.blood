@@ -1,0 +1,757 @@
+namespace veingrep
+
+// The command line. `FLAGS` is the one list of options: the parser, the
+// help, the manual page and the shell completions all come from it.
+
+pub struct UsageError { pub message: str }
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Matches,
+    FilesWithMatches,
+    FilesWithoutMatch,
+    Count,
+    CountMatches,
+    Json,
+    // These do not search.
+    ListFiles,
+    TypeList,
+    Generate,
+    Help,
+    ShortHelp,
+    Version,
+    PcreVersion,
+}
+
+pub fn Mode.searches(m: Mode) -> bool { m is .Matches | .FilesWithMatches | .FilesWithoutMatch | .Count | .CountMatches | .Json }
+
+@derive(Copy, Eq)
+pub enum When { Auto, Never, Always }
+
+@derive(Copy, Eq)
+pub enum EngineChoice { Default, Pcre, Auto }
+
+@derive(Copy, Eq)
+pub enum SortKey { None, Path, Modified, Accessed, Created }
+
+pub struct Glob { pub text: str, pub ignore_case: bool }
+
+/// `-t`, `-T`, `--type-add` and `--type-clear`, in the order given.
+@derive(Copy, Eq)
+pub enum TypeAction { Select, Exclude, Add, Clear }
+
+pub struct TypeChange { pub action: TypeAction, pub text: str }
+
+/// Parsed command line.
+pub struct Options {
+    pub mode: Mode = .Matches,
+    pub patterns: Vec<str> = [],
+    /// Files with more patterns, or with paths to search.
+    pub pattern_files: Vec<str> = [],
+    pub path_files: Vec<(str, u8)> = [],
+    pub paths: Vec<str> = [],
+    pub syntax: Syntax = Syntax {},
+    pub engine: EngineChoice = .Default,
+    pub invert: bool = false,
+    pub max_count: Option<u64> = .None,
+    pub max_bytes: Option<u64> = .None,
+    pub stop_on_nonmatch: bool = false,
+    pub text: bool = false,
+    pub binary: bool = false,
+    pub mmap: Option<bool> = .None,
+    pub threads: u64 = 0,
+    pub encoding: str = "auto",
+    pub zip: bool = false,
+    pub pre: str = "",
+    pub pre_globs: Vec<Glob> = [],
+    pub regex_limit: Option<u64> = .None,
+    pub dfa_limit: Option<u64> = .None,
+
+    pub follow: bool = false,
+    pub hidden: bool = false,
+    pub globs: Vec<Glob> = [],
+    pub glob_ignore_case: bool = false,
+    pub ignore_files: Vec<str> = [],
+    pub ignore_file_case: bool = false,
+    pub max_depth: Option<u64> = .None,
+    pub max_filesize: Option<u64> = .None,
+    pub no_dot: bool = false,
+    pub no_exclude: bool = false,
+    pub no_files: bool = false,
+    pub no_global: bool = false,
+    pub no_parent: bool = false,
+    pub no_vcs: bool = false,
+    pub no_require_git: bool = false,
+    pub one_file_system: bool = false,
+    pub types: Vec<TypeChange> = [],
+    pub unrestricted: u64 = 0,
+
+    pub after: Option<u64> = .None,
+    pub before: Option<u64> = .None,
+    pub context: u64 = 0,
+    pub passthru: bool = false,
+    pub line_buffered: Option<bool> = .None,
+    pub byte_offset: bool = false,
+    pub color: When = .Auto,
+    pub colors: Vec<str> = [],
+    pub column: Option<bool> = .None,
+    pub context_separator: Option<Vec<u8>> = .Some([45u8, 45]),
+    pub field_context: Vec<u8> = [45u8],
+    pub field_match: Vec<u8> = [58u8],
+    pub heading: Option<bool> = .None,
+    pub hostname_bin: str = "",
+    pub hyperlink: str = "",
+    pub include_zero: bool = false,
+    pub line_number: Option<bool> = .None,
+    pub max_columns: Option<u64> = .None,
+    pub preview: bool = false,
+    pub null: bool = false,
+    pub only_matching: bool = false,
+    pub path_separator: Option<u8> = .None,
+    pub quiet: bool = false,
+    pub replace: Option<str> = .None,
+    pub sort: SortKey = .None,
+    pub sort_reverse: bool = false,
+    pub trim: bool = false,
+    pub vimgrep: bool = false,
+    pub with_filename: Option<bool> = .None,
+
+    pub debug: bool = false,
+    pub stats: bool = false,
+    pub no_messages: bool = false,
+    pub no_ignore_messages: bool = false,
+    pub no_config: bool = false,
+    pub generate: str = "",
+}
+
+@derive(Copy, Eq)
+pub enum Group { Input, Search, Filter, Output, Modes, Logging, Other }
+
+/// One option. `value` names what it takes ("" for a switch), `off` is the
+/// option that undoes it.
+pub struct Flag {
+    short: str,
+    long: str,
+    value: str,
+    off: str,
+    group: Group,
+    doc: str,
+}
+
+priv fn flag(short: str, long: str, value: str, off: str, group: Group, doc: str) -> Flag {
+    Flag { short: short.clone(), long: long.clone(), value: value.clone(), off: off.clone(), group, doc: doc.clone() }
+}
+
+pub fn flags() -> Vec<Flag> {
+    [
+        flag("e", "regexp", "PATTERN", "", .Input, "Search for PATTERN. Can be repeated; a line matches if any pattern does. Also for patterns that start with '-'."),
+        flag("f", "file", "PATTERNFILE", "", .Input, "Read patterns from a file, one per line. '-' is standard input."),
+        flag("", "in", "FILE", "", .Input, "Read the paths to search from a file, one per line. '-' is standard input."),
+        flag("", "in0", "FILE", "", .Input, "Like --in, with a NUL byte after each path."),
+        flag("", "pre", "COMMAND", "no-pre", .Input, "Search the output of COMMAND PATH instead of each file."),
+        flag("", "pre-glob", "GLOB", "", .Input, "Use the --pre command only for files that match GLOB."),
+        flag("z", "search-zip", "", "no-search-zip", .Input, "Search in compressed files: gzip, bzip2, xz, LZ4, LZMA, Brotli and Zstandard."),
+
+        flag("s", "case-sensitive", "", "", .Search, "Tell upper and lower case apart (the default)."),
+        flag("", "crlf", "", "no-crlf", .Search, "Treat \\r\\n as the end of a line, not just \\n."),
+        flag("", "dfa-size-limit", "NUM+SUFFIX?", "", .Search, "How large the matching tables may grow before they start again."),
+        flag("E", "encoding", "ENCODING", "no-encoding", .Search, "The encoding of the files. 'auto' reads byte-order marks, 'none' searches the raw bytes."),
+        flag("", "engine", "ENGINE", "", .Search, "The regex engine: 'default', 'pcre2', or 'auto' to use PCRE2 only for patterns that need it."),
+        flag("F", "fixed-strings", "", "no-fixed-strings", .Search, "Patterns are plain text, not regexes."),
+        flag("i", "ignore-case", "", "", .Search, "Treat upper and lower case as equal."),
+        flag("v", "invert-match", "", "no-invert-match", .Search, "Select the lines that do not match."),
+        flag("x", "line-regexp", "", "", .Search, "Select only lines that match as a whole."),
+        flag("", "max-bytes", "NUM+SUFFIX?", "", .Search, "Search only the first NUM bytes of each file."),
+        flag("m", "max-count", "NUM", "", .Search, "Stop after NUM matching lines in each file."),
+        flag("", "mmap", "", "no-mmap", .Search, "Map files into memory where possible. On by default for large files named on the command line."),
+        flag("U", "multiline", "", "no-multiline", .Search, "Allow matches that span lines."),
+        flag("", "multiline-dotall", "", "no-multiline-dotall", .Search, "With --multiline, let '.' match the end of a line too."),
+        flag("", "no-unicode", "", "unicode", .Search, "Turn Unicode off: '.' is any byte, and \\w and the like are ASCII only."),
+        flag("", "null-data", "", "", .Search, "Lines end with a NUL byte instead of \\n."),
+        flag("P", "pcre2", "", "no-pcre2", .Search, "Use PCRE2 syntax, with look-around and backreferences."),
+        flag("", "regex-size-limit", "NUM+SUFFIX?", "", .Search, "How large a compiled pattern may be."),
+        flag("S", "smart-case", "", "", .Search, "Ignore case unless the pattern has an upper-case letter."),
+        flag("", "stop-on-nonmatch", "", "", .Search, "After a match, stop at the first line that does not match."),
+        flag("a", "text", "", "no-text", .Search, "Search binary files as if they were text."),
+        flag("j", "threads", "NUM", "", .Search, "How many threads to use. 0 picks a number, or VG_THREADS if it is set."),
+        flag("w", "word-regexp", "", "", .Search, "Match whole words only."),
+        flag("", "auto-hybrid-regex", "", "no-auto-hybrid-regex", .Search, "Old name for --engine=auto."),
+        flag("", "no-pcre2-unicode", "", "pcre2-unicode", .Search, "Old name for --no-unicode."),
+
+        flag("", "binary", "", "no-binary", .Filter, "Also search binary files, and say so when one matches."),
+        flag("L", "follow", "", "no-follow", .Filter, "Follow symbolic links."),
+        flag("g", "glob", "GLOB", "", .Filter, "Search only files that match GLOB, or with a leading '!', only those that do not. Beats all ignore rules."),
+        flag("G", "glob-not", "GLOB", "", .Filter, "Leave out files that match GLOB, like -g '!GLOB'."),
+        flag("", "glob-case-insensitive", "", "no-glob-case-insensitive", .Filter, "Ignore case in all -g globs."),
+        flag(".", "hidden", "", "no-hidden", .Filter, "Search hidden files and folders."),
+        flag("", "iglob", "GLOB", "", .Filter, "Like -g, but ignores case."),
+        flag("", "ignore-file", "PATH", "", .Filter, "Read more ignore rules from PATH. Other ignore files come first."),
+        flag("", "ignore-file-case-insensitive", "", "no-ignore-file-case-insensitive", .Filter, "Ignore case in ignore files."),
+        flag("d", "max-depth", "NUM", "", .Filter, "Go at most NUM folders deep."),
+        flag("", "max-filesize", "NUM+SUFFIX?", "", .Filter, "Skip files larger than NUM bytes. K, M and G are understood."),
+        flag("", "no-ignore", "", "ignore", .Filter, "Do not use .gitignore, .ignore or .rgignore files."),
+        flag("", "no-ignore-dot", "", "ignore-dot", .Filter, "Do not use .ignore or .rgignore files."),
+        flag("", "no-ignore-exclude", "", "ignore-exclude", .Filter, "Do not use .git/info/exclude."),
+        flag("", "no-ignore-files", "", "ignore-files", .Filter, "Do not use --ignore-file."),
+        flag("", "no-ignore-global", "", "ignore-global", .Filter, "Do not use Git's global ignore file."),
+        flag("", "no-ignore-parent", "", "ignore-parent", .Filter, "Do not use ignore files of parent folders."),
+        flag("", "no-ignore-vcs", "", "ignore-vcs", .Filter, "Do not use .gitignore files."),
+        flag("", "no-require-git", "", "require-git", .Filter, "Use .gitignore files outside Git repositories too."),
+        flag("", "one-file-system", "", "no-one-file-system", .Filter, "Stay on the file system that each PATH is on."),
+        flag("t", "type", "TYPE", "", .Filter, "Search only files of this type, such as 'rust' or 'py'. See --type-list."),
+        flag("T", "type-not", "TYPE", "", .Filter, "Leave out files of this type."),
+        flag("", "type-add", "TYPESPEC", "", .Filter, "Add a glob to a file type: 'web:*.html', or 'web:include:css,js'."),
+        flag("", "type-clear", "TYPE", "", .Filter, "Forget the globs of a file type."),
+        flag("u", "unrestricted", "", "", .Filter, "Filter less: -u is --no-ignore, -uu adds --hidden, -uuu adds --binary."),
+
+        flag("A", "after-context", "NUM", "", .Output, "Print NUM lines after each match."),
+        flag("B", "before-context", "NUM", "", .Output, "Print NUM lines before each match."),
+        flag("", "block-buffered", "", "no-block-buffered", .Output, "Write output in large blocks (the default unless it goes to a terminal)."),
+        flag("b", "byte-offset", "", "no-byte-offset", .Output, "Print where in the file each line, or with -o each match, starts."),
+        flag("", "color", "WHEN", "", .Output, "Use color: 'auto', 'always', 'ansi' or 'never'."),
+        flag("", "colors", "COLOR_SPEC", "", .Output, "Set a color or style, such as 'match:fg:blue' or 'path:style:bold'."),
+        flag("", "column", "", "no-column", .Output, "Print the column of the first match on each line."),
+        flag("C", "context", "NUM", "", .Output, "Print NUM lines before and after each match."),
+        flag("", "context-separator", "SEPARATOR", "no-context-separator", .Output, "What to print between groups of context lines."),
+        flag("", "field-context-separator", "SEPARATOR", "", .Output, "What separates path, line number and text on context lines."),
+        flag("", "field-match-separator", "SEPARATOR", "", .Output, "What separates path, line number and text on matching lines."),
+        flag("", "heading", "", "no-heading", .Output, "Print the path once above the matches of each file (the default on a terminal)."),
+        flag("h", "help", "", "", .Output, "Print the options; --help explains each one."),
+        flag("", "hostname-bin", "COMMAND", "", .Output, "A command that prints this computer's name, for hyperlinks."),
+        flag("", "hyperlink-format", "FORMAT", "", .Output, "Turn paths into hyperlinks, such as 'default', 'vscode' or 'file://{host}{path}'."),
+        flag("", "include-zero", "", "no-include-zero", .Output, "With --count, also print files without a match."),
+        flag("", "line-buffered", "", "no-line-buffered", .Output, "Write each line at once (the default on a terminal)."),
+        flag("n", "line-number", "", "", .Output, "Print line numbers (the default)."),
+        flag("N", "no-line-number", "", "", .Output, "Do not print line numbers."),
+        flag("M", "max-columns", "NUM", "", .Output, "Leave out lines longer than NUM bytes."),
+        flag("", "max-columns-preview", "", "no-max-columns-preview", .Output, "With --max-columns, print the start of long lines."),
+        flag("0", "null", "", "", .Output, "Print a NUL byte after each path."),
+        flag("o", "only-matching", "", "", .Output, "Print only the matching parts of each line."),
+        flag("", "path-separator", "SEPARATOR", "", .Output, "The character between folders in printed paths."),
+        flag("", "passthru", "", "", .Output, "Print every line, matching or not."),
+        flag("p", "pretty", "", "", .Output, "Color, headings and line numbers, even when not on a terminal."),
+        flag("q", "quiet", "", "", .Output, "Print nothing; the exit code says whether there was a match."),
+        flag("r", "replace", "REPLACEMENT", "", .Output, "Print matches as REPLACEMENT, where $$1 or $$name is a group. Files do not change."),
+        flag("", "sort", "SORTBY", "", .Output, "Sort by 'path', 'modified', 'accessed', 'created' or 'none'."),
+        flag("", "sortr", "SORTBY", "", .Output, "Like --sort, in reverse."),
+        flag("", "trim", "", "no-trim", .Output, "Leave out white space at the start of each line."),
+        flag("", "vimgrep", "", "", .Output, "Print every match on its own line, with line and column."),
+        flag("H", "with-filename", "", "", .Output, "Print paths (the default)."),
+        flag("I", "no-filename", "", "", .Output, "Do not print paths."),
+        flag("", "sort-files", "", "no-sort-files", .Output, "Old name for --sort=path."),
+
+        flag("c", "count", "", "", .Modes, "Print the number of matching lines in each file."),
+        flag("", "count-matches", "", "", .Modes, "Print the number of matches in each file."),
+        flag("l", "files-with-matches", "", "", .Modes, "Print only the paths of files with a match."),
+        flag("", "files-without-match", "", "", .Modes, "Print only the paths of files without a match."),
+        flag("", "json", "", "no-json", .Modes, "Print matches as JSON, one message per line."),
+
+        flag("", "debug", "", "", .Logging, "Say how the search is done and what is skipped."),
+        flag("", "no-ignore-messages", "", "ignore-messages", .Logging, "Do not report problems in ignore files."),
+        flag("", "no-messages", "", "messages", .Logging, "Do not report files that cannot be read."),
+        flag("", "stats", "", "no-stats", .Logging, "Print totals after the search."),
+        flag("", "trace", "", "", .Logging, "Like --debug, with more detail."),
+
+        flag("", "files", "", "", .Other, "List the files that would be searched."),
+        flag("", "generate", "KIND", "", .Other, "Print a manual page ('man') or completions ('complete-bash', '-zsh', '-fish', '-powershell', '-nushell')."),
+        flag("", "no-config", "", "", .Other, "Do not read the file named by VG_CONFIG_PATH."),
+        flag("", "pcre2-version", "", "", .Other, "Say which PCRE2 syntax engine is built in."),
+        flag("", "type-list", "", "", .Other, "List the known file types and their globs."),
+        flag("V", "version", "", "", .Other, "Print the version."),
+    ]
+}
+
+/// Parse argv (without the program name) on top of `opts`. Unknown flags
+/// are errors: a search that quietly ignored one would give a wrong answer.
+pub fn parse_args(argv: [str], move start: Options) -> Options fails { UsageError } {
+    let opts: Options = start
+    let known: Vec<Flag> = flags()
+    let words: Vec<str> = []
+    let literal_rest: bool = false
+    let i: u64 = 0
+    while i < argv.len() {
+        let a: str = argv[i].clone()
+        i += 1
+        if literal_rest || !a.starts_with("-") || a == "-" { words.push(a); continue }
+        if a == "--" { literal_rest = true; continue }
+        if a.starts_with("--") {
+            let equals: u64 = a.find("=") ?? a.len()
+            let name: str = a[2..equals].clone()
+            let (index, off) = find_long(known, name) ?? { fail UsageError { message: "unrecognized flag $a" } }
+            let f: Flag = known[index]
+            let value: str = ""
+            if f.value.is_empty() || off {
+                if equals < a.len() { fail UsageError { message: "flag --$name takes no value" } }
+            } else if equals < a.len() { value = a[equals + 1..].clone() } else {
+                if i >= argv.len() { fail UsageError { message: "missing value for flag --$name" } }
+                value = argv[i].clone()
+                i += 1
+            }
+            apply(mut opts, if off { f.off } else { f.long }, value, "--$name")?
+            continue
+        }
+        let at: u64 = 1
+        while at < a.len() {
+            let width: u64 = std.text.decode_char(a, at).len
+            let letter: str = a[at..at + width].clone()
+            at += width
+            let found: Option<u64> = .None
+            for k in 0..known.len() { if known[k].short == letter { found = .Some(k) } }
+            let .Some(index) = found else { fail UsageError { message: "unrecognized flag -$letter" } }
+            let f: Flag = known[index]
+            let value: str = ""
+            if !f.value.is_empty() {
+                // `-A2`, `-A=2` or `-A 2`.
+                if at < a.len() {
+                    value = a[(if a.byte(at) == '=' { at + 1 } else { at })..].clone()
+                    at = a.len()
+                } else {
+                    if i >= argv.len() { fail UsageError { message: "missing value for flag -$letter" } }
+                    value = argv[i].clone()
+                    i += 1
+                }
+            }
+            apply(mut opts, if letter == "h" { "short-help" } else { f.long }, value, "-$letter")?
+        }
+    }
+    opts.paths.append_move(move words)
+    opts
+}
+
+/// The flag called `name`, or the one it undoes.
+priv fn find_long(known: [Flag], name: str) -> Option<(u64, bool)> {
+    let real: str = match name { "maxdepth" => "max-depth", "passthrough" => "passthru", _ => name }
+    for i in 0..known.len() {
+        if known[i].long == real { return .Some((i, false)) }
+        if known[i].off == real { return .Some((i, true)) }
+    }
+    .None
+}
+
+/// A mode replaces the one before, except that no way of searching
+/// replaces one that does not search.
+priv fn Options.set_mode(mut o: Options, m: Mode) { if o.mode.searches() || !m.searches() { o.mode = m } }
+
+priv fn apply(mut o: Options, name: str, value: str, shown: str) fails { UsageError } {
+    match name {
+        "regexp" => o.patterns.push(value.clone()),
+        "file" => o.pattern_files.push(value.clone()),
+        "in" => o.path_files.push((value.clone(), 10u8)),
+        "in0" => o.path_files.push((value.clone(), 0u8)),
+        "pre" => { o.pre = value.clone(); if !value.is_empty() { o.zip = false } },
+        "no-pre" => o.pre = "",
+        "pre-glob" => o.pre_globs.push(Glob { text: value.clone(), ignore_case: false }),
+        "search-zip" => { o.zip = true; o.pre = "" },
+        "no-search-zip" => o.zip = false,
+
+        "case-sensitive" => { o.syntax.ignore_case = false; o.syntax.smart_case = false },
+        "ignore-case" => { o.syntax.ignore_case = true; o.syntax.smart_case = false },
+        "smart-case" => { o.syntax.ignore_case = false; o.syntax.smart_case = true },
+        "crlf" => { o.syntax.crlf = true; o.syntax.null_data = false },
+        "no-crlf" => o.syntax.crlf = false,
+        "null-data" => { o.syntax.null_data = true; o.syntax.crlf = false },
+        "dfa-size-limit" => o.dfa_limit = .Some(size_of(value, shown)?),
+        "regex-size-limit" => o.regex_limit = .Some(size_of(value, shown)?),
+        "encoding" => {
+            if !known_encoding(value) { fail UsageError { message: "error parsing flag $shown: unknown encoding '$value'" } }
+            o.encoding = std.text.ascii_lower_str(value)
+        },
+        "no-encoding" => o.encoding = "auto",
+        "engine" => o.engine = match value {
+            "default" => .Default,
+            "pcre2" => .Pcre,
+            "auto" => .Auto,
+            _ => fail UsageError { message: "error parsing flag $shown: unrecognized regex engine '$value'" },
+        },
+        "pcre2" => o.engine = .Pcre,
+        "no-pcre2" => o.engine = .Default,
+        "auto-hybrid-regex" => o.engine = .Auto,
+        "no-auto-hybrid-regex" => o.engine = .Default,
+        "fixed-strings" => o.syntax.fixed = true,
+        "no-fixed-strings" => o.syntax.fixed = false,
+        "invert-match" => o.invert = true,
+        "no-invert-match" => o.invert = false,
+        "line-regexp" => { o.syntax.line = true; o.syntax.word = false },
+        "word-regexp" => { o.syntax.word = true; o.syntax.line = false },
+        "max-bytes" => o.max_bytes = .Some(size_of(value, shown)?),
+        "max-count" => o.max_count = .Some(number(value, shown)?),
+        "mmap" => o.mmap = .Some(true),
+        "no-mmap" => o.mmap = .Some(false),
+        "multiline" => { o.syntax.multiline = true; o.stop_on_nonmatch = false },
+        "no-multiline" => o.syntax.multiline = false,
+        "multiline-dotall" => o.syntax.dotall = true,
+        "no-multiline-dotall" => o.syntax.dotall = false,
+        "stop-on-nonmatch" => { o.stop_on_nonmatch = true; o.syntax.multiline = false },
+        "no-unicode" | "no-pcre2-unicode" => o.syntax.unicode = false,
+        "unicode" | "pcre2-unicode" => o.syntax.unicode = true,
+        "text" => { o.text = true; o.binary = false },
+        "no-text" => o.text = false,
+        "threads" => o.threads = number(value, shown)?,
+
+        "binary" => { o.binary = true; o.text = false },
+        "no-binary" => o.binary = false,
+        "follow" => o.follow = true,
+        "no-follow" => o.follow = false,
+        "glob" => o.globs.push(Glob { text: value.clone(), ignore_case: false }),
+        "glob-not" => o.globs.push(Glob { text: "!$value", ignore_case: false }),
+        "iglob" => o.globs.push(Glob { text: value.clone(), ignore_case: true }),
+        "glob-case-insensitive" => o.glob_ignore_case = true,
+        "no-glob-case-insensitive" => o.glob_ignore_case = false,
+        "hidden" => o.hidden = true,
+        "no-hidden" => o.hidden = false,
+        "ignore-file" => o.ignore_files.push(value.clone()),
+        "ignore-file-case-insensitive" => o.ignore_file_case = true,
+        "no-ignore-file-case-insensitive" => o.ignore_file_case = false,
+        "max-depth" => o.max_depth = .Some(number(value, shown)?),
+        "max-filesize" => o.max_filesize = .Some(size_of(value, shown)?),
+        "no-ignore" => o.set_ignore(true),
+        "ignore" => o.set_ignore(false),
+        "no-ignore-dot" => o.no_dot = true,
+        "ignore-dot" => o.no_dot = false,
+        "no-ignore-exclude" => o.no_exclude = true,
+        "ignore-exclude" => o.no_exclude = false,
+        "no-ignore-files" => o.no_files = true,
+        "ignore-files" => o.no_files = false,
+        "no-ignore-global" => o.no_global = true,
+        "ignore-global" => o.no_global = false,
+        "no-ignore-parent" => o.no_parent = true,
+        "ignore-parent" => o.no_parent = false,
+        "no-ignore-vcs" => o.no_vcs = true,
+        "ignore-vcs" => o.no_vcs = false,
+        "no-require-git" => o.no_require_git = true,
+        "require-git" => o.no_require_git = false,
+        "one-file-system" => o.one_file_system = true,
+        "no-one-file-system" => o.one_file_system = false,
+        "type" => o.types.push(TypeChange { action: .Select, text: value.clone() }),
+        "type-not" => o.types.push(TypeChange { action: .Exclude, text: value.clone() }),
+        "type-add" => o.types.push(TypeChange { action: .Add, text: value.clone() }),
+        "type-clear" => o.types.push(TypeChange { action: .Clear, text: value.clone() }),
+        "unrestricted" => {
+            o.unrestricted += 1
+            if o.unrestricted > 3 { fail UsageError { message: "flag can only be repeated up to 3 times" } }
+            if o.unrestricted == 1 { o.set_ignore(true) }
+            if o.unrestricted == 2 { o.hidden = true }
+            if o.unrestricted == 3 { o.binary = true; o.text = false }
+        },
+
+        "after-context" => { o.after = .Some(number(value, shown)?); o.passthru = false },
+        "before-context" => { o.before = .Some(number(value, shown)?); o.passthru = false },
+        "context" => { o.context = number(value, shown)?; o.passthru = false },
+        "passthru" => { o.passthru = true; o.after = .None; o.before = .None; o.context = 0 },
+        "block-buffered" => o.line_buffered = .Some(false),
+        "line-buffered" => o.line_buffered = .Some(true),
+        "no-block-buffered" | "no-line-buffered" => o.line_buffered = .None,
+        "byte-offset" => o.byte_offset = true,
+        "no-byte-offset" => o.byte_offset = false,
+        "color" => o.color = match value {
+            "auto" => .Auto,
+            "never" => .Never,
+            "always" | "ansi" => .Always,
+            _ => fail UsageError { message: "error parsing flag $shown: choice '$value' is unrecognized" },
+        },
+        "colors" => {
+            let _ = Style.change(Style {}, value, "")?
+            o.colors.push(value.clone())
+        },
+        "column" => o.column = .Some(true),
+        "no-column" => o.column = .Some(false),
+        "context-separator" => o.context_separator = .Some(unescape(value)),
+        "no-context-separator" => o.context_separator = .None,
+        "field-context-separator" => o.field_context = unescape(value),
+        "field-match-separator" => o.field_match = unescape(value),
+        "heading" => o.heading = .Some(true),
+        "no-heading" => o.heading = .Some(false),
+        "hostname-bin" => o.hostname_bin = value.clone(),
+        "hyperlink-format" => o.hyperlink = hyperlink_format(value)?,
+        "include-zero" => o.include_zero = true,
+        "no-include-zero" => o.include_zero = false,
+        "line-number" => o.line_number = .Some(true),
+        "no-line-number" => o.line_number = .Some(false),
+        "max-columns" => { let n: u64 = number(value, shown)?; o.max_columns = if n == 0 { .None } else { .Some(n) } },
+        "max-columns-preview" => o.preview = true,
+        "no-max-columns-preview" => o.preview = false,
+        "null" => o.null = true,
+        "only-matching" => o.only_matching = true,
+        "path-separator" => {
+            let sep: Vec<u8> = unescape(value)
+            if sep.len() > 1 { fail UsageError { message: "error parsing flag $shown: a path separator must be exactly one byte, but the given separator is ${sep.len()} bytes: $value" } }
+            o.path_separator = if sep.is_empty() { .None } else { .Some(sep[0]) }
+        },
+        "pretty" => { o.color = .Always; o.heading = .Some(true); o.line_number = .Some(true) },
+        "quiet" => o.quiet = true,
+        "replace" => o.replace = .Some(value.clone()),
+        "sort" | "sortr" => {
+            o.sort = match value {
+                "none" => .None,
+                "path" => .Path,
+                "modified" => .Modified,
+                "accessed" => .Accessed,
+                "created" => .Created,
+                _ => fail UsageError { message: "error parsing flag $shown: choice '$value' is unrecognized" },
+            }
+            o.sort_reverse = name == "sortr"
+            // Blood does not say when a file was created there.
+            if o.sort == .Created && std.os.windows() { fail UsageError { message: "sorting by creation time is not supported on Windows" } }
+        },
+        "sort-files" => { o.sort = .Path; o.sort_reverse = false },
+        "no-sort-files" => o.sort = .None,
+        "trim" => o.trim = true,
+        "no-trim" => o.trim = false,
+        "vimgrep" => o.vimgrep = true,
+        "with-filename" => o.with_filename = .Some(true),
+        "no-filename" => o.with_filename = .Some(false),
+
+        "count" => o.set_mode(.Count),
+        "count-matches" => o.set_mode(.CountMatches),
+        "files-with-matches" => o.set_mode(.FilesWithMatches),
+        "files-without-match" => o.set_mode(.FilesWithoutMatch),
+        "json" => o.set_mode(.Json),
+        "no-json" => if o.mode == .Json { o.mode = .Matches },
+
+        "debug" | "trace" => o.debug = true,
+        "no-ignore-messages" => o.no_ignore_messages = true,
+        "ignore-messages" => o.no_ignore_messages = false,
+        "no-messages" => o.no_messages = true,
+        "messages" => o.no_messages = false,
+        "stats" => o.stats = true,
+        "no-stats" => o.stats = false,
+
+        "files" => o.set_mode(.ListFiles),
+        "generate" => {
+            if !(value is "man" | "complete-bash" | "complete-zsh" | "complete-fish" | "complete-powershell" | "complete-nushell") {
+                fail UsageError { message: "error parsing flag $shown: choice '$value' is unrecognized" }
+            }
+            o.generate = value.clone()
+            o.set_mode(.Generate)
+        },
+        "no-config" => o.no_config = true,
+        "pcre2-version" => o.set_mode(.PcreVersion),
+        "type-list" => o.set_mode(.TypeList),
+        "version" => o.set_mode(.Version),
+        "help" => o.set_mode(.Help),
+        "short-help" => o.set_mode(.ShortHelp),
+        _ => fail UsageError { message: "unrecognized flag $shown" },
+    }
+}
+
+priv fn Options.set_ignore(mut o: Options, off: bool) {
+    o.no_dot = off
+    o.no_exclude = off
+    o.no_global = off
+    o.no_parent = off
+    o.no_vcs = off
+}
+
+priv fn number(value: str, shown: str) -> u64 fails { UsageError } {
+    try { std.num.parse_u64(value)? } catch {
+        std.Malformed { .. } => fail UsageError { message: "error parsing flag $shown: value is not a valid number: $value" },
+        std.Overflow => fail UsageError { message: "error parsing flag $shown: value is too large: $value" },
+    }
+}
+
+/// A number of bytes, with an optional K, M or G.
+priv fn size_of(value: str, shown: str) -> u64 fails { UsageError } {
+    let scale: u64 = if value.ends_with("K") { 1024 } else if value.ends_with("M") { 1048576 } else if value.ends_with("G") { 1073741824 } else { 1 }
+    let n: u64 = number(value[..value.len() - (if scale == 1 { 0 } else { 1 })], shown)?
+    if n > std.u64.MAX / scale { fail UsageError { message: "error parsing flag $shown: value is too large: $value" } }
+    n * scale
+}
+
+/// `\n`, `\r`, `\t`, `\0`, `\\` and `\x7F`; anything else is itself.
+pub fn unescape(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        i += 1
+        if b != '\\' || i == s.len() { out.push(b); continue }
+        let e: u8 = s.byte(i)
+        i += 1
+        if e == 'n' { out.push(10) } else if e == 'r' { out.push(13) } else if e == 't' { out.push(9) } else if e == '0' { out.push(0) } else if e == '\\' { out.push(e) }
+        else if (e == 'x' || e == 'X') && i + 2 <= s.len() && hex_value(s.byte(i).to_u32()) < 16 && hex_value(s.byte(i + 1).to_u32()) < 16 {
+            out.push((hex_value(s.byte(i).to_u32()) * 16 + hex_value(s.byte(i + 1).to_u32())).to_u8())
+            i += 2
+        } else { out.push(b); out.push(e) }
+    }
+    out
+}
+
+// ---- help, manual page and completions --------------------------------
+
+const USAGE: str = "usage: vg [OPTIONS] PATTERN [PATH ...]\n       vg [OPTIONS] -e PATTERN ... [PATH ...]\n       vg [OPTIONS] -f PATTERNFILE ... [PATH ...]\n       vg [OPTIONS] --files [PATH ...]\n       vg [OPTIONS] --type-list\n       command | vg [OPTIONS] PATTERN\n"
+
+priv const GROUPS: [(Group, str); 7] = [
+    (Group.Input, "Input"), (Group.Search, "Search"), (Group.Filter, "Which files"), (Group.Output, "Output"),
+    (Group.Modes, "Output modes"), (Group.Logging, "Messages"), (Group.Other, "Other"),
+]
+
+priv fn heading_of(f: Flag) -> str {
+    let s: str = if f.short.is_empty() { "    " } else { "-${f.short}, " }
+    s.push("--${f.long}")
+    if !f.value.is_empty() { s.push("=${f.value}") }
+    s
+}
+
+/// The first sentence says enough for `-h`.
+priv fn first_sentence(doc: str) -> str {
+    let end: u64 = doc.find(". ") ?? (doc.len() - 1)
+    doc[..end].clone()
+}
+
+pub fn help_text(long: bool) -> str {
+    let out: str = "vg $VERSION\nSearches folders for lines that match a pattern. Files that .gitignore\nleaves out, hidden files and binary files are skipped.\n\n$USAGE"
+    for (group, title) in GROUPS {
+        out.push("\n$title options:\n")
+        for f in flags() {
+            if f.group != group { continue }
+            let head: str = heading_of(f)
+            if long {
+                out.push("  $head\n")
+                wrap(mut out, f.doc, "          ", 68)
+                if !f.off.is_empty() { out.push("          Undo with --${f.off}.\n") }
+            } else {
+                out.push("  $head")
+                for _ in head.len()..std.num.max(head.len() + 2, 38) { out.push(" ") }
+                out.push("${first_sentence(f.doc)}\n")
+            }
+        }
+    }
+    out
+}
+
+priv fn wrap(mut out: str, text: str, indent: str, width: u64) {
+    let used: u64 = 0
+    for word in text.split(" ") {
+        if used == 0 { out.push(indent) } else if used + word.len() >= width { out.push("\n$indent"); used = 0 } else { out.push(" "); used += 1 }
+        out.push(word)
+        used += word.len()
+    }
+    out.push("\n")
+}
+
+/// Text inside single quotes, for each shell.
+priv fn quoted(s: str, escape: str) -> str { s.replace("'", escape) }
+
+pub fn generated(kind: str) -> str {
+    let out: str = ""
+    let all: Vec<Flag> = flags()
+    match kind {
+        "man" => {
+            out.push(".TH VG 1 \"\" \"$VERSION\" \"User Commands\"\n.SH NAME\nvg \\- search folders for lines that match a pattern\n.SH SYNOPSIS\n.nf\n${roff(USAGE.replace("usage: ", "").replace("       vg", "vg").replace("       command", "command"))}.fi\n")
+            out.push(".SH DESCRIPTION\nvg searches the current folder, or each \\fIPATH\\fR, for lines that match \\fIPATTERN\\fR. Files that .gitignore leaves out, hidden files and binary files are skipped.\n")
+            for (group, title) in GROUPS {
+                out.push(".SH ${std.text.ascii_upper_str(title)} OPTIONS\n")
+                for f in all {
+                    if f.group != group { continue }
+                    out.push(".TP\n\\fB${if f.short.is_empty() { "" } else { "\\-${roff(f.short)}\\fR, \\fB" }}\\-\\-${roff(f.long)}\\fR${if f.value.is_empty() { "" } else { "=\\fI${roff(f.value)}\\fR" }}\n${roff(f.doc)}\n")
+                    if !f.off.is_empty() { out.push("Undo with \\fB\\-\\-${roff(f.off)}\\fR.\n") }
+                }
+            }
+            out.push(".SH EXIT STATUS\n0 if there was a match, 1 if there was none, 2 if something went wrong.\n.SH ENVIRONMENT\n.TP\n\\fBVG_CONFIG_PATH\\fR\nA file with one option per line, read before the command line. Lines that start with # are comments.\n.TP\n\\fBVG_THREADS\\fR\nHow many threads to use when \\-\\-threads is not given.\n")
+        },
+        "complete-bash" => {
+            out.push("_vg() {\n  local cur=\"$${COMP_WORDS[COMP_CWORD]}\" prev=\"$${COMP_WORDS[COMP_CWORD-1]}\"\n  case \"$$prev\" in\n    -t|-T|--type|--type-not|--type-clear) COMPREPLY=($$(compgen -W \"$$(vg --type-list | cut -d: -f1)\" -- \"$$cur\")); return ;;\n    --color) COMPREPLY=($$(compgen -W \"auto always ansi never\" -- \"$$cur\")); return ;;\n    --engine) COMPREPLY=($$(compgen -W \"default pcre2 auto\" -- \"$$cur\")); return ;;\n    --sort|--sortr) COMPREPLY=($$(compgen -W \"none path modified accessed created\" -- \"$$cur\")); return ;;\n    --generate) COMPREPLY=($$(compgen -W \"man complete-bash complete-zsh complete-fish complete-powershell complete-nushell\" -- \"$$cur\")); return ;;\n  esac\n  if [[ \"$$cur\" == -* ]]; then\n    COMPREPLY=($$(compgen -W \"")
+            for f in all {
+                if !f.short.is_empty() { out.push("-${f.short} ") }
+                out.push("--${f.long} ")
+                if !f.off.is_empty() { out.push("--${f.off} ") }
+            }
+            out.push("\" -- \"$$cur\"))\n  else\n    COMPREPLY=($$(compgen -f -- \"$$cur\"))\n  fi\n}\ncomplete -o filenames -o bashdefault -F _vg vg\n")
+        },
+        "complete-zsh" => {
+            out.push("#compdef vg\n\n_vg_types() { local -a types; types=($${(f)\"$$(vg --type-list | cut -d: -f1)\"}); compadd -a types }\n\n_vg() {\n  _arguments -s -S \\\n")
+            for f in all {
+                let doc: str = quoted(first_sentence(f.doc), "'\\''").replace("[", "\\[").replace("]", "\\]").replace(":", "\\:")
+                let what: str = match f.long {
+                    "type" | "type-not" | "type-clear" => ":type:_vg_types",
+                    "color" => ":when:(auto always ansi never)",
+                    "engine" => ":engine:(default pcre2 auto)",
+                    "sort" | "sortr" => ":order:(none path modified accessed created)",
+                    "generate" => ":kind:(man complete-bash complete-zsh complete-fish complete-powershell complete-nushell)",
+                    "file" | "in" | "in0" | "ignore-file" => ":file:_files",
+                    "pre" | "hostname-bin" => ":command:_command_names -e",
+                    _ => if f.value.is_empty() { "" } else { ":${std.text.ascii_lower_str(f.value).replace("+suffix?", "")}: " },
+                }
+                if !f.short.is_empty() { out.push("    '*-${f.short}${if f.value.is_empty() { "" } else { "+" }}[$doc]$what' \\\n") }
+                out.push("    '*--${f.long}${if f.value.is_empty() { "" } else { "=" }}[$doc]$what' \\\n")
+                if !f.off.is_empty() { out.push("    '*--${f.off}[Undo --${f.long}]' \\\n") }
+            }
+            out.push("    '1: :_guard \"^-*\" pattern' \\\n    '*: :_files'\n}\n\nif [ \"$$funcstack[1]\" = \"_vg\" ]; then _vg \"$$@\"; else compdef _vg vg; fi\n")
+        },
+        "complete-fish" => {
+            for f in all {
+                out.push("complete -c vg")
+                if !f.short.is_empty() { out.push(" -s '${f.short}'") }
+                out.push(" -l '${f.long}' -d '${quoted(first_sentence(f.doc).replace("\\", "\\\\"), "\\'")}'")
+                match f.long {
+                    "type" | "type-not" | "type-clear" => out.push(" -x -a '(vg --type-list | string replace : \\t)'"),
+                    "color" => out.push(" -x -a 'auto always ansi never'"),
+                    "engine" => out.push(" -x -a 'default pcre2 auto'"),
+                    "sort" | "sortr" => out.push(" -x -a 'none path modified accessed created'"),
+                    "generate" => out.push(" -x -a 'man complete-bash complete-zsh complete-fish complete-powershell complete-nushell'"),
+                    _ => if !f.value.is_empty() { out.push(" -r") },
+                }
+                out.push("\n")
+                if !f.off.is_empty() { out.push("complete -c vg -l '${f.off}' -d 'Undo --${f.long}'\n") }
+            }
+        },
+        "complete-powershell" => {
+            out.push("using namespace System.Management.Automation\nRegister-ArgumentCompleter -Native -CommandName 'vg' -ScriptBlock {\n  param($$wordToComplete, $$commandAst, $$cursorPosition)\n  @(\n")
+            for f in all {
+                let doc: str = quoted(first_sentence(f.doc), "''")
+                // PowerShell compares without case, so list `-a` and `-A` as they are.
+                if !f.short.is_empty() { out.push("    [CompletionResult]::new('-${f.short}', '-${f.short}', [CompletionResultType]::ParameterName, '$doc')\n") }
+                out.push("    [CompletionResult]::new('--${f.long}', '--${f.long}', [CompletionResultType]::ParameterName, '$doc')\n")
+                if !f.off.is_empty() { out.push("    [CompletionResult]::new('--${f.off}', '--${f.off}', [CompletionResultType]::ParameterName, 'Undo --${f.long}')\n") }
+            }
+            out.push("  ) | Where-Object { $$_.CompletionText -like \"$$wordToComplete*\" }\n}\n")
+        },
+        _ => {
+            out.push("export extern vg [\n  pattern?: string\n  ...paths: path\n")
+            for f in all {
+                let kind: str = if f.value.is_empty() { "" } else if f.value == "NUM" { ": int" } else { ": string" }
+                // Nushell only takes letters as short names, and has its own `-h`.
+                let short: str = if !f.short.is_empty() && f.long != "help" && f.short != "." && f.short != "0" { "(-${f.short})" } else { "" }
+                if f.long != "help" { out.push("  --${f.long}$short$kind # ${first_sentence(f.doc)}\n") }
+                if !f.off.is_empty() { out.push("  --${f.off} # Undo --${f.long}\n") }
+            }
+            out.push("]\n")
+        },
+    }
+    out
+}
+
+priv fn roff(s: str) -> str {
+    let t: str = s.replace("\\", "\\e").replace("-", "\\-")
+    if t.starts_with(".") || t.starts_with("'") { "\\&$t" } else { t }
+}
+
+test "arguments" {
+    let o: Options = parse_args(["-il", "fn ", "a", "b"], Options {})?
+    assert o.mode == .FilesWithMatches && o.syntax.ignore_case
+    assert o.paths == ["fn ", "a", "b"]
+    assert parse_args(["-e", "-x", "a"], Options {})?.patterns == ["-x"]
+    assert parse_args(["--", "-x"], Options {})?.paths == ["-x"]
+    assert parse_args(["-V"], Options {})?.mode == .Version && parse_args(["--version"], Options {})?.mode == .Version
+    assert parse_args(["-A2"], Options {})?.after == .Some(2) && parse_args(["-A=2"], Options {})?.after == .Some(2)
+    assert parse_args(["--max-filesize", "2K"], Options {})?.max_filesize == .Some(2048)
+    assert parse_args(["--files", "-c"], Options {})?.mode == .ListFiles
+    assert parse_args(["-nN"], Options {})?.line_number == .Some(false)
+    assert parse_args(["-uu"], Options {})?.hidden && parse_args(["-u"], Options {})?.no_vcs
+    for bad in ["-y", "--nope", "-e", "--heading=1", "-Ax", "--sort=size", "-uuuu"] {
+        let r = try { parse_args([bad.clone()], Options {})? }
+        assert r.is_err()
+    }
+    assert unescape("a\\tb\\x41\\q") == std.bytes.of_str("a\tbA\\q")
+}
+
+test "every option is understood" {
+    for f in flags() {
+        let value: str = match f.long {
+            "encoding" => "utf-8", "engine" => "auto", "color" => "never", "colors" => "path:fg:red", "hyperlink-format" => "file",
+            "path-separator" => "/", "sort" | "sortr" => "path", "generate" => "man", _ => "1",
+        }
+        if f.value.is_empty() { let _ = parse_args(["--${f.long}"], Options {})? } else { let _ = parse_args(["--${f.long}=$value"], Options {})? }
+        if !f.off.is_empty() { let _ = parse_args(["--${f.off}"], Options {})? }
+    }
+}

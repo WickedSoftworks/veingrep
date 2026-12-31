@@ -1,12 +1,15 @@
 namespace veingrep
 
-/// One `.gitignore` line. `segs` is the pattern split on `/`. A pattern
-/// with no slash before its last character matches a name at any depth.
+/// One `.gitignore` line or `--glob`. `segs` is the pattern split on `/`. A
+/// pattern with no slash before its last character matches a name at any
+/// depth.
 pub struct IgnoreRule {
     pub segs: Vec<Vec<u8>>,
     pub negated: bool,
     pub dir_only: bool,
     pub anchored: bool,
+    /// Ignore upper and lower case; `segs` is in lower case then.
+    pub fold: bool = false,
 }
 
 /// The rules of one ignore file. Rules are relative to that file's
@@ -19,29 +22,80 @@ pub struct IgnoreSet {
     pub parent: Option<u64>,
 }
 
+/// The kinds of ignore file in a folder. What an earlier kind says goes
+/// before what a later one says, wherever the files are.
+pub const KINDS: [str; 4] = [".rgignore", ".ignore", ".gitignore", ".git/info/exclude"];
+
+/// The innermost set of each kind above a folder.
+@derive(Copy)
+pub struct Chains { pub heads: [Option<u64>; 4] }
+
 /// Read an ignore file; a missing or unreadable one has no rules.
-pub fn load_ignore(path: str) -> Vec<IgnoreRule> needs { std.sys.Fs } {
+pub fn load_ignore(path: str, fold: bool) -> Vec<IgnoreRule> needs { std.sys.Fs } {
     let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return [] }
-    parse_ignore(data)
+    parse_ignore(data, fold)
 }
 
-pub fn parse_ignore(data: [u8]) -> Vec<IgnoreRule> {
+pub fn parse_ignore(data: [u8], fold: bool) -> Vec<IgnoreRule> {
     let rules: Vec<IgnoreRule> = []
-    let at: u64 = 0
+    let at: u64 = if data.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
     while at < data.len() {
         let start: u64 = at
         let end: u64 = std.bytes.next_line(data, mut at)
-        if parse_rule(data[start..end]) is .Some(r) { rules.push(r.clone()) }
+        if start < end && data[start] != '#' { add_rule(mut rules, data[start..end], fold) }
     }
     rules
 }
 
-priv fn parse_rule(line: [u8]) -> Option<IgnoreRule> {
+/// Add the rule in `line`, once for each choice of its `{a,b}`.
+pub fn add_rule(mut rules: Vec<IgnoreRule>, line: [u8], fold: bool) {
+    for one in expand(line) { if parse_rule(one, fold) is .Some(r) { rules.push(r.clone()) } }
+}
+
+/// `x{a,b}` as `xa` and `xb`. Braces that do not close are plain text.
+pub fn expand(text: [u8]) -> Vec<Vec<u8>> {
+    let open: Option<u64> = .None
+    let depth: u64 = 0
+    let cuts: Vec<u64> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c: u8 = text[i]
+        if c == '\\' { i += 2; continue }
+        if c == '[' {
+            // A brace in a set is just a character.
+            let end: u64 = std.bytes.find_byte(text, std.num.min(i + 2, text.len()), text.len(), ']')
+            if end < text.len() { i = end + 1; continue }
+        }
+        if c == '{' { if depth == 0 { open = .Some(i); cuts.clear() }; depth += 1 }
+        else if c == ',' && depth == 1 { cuts.push(i) }
+        else if c == '}' && depth > 0 {
+            depth -= 1
+            if depth == 0 {
+                let from: u64 = open ?? 0
+                cuts.push(i)
+                let out: Vec<Vec<u8>> = []
+                let start: u64 = from + 1
+                for cut in cuts {
+                    let whole: Vec<u8> = text[..from].to_vec()
+                    for b in text[start..cut] { whole.push(b) }
+                    for b in text[i + 1..] { whole.push(b) }
+                    for e in expand(whole) { out.push(e.clone()) }
+                    start = cut + 1
+                }
+                return out
+            }
+        }
+        i += 1
+    }
+    [text.to_vec()]
+}
+
+priv fn parse_rule(line: [u8], fold: bool) -> Option<IgnoreRule> {
     let from: u64 = 0
     let to: u64 = line.len()
     // Trailing spaces do not count unless escaped.
     while to > 0 && (line[to - 1] == ' ' || line[to - 1] == '\t') && !(to > 1 && line[to - 2] == '\\') { to -= 1 }
-    if to == 0 || line[0] == '#' { return .None }
+    if to == 0 { return .None }
     let negated: bool = line[0] == '!'
     if negated { from = 1 }
     let dir_only: bool = to > from && line[to - 1] == '/'
@@ -51,43 +105,57 @@ priv fn parse_rule(line: [u8]) -> Option<IgnoreRule> {
     let segs: Vec<Vec<u8>> = []
     while from < to {
         let slash: u64 = std.bytes.find_byte(line, from, to, '/')
-        if slash > from { segs.push(line[from..slash].to_vec()) }
+        if slash > from { segs.push(if fold { lowered(line[from..slash]) } else { line[from..slash].to_vec() }) }
         from = slash + 1
     }
     if segs.is_empty() { return .None }
-    .Some(IgnoreRule { segs, negated, dir_only, anchored })
+    .Some(IgnoreRule { segs, negated, dir_only, anchored, fold })
 }
 
-/// Whether the walked `path`, whose last component is `name`, is ignored.
-/// The deepest ignore file with a matching rule decides: first `own` (the
-/// rules of the directory being listed), then `sets` from `outer` upwards.
-pub fn is_ignored(own: [IgnoreSet], sets: [IgnoreSet], outer: Option<u64>, path: [u8], name: [u8], is_dir: bool) -> bool {
-    for set in own { if verdict(set, path, name, is_dir) is .Some(v) { return v } }
-    let next: Option<u64> = outer
-    while next is .Some(i) {
-        if verdict(sets[i], path, name, is_dir) is .Some(v) { return v }
-        next = sets[i].parent
+pub fn lowered(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = text.to_vec()
+    for b in mut out { if b >= 'A' && b <= 'Z' { b += 32 } }
+    out
+}
+
+/// What the ignore files say about the walked `path`, whose last component
+/// is `name`: ignore it, take it anyway, or nothing. Within a kind the
+/// innermost folder with a matching rule decides. `own` are the sets of the
+/// folder being listed, not yet in `sets`.
+pub fn ignored_by(own: [(u64, IgnoreSet)], sets: [IgnoreSet], above: Chains, path: [u8], name: [u8], is_dir: bool) -> Option<bool> {
+    for kind in 0..4 {
+        for (k, set) in own { if k == kind { if verdict(set, path, name, is_dir) is .Some(v) { return .Some(v) } } }
+        let next: Option<u64> = above.heads[kind]
+        while next is .Some(i) {
+            if verdict(sets[i], path, name, is_dir) is .Some(v) { return .Some(v) }
+            next = sets[i].parent
+        }
     }
-    false
+    .None
 }
 
-/// What one ignore file says; its last matching rule wins.
-priv fn verdict(set: IgnoreSet, path: [u8], name: [u8], is_dir: bool) -> Option<bool> {
+/// What one set says; its last matching rule wins.
+pub fn verdict(set: IgnoreSet, path: [u8], name: [u8], is_dir: bool) -> Option<bool> {
     let at: u64 = set.rules.len()
     while at > 0 {
         at -= 1
         let r = set.rules[at]
         if r.dir_only && !is_dir { continue }
-        let hit: bool = if !r.anchored { glob(r.segs[0], name) }
-            else if set.prefix.is_empty() { path_matches(r.segs, path[set.skip..]) }
-            else {
-                let full: Vec<u8> = set.prefix.clone()
-                for b in path[set.skip..] { full.push(b) }
-                path_matches(r.segs, full)
+        let hit: bool = if r.fold {
+                if r.anchored { path_matches(r.segs, lowered(full_path(set, path))) } else { glob(r.segs[0], lowered(name)) }
             }
+            else if !r.anchored { glob(r.segs[0], name) }
+            else if set.prefix.is_empty() { path_matches(r.segs, path[set.skip..]) }
+            else { path_matches(r.segs, full_path(set, path)) }
         if hit { return .Some(!r.negated) }
     }
     .None
+}
+
+priv fn full_path(set: IgnoreSet, path: [u8]) -> Vec<u8> {
+    let full: Vec<u8> = set.prefix.clone()
+    for b in path[set.skip..] { full.push(b) }
+    full
 }
 
 /// Match a relative path against pattern segments; `**` stands for any
@@ -146,6 +214,16 @@ priv fn glob_one(pat: [u8], p: u64, c: u8) -> (bool, u64) {
     let hit: bool = false
     while at < pat.len() && (first || pat[at] != ']') {
         first = false
+        if pat[at] == '[' && at + 1 < pat.len() && pat[at + 1] == ':' {
+            let end: u64 = std.bytes.find(pat, at + 2, pat.len(), b":]")
+            if end < pat.len() {
+                if in_posix(pat[at + 2..end], c) is .Some(yes) {
+                    if yes { hit = true }
+                    at = end + 2
+                    continue
+                }
+            }
+        }
         if pat[at] == '\\' && at + 1 < pat.len() { at += 1 }
         let lo: u8 = pat[at]
         let hi: u8 = lo
@@ -161,6 +239,55 @@ priv fn glob_one(pat: [u8], p: u64, c: u8) -> (bool, u64) {
     (hit != negated, at + 1)
 }
 
+/// Whether `c` is in a class such as `alpha`, or `None` for unknown names.
+priv fn in_posix(name: [u8], c: u8) -> Option<bool> {
+    let lower: bool = c >= 'a' && c <= 'z'
+    let upper: bool = c >= 'A' && c <= 'Z'
+    let digit: bool = c >= '0' && c <= '9'
+    if name == b"alnum" { return .Some(lower || upper || digit) }
+    if name == b"alpha" { return .Some(lower || upper) }
+    if name == b"blank" { return .Some(c == ' ' || c == '\t') }
+    if name == b"cntrl" { return .Some(c < 32 || c == 127) }
+    if name == b"digit" { return .Some(digit) }
+    if name == b"graph" { return .Some(c > 32 && c < 127) }
+    if name == b"lower" { return .Some(lower) }
+    if name == b"print" { return .Some(c >= 32 && c < 127) }
+    if name == b"punct" { return .Some(c > 32 && c < 127 && !(lower || upper || digit)) }
+    if name == b"space" { return .Some(c == ' ' || (c >= 9 && c <= 13)) }
+    if name == b"upper" { return .Some(upper) }
+    if name == b"xdigit" { return .Some(digit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) }
+    .None
+}
+
+/// Why `pat` is not a glob, if it is not.
+pub fn bad_glob(pat: [u8]) -> Option<str> {
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i < pat.len() {
+        if pat[i] == '\\' {
+            if i + 1 == pat.len() { return .Some("dangling '\\'") }
+            i += 2
+            continue
+        }
+        if pat[i] == '[' {
+            let from: u64 = i + 1
+            if from < pat.len() && (pat[from] == '!' || pat[from] == '^') { from += 1 }
+            let end: u64 = std.bytes.find_byte(pat, std.num.min(from + 1, pat.len()), pat.len(), ']')
+            if end == pat.len() { return .Some("unclosed character class; missing ']'") }
+            i = end + 1
+            continue
+        }
+        if pat[i] == '{' { depth += 1 }
+        if pat[i] == '}' {
+            if depth == 0 { return .Some("unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)") }
+            depth -= 1
+        }
+        i += 1
+    }
+    if depth > 0 { return .Some("unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)") }
+    .None
+}
+
 test "globs" {
     assert glob(b"*.txt", b"a.txt")
     assert !glob(b"*.txt", b"a.md")
@@ -172,18 +299,24 @@ test "globs" {
     assert glob(b"*a*b*", b"xxaxxbxx")
     assert !glob(b"*a*a*a*a*a*b", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     assert glob(b"foo\\*bar", b"foo*bar")
+    assert glob(b"[[:digit:]_]x", b"7x")
+    assert !glob(b"[^[:digit:]_]x", b"7x")
+    assert expand(b"a{b,c{d,e}}f").len() == 3
+    assert expand(b"{a")[0] == b"{a"
+    assert bad_glob(b"[a").is_some()
+    assert bad_glob(b"{a,[}]}").is_none()
 }
 
 /// One ignore file at `/repo`, asked about `/repo/<path>`.
 priv fn ignored(rules: str, path: str, is_dir: bool) -> bool {
     let full: Vec<u8> = std.bytes.of_str("/repo/$path")
     let slash: u64 = std.bytes.rfind_byte(full, '/') ?? 0
-    let set = IgnoreSet { rules: parse_ignore(std.bytes.of_str(rules)), skip: 6, prefix: [], parent: .None }
-    is_ignored([set], [], .None, full, full.view_of()[slash + 1..], is_dir)
+    let set = IgnoreSet { rules: parse_ignore(std.bytes.of_str(rules), false), skip: 6, prefix: [], parent: .None }
+    ignored_by([(2, set)], [], Chains { heads: [.None, .None, .None, .None] }, full, full.view_of()[slash + 1..], is_dir) ?? false
 }
 
 test "ignore rules" {
-    let rules: str = "*.log\n/build/\nout/\n!keep.log\ndocs/**\na/**/z\n# note\n"
+    let rules: str = "*.log\n/build/\nout/\n!keep.log\ndocs/**\na/**/z\n# note\n!\n*.{tmp,bak}\n"
     assert ignored(rules, "a/b/c.log", false)
     assert !ignored(rules, "deep/keep.log", false)
     assert ignored(rules, "build", true)
@@ -195,4 +328,5 @@ test "ignore rules" {
     assert ignored(rules, "a/z", false)
     assert ignored(rules, "a/b/c/z", false)
     assert !ignored(rules, "a/b/c/zz", false)
+    assert ignored(rules, "x/y.bak", false)
 }

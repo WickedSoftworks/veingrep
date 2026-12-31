@@ -58,7 +58,7 @@ pub fn Filter.of(re: Regex) -> Option<Filter> {
     for p in f.places { if p.class is .Some(c) { passing = passing * share(f.classes[c].bits) / 1000 } }
     // Measured on the Blood repository: where the filter stops being
     // faster than `Dfa.matching_lines`. A line it is not sure of costs more.
-    if passing > (if f.exact { 20000 } else { 2000 }) { .None } else { .Some(f) }
+    if passing > (if f.exact || re.multiline { 20000 } else { 2000 }) { .None } else { .Some(f) }
 }
 
 priv fn Filter.places_of(re: Regex) -> Filter {
@@ -69,14 +69,14 @@ priv fn Filter.places_of(re: Regex) -> Filter {
     while f.places.len() < MAX_PLACES {
         let (atoms, done, looks) = consuming(re, states)
         if looks { simple = false }
-        if done { f.exact = simple; break }
+        if done { f.exact = simple && !re.multiline; break }
         if atoms.is_empty() || atoms.len() > 256 { break }
         let bits: [u64; 2] = [0, 0]
         let place = Place { class: .None, wide: false }
         for pc in atoms {
             let own: [u64; 2] = [0, 0]
             for b: u64 in 0..128 {
-                if b != 10 && accepts(re, pc, b.to_u32()) { own[b / 64] |= 1u64 << (b % 64) }
+                if b.to_u32() != re.eol && accepts(re, pc, b.to_u32()) { own[b / 64] |= 1u64 << (b % 64) }
             }
             // Different sets side by side (`ab|cd`) also let mixtures through.
             if pc != atoms[0] && (own[0] != bits[0] || own[1] != bits[1]) { simple = false }
@@ -91,7 +91,6 @@ priv fn Filter.places_of(re: Regex) -> Filter {
         for pc in atoms {
             match re.insts[pc.to_u64()] {
                 .Char(_, to) => states.push(to),
-                .Any(to) => states.push(to),
                 .Set(_, to) => states.push(to),
                 _ => (),
             }
@@ -119,24 +118,21 @@ priv fn consuming(re: Regex, states: [u32]) -> (Vec<u32>, bool, bool) {
         match re.insts[pc.to_u64()] {
             .Match => done = true,
             .Split(a, b) => { stack.push(a); stack.push(b) },
-            .At(_, to) => { looks = true; stack.push(to) },
+            .At(_, _, to) => { looks = true; stack.push(to) },
+            .Save(_, to) => stack.push(to),
             _ => atoms.push(pc),
         }
     }
     (atoms, done, looks)
 }
 
-/// Whether the instruction may read a character above ASCII. Says yes
-/// when unsure: some of those fold to ASCII letters.
+/// Whether the instruction may read a character above ASCII.
 priv fn may_be_wide(re: Regex, pc: u32) -> bool {
     match re.insts[pc.to_u64()] {
-        .Char(want, _) => want >= 128 || re.ignore_case,
+        .Char(want, _) => want >= 128,
         .Set(i, _) => {
-            let set: CharSet = re.sets[i.to_u64()]
-            if set.negated || re.ignore_case { return true }
-            for r in set.ranges { if r.hi >= 128 { return true } }
-            for k in set.kinds { if k.negated || k.kind != .Digit { return true } }
-            false
+            let ranges: [Range] = re.sets[i.to_u64()].ranges
+            !ranges.is_empty() && ranges[ranges.len() - 1].hi >= 128
         },
         _ => true,
     }
@@ -231,7 +227,7 @@ test "the filter never skips a matching line" {
     let data = std.bytes.of_str(text.repeat(3))
     for (p, fold) in [("TODO|FIXME", false), ("todo|fixme", true), ("error", true), ("[a-z]{10,100}", false), ("na.ve", true),
         ("caf\u{E9}", true), ("slash", true), ("kelvin", true), ("task", true), ("\\d\\d:\\d\\d:", false), ("\\bfox\\b|zzz", false), ("[^a-z ]{4}", false)] {
-        let re: Regex = compile(p, Syntax { ignore_case: fold })?
+        let re: Regex = compile([p.clone()], Syntax { ignore_case: fold })?
         let f: Filter = Filter.places_of(re)
         assert !f.places.is_empty()
         let want: Vec<(u64, u64)> = []
@@ -255,7 +251,7 @@ test "the filter never skips a matching line" {
 test "when the filter is sure" {
     for (p, fold, exact) in [("[a-z]{10,100}", false, true), ("error", true, true), ("TODO|FIXME", false, false),
         ("\\bfox", false, false), ("fox$", false, false), ("a[bc]d*", false, true), ("ab?c", false, false)] {
-        let re: Regex = compile(p, Syntax { ignore_case: fold })?
+        let re: Regex = compile([p.clone()], Syntax { ignore_case: fold })?
         let f: Filter = Filter.places_of(re)
         assert f.exact == exact
     }

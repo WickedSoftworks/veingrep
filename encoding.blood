@@ -1,0 +1,303 @@
+namespace veingrep
+
+// Text in other encodings, as UTF-8. The names and rules are those of
+// https://encoding.spec.whatwg.org, like ripgrep's.
+
+/// Every name of each encoding, its own first.
+priv const LABELS: [str; 40] = [
+    "utf-8 unicode-1-1-utf-8 unicode11utf8 unicode20utf8 utf8 x-unicode20utf8",
+    "ibm866 866 cp866 csibm866",
+    "iso-8859-2 csisolatin2 iso-ir-101 iso8859-2 iso88592 iso_8859-2 iso_8859-2:1987 l2 latin2",
+    "iso-8859-3 csisolatin3 iso-ir-109 iso8859-3 iso88593 iso_8859-3 iso_8859-3:1988 l3 latin3",
+    "iso-8859-4 csisolatin4 iso-ir-110 iso8859-4 iso88594 iso_8859-4 iso_8859-4:1988 l4 latin4",
+    "iso-8859-5 csisolatincyrillic cyrillic iso-ir-144 iso8859-5 iso88595 iso_8859-5 iso_8859-5:1988",
+    "iso-8859-6 arabic asmo-708 csiso88596e csiso88596i csisolatinarabic ecma-114 iso-8859-6-e iso-8859-6-i iso-ir-127 iso8859-6 iso88596 iso_8859-6 iso_8859-6:1987",
+    "iso-8859-7 csisolatingreek ecma-118 elot_928 greek greek8 iso-ir-126 iso8859-7 iso88597 iso_8859-7 iso_8859-7:1987 sun_eu_greek",
+    "iso-8859-8 csiso88598e csisolatinhebrew hebrew iso-8859-8-e iso-ir-138 iso8859-8 iso88598 iso_8859-8 iso_8859-8:1988 visual",
+    "iso-8859-8-i csiso88598i logical",
+    "iso-8859-10 csisolatin6 iso-ir-157 iso8859-10 iso885910 l6 latin6",
+    "iso-8859-13 iso8859-13 iso885913",
+    "iso-8859-14 iso8859-14 iso885914",
+    "iso-8859-15 csisolatin9 iso8859-15 iso885915 iso_8859-15 l9",
+    "iso-8859-16",
+    "koi8-r cskoi8r koi koi8 koi8_r",
+    "koi8-u koi8-ru",
+    "macintosh csmacintosh mac x-mac-roman",
+    "windows-874 dos-874 iso-8859-11 iso8859-11 iso885911 tis-620",
+    "windows-1250 cp1250 x-cp1250",
+    "windows-1251 cp1251 x-cp1251",
+    "windows-1252 ansi_x3.4-1968 ascii cp1252 cp819 csisolatin1 ibm819 iso-8859-1 iso-ir-100 iso8859-1 iso88591 iso_8859-1 iso_8859-1:1987 l1 latin1 us-ascii x-cp1252",
+    "windows-1253 cp1253 x-cp1253",
+    "windows-1254 cp1254 csisolatin5 iso-8859-9 iso-ir-148 iso8859-9 iso88599 iso_8859-9 iso_8859-9:1989 l5 latin5 x-cp1254",
+    "windows-1255 cp1255 x-cp1255",
+    "windows-1256 cp1256 x-cp1256",
+    "windows-1257 cp1257 x-cp1257",
+    "windows-1258 cp1258 x-cp1258",
+    "x-mac-cyrillic x-mac-ukrainian",
+    "gbk chinese csgb2312 csiso58gb231280 gb2312 gb_2312 gb_2312-80 iso-ir-58 x-gbk",
+    "gb18030",
+    "big5 big5-hkscs cn-big5 csbig5 x-x-big5",
+    "euc-jp cseucpkdfmtjapanese x-euc-jp",
+    "iso-2022-jp csiso2022jp",
+    "shift_jis csshiftjis ms932 ms_kanji shift-jis sjis windows-31j x-sjis",
+    "euc-kr cseuckr csksc56011987 iso-ir-149 korean ks_c_5601-1987 ks_c_5601-1989 ksc5601 ksc_5601 windows-949",
+    "utf-16be unicodefffe",
+    "utf-16le csunicode iso-10646-ucs-2 ucs-2 unicode unicodefeff utf-16",
+    "x-user-defined",
+    "auto none",
+]
+
+const BAD_CHAR: u32 = 0xFFFD
+
+/// How to read a file. The tables are only filled for one that needs them.
+pub struct Decoder {
+    /// Look for a byte-order mark.
+    marks: bool,
+    kind: Kind,
+    table: Vec<u32>,
+    /// A second table: JIS X 0212, or the runs of four-byte GB18030.
+    more: Vec<u32>,
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Raw, Utf8, Single, Gb18030, Big5, EucJp, Iso2022Jp, ShiftJis, EucKr, Utf16Be, Utf16Le, UserDefined }
+
+/// The encoding's own name, or `.None` if there is no such encoding.
+priv fn canonical(label: str) -> Option<str> {
+    let low: str = std.text.ascii_lower_str(label.trim())
+    for names in LABELS {
+        let all: Vec<str> = names.split(" ")
+        for n in all { if n == low { return .Some(if names == "auto none" { low } else { all[0].clone() }) } }
+    }
+    .None
+}
+
+pub fn known_encoding(label: str) -> bool { canonical(label).is_some() }
+
+pub fn Decoder.new(label: str) -> Decoder {
+    let d = Decoder { marks: true, kind: .Raw, table: [], more: [] }
+    let name: str = canonical(label) ?? "auto"
+    match name {
+        "auto" => {},
+        "utf-8" => d.kind = .Utf8,
+        "none" => d.marks = false,
+        "gbk" | "gb18030" => { d.kind = .Gb18030; fill(mut d.table, GB18030) },
+        "big5" => { d.kind = .Big5; fill(mut d.table, BIG5) },
+        "euc-jp" => { d.kind = .EucJp; fill(mut d.table, JIS0208); fill(mut d.more, JIS0212) },
+        "iso-2022-jp" => { d.kind = .Iso2022Jp; fill(mut d.table, JIS0208) },
+        "shift_jis" => { d.kind = .ShiftJis; fill(mut d.table, SHIFT_JIS) },
+        "euc-kr" => { d.kind = .EucKr; fill(mut d.table, EUC_KR) },
+        "utf-16be" => d.kind = .Utf16Be,
+        "utf-16le" => d.kind = .Utf16Le,
+        "x-user-defined" => d.kind = .UserDefined,
+        _ => {
+            d.kind = .Single
+            for (own, chars) in SINGLE_BYTE { if own == name || (own == "iso-8859-8" && name == "iso-8859-8-i") { fill(mut d.table, [chars.clone()]) } }
+        },
+    }
+    d
+}
+
+priv fn fill(mut table: Vec<u32>, rows: [str]) {
+    for row in rows { for c in row.chars() { let v: u32 = c; table.push(v) } }
+}
+
+/// `data` as UTF-8, or `.None` if it is best searched as it is.
+pub fn Decoder.decode(d: Decoder, data: [u8]) -> Option<std.bytes.Bytes> {
+    if d.marks {
+        if data.starts_with(b"\xFF\xFE") { return .Some(from_utf16(data[2..], true)) }
+        if data.starts_with(b"\xFE\xFF") { return .Some(from_utf16(data[2..], false)) }
+        if data.starts_with(b"\xEF\xBB\xBF") && d.kind != .Raw {
+            let rest = Decoder { marks: false, kind: d.kind, table: d.table.clone(), more: d.more.clone() }
+            return rest.decode(data[3..])
+        }
+    }
+    match d.kind {
+        .Raw => return .None,
+        .Utf8 => {
+            if std.bytes.is_valid_utf8(data) { return .None }
+            return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(std.text.from_utf8_lossy(data))))
+        },
+        .Utf16Le => return .Some(from_utf16(data, true)),
+        .Utf16Be => return .Some(from_utf16(data, false)),
+        _ => {},
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len() + data.len() / 2)
+    if d.kind == .Iso2022Jp { d.from_iso2022(data, mut out); return .Some(out) }
+    let at: u64 = 0
+    while at < data.len() {
+        // Plain ASCII is the same everywhere.
+        let from: u64 = at
+        while at < data.len() && data[at] < 128 { at += 1 }
+        if at > from { out.push_bytes(data[from..at]) }
+        if at < data.len() { at += d.wide(data, at, mut out) }
+    }
+    .Some(out)
+}
+
+/// Whether `data` starts with a UTF-8 mark that is to be left out.
+pub fn Decoder.mark(d: Decoder, data: [u8]) -> u64 { if d.marks && data.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 } }
+
+/// Whether what starts like `data` needs no decoding.
+pub fn Decoder.reads_as_is(d: Decoder, data: [u8]) -> bool {
+    d.kind == .Raw && !(d.marks && (data.starts_with(b"\xFF\xFE") || data.starts_with(b"\xFE\xFF")))
+}
+
+/// Broken characters become U+FFFD.
+priv fn from_utf16(data: [u8], little: bool) -> std.bytes.Bytes {
+    let units: Vec<u16> = Vec.with_capacity<u16>(data.len() / 2)
+    let at: u64 = 0
+    while at + 1 < data.len() {
+        units.push(if little { std.bytes.load_u16_le(data, at) } else { std.bytes.load_u16_be(data, at) })
+        at += 2
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(std.utf16.utf16_to_utf8_lossy(units))
+    if at < data.len() { out.push_str("\u{FFFD}") }
+    out
+}
+
+/// Decode the sequence at `at`, whose first byte is not ASCII; returns its
+/// length. A broken one gives U+FFFD and leaves an ASCII byte after it.
+priv fn Decoder.wide(d: Decoder, data: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 {
+    let a: u64 = data[at].to_u64()
+    let b: u64 = if at + 1 < data.len() { data[at + 1].to_u64() } else { 0 }
+    let c: u32 = BAD_CHAR
+    let len: u64 = 2
+    match d.kind {
+        .Single => { c = d.table[a - 128]; len = 1 },
+        .UserDefined => { c = 0xF700 + a.to_u32(); len = 1 },
+        .ShiftJis => {
+            if a == 0x80 { c = 0x80; len = 1 }
+            else if a >= 0xA1 && a <= 0xDF { c = 0xFF61 - 0xA1 + a.to_u32(); len = 1 }
+            else if a == 0xA0 || a > 0xFC { len = 1 }
+            else if b >= 0x40 && b != 0x7F && b <= 0xFC {
+                c = d.table[(a - (if a < 0xA0 { 0x81 } else { 0xC1 })) * 188 + b - (if b < 0x7F { 0x40 } else { 0x41 })]
+            }
+        },
+        .EucJp => {
+            if a == 0x8E { if b >= 0xA1 && b <= 0xDF { c = 0xFF61 - 0xA1 + b.to_u32() } }
+            else if a == 0x8F {
+                if b >= 0xA1 && b <= 0xFE {
+                    let third: u64 = if at + 2 < data.len() { data[at + 2].to_u64() } else { 0 }
+                    len = 3
+                    if third >= 0xA1 && third <= 0xFE { c = d.more[(b - 0xA1) * 94 + third - 0xA1] }
+                    else if third < 128 { len = 2 }
+                }
+            }
+            else if a < 0xA1 || a == 0xFF { len = 1 }
+            else if b >= 0xA1 && b <= 0xFE { c = d.table[(a - 0xA1) * 94 + b - 0xA1] }
+        },
+        .EucKr => {
+            if a == 0x80 || a == 0xFF { len = 1 }
+            else if b >= 0x41 && b <= 0xFE { c = d.table[(a - 0x81) * 190 + b - 0x41] }
+        },
+        .Big5 => {
+            if a == 0x80 || a == 0xFF { len = 1 }
+            else if (b >= 0x40 && b <= 0x7E) || (b >= 0xA1 && b <= 0xFE) {
+                // Four sequences stand for a letter and an accent.
+                if a == 0x88 && (b == 0x62 || b == 0x64 || b == 0xA3 || b == 0xA5) {
+                    let _ = out.push_scalar(if b < 0x80 { 0xCA } else { 0xEA })
+                    c = if b == 0x62 || b == 0xA3 { 0x304 } else { 0x30C }
+                } else { c = d.table[(a - 0x81) * 157 + b - (if b < 0x7F { 0x40 } else { 0x62 })] }
+            }
+        },
+        .Gb18030 => {
+            if a == 0x80 { c = 0x20AC; len = 1 }
+            else if a == 0xFF { len = 1 }
+            else if b >= 0x30 && b <= 0x39 {
+                let e: u64 = if at + 2 < data.len() { data[at + 2].to_u64() } else { 0 }
+                let f: u64 = if at + 3 < data.len() { data[at + 3].to_u64() } else { 0 }
+                if e >= 0x81 && e <= 0xFE && f >= 0x30 && f <= 0x39 {
+                    c = four_byte((a - 0x81) * 12600 + (b - 0x30) * 1260 + (e - 0x81) * 10 + f - 0x30)
+                    len = 4
+                } else {
+                    // Cut off at the end of the file, all of it is one mistake.
+                    len = if at + 2 >= data.len() || (e >= 0x81 && e <= 0xFE && at + 3 >= data.len()) { data.len() - at } else { 1 }
+                }
+            }
+            else if b >= 0x40 && b != 0x7F && b <= 0xFE { c = d.table[(a - 0x81) * 190 + b - (if b < 0x7F { 0x40 } else { 0x41 })] }
+        },
+        _ => len = 1,
+    }
+    if c == BAD_CHAR && len == 2 && (b < 128 || at + 1 >= data.len()) { len = 1 }
+    let _ = out.push_scalar(c)
+    len
+}
+
+priv fn four_byte(n: u64) -> u32 {
+    if n >= 189000 && n <= 1237575 { return (n - 189000 + 0x10000).to_u32() }
+    if n >= 39420 { return BAD_CHAR }
+    let i: u64 = 0
+    while i + 1 < GB18030_RUNS.len() && GB18030_RUNS[i + 1].0.to_u64() <= n { i += 1 }
+    let (first, c) = GB18030_RUNS[i]
+    if c == 0 { BAD_CHAR } else { c + n.to_u32() - first }
+}
+
+/// ISO-2022-JP switches between character sets with escape sequences.
+priv fn Decoder.from_iso2022(d: Decoder, data: [u8], mut out: std.bytes.Bytes) {
+    // 0 ASCII, 1 Roman, 2 half-width katakana, 3 two bytes per character.
+    let set: u64 = 0
+    // Two switches with nothing between them are a mistake.
+    let written: bool = false
+    let at: u64 = 0
+    while at < data.len() {
+        let a: u8 = data[at]
+        if a == 0x1B {
+            let next: Option<u64> = if at + 2 >= data.len() { .None }
+                else if data[at + 1] == '(' && data[at + 2] == 'B' { .Some(0) }
+                else if data[at + 1] == '(' && data[at + 2] == 'J' { .Some(1) }
+                else if data[at + 1] == '(' && data[at + 2] == 'I' { .Some(2) }
+                else if data[at + 1] == '$' && (data[at + 2] == '@' || data[at + 2] == 'B') { .Some(3) }
+                else { .None }
+            if next is .Some(n) {
+                if written { out.push_str("\u{FFFD}") }
+                written = true
+                set = n
+                at += 3
+                continue
+            }
+        }
+        written = false
+        let c: u32 = BAD_CHAR
+        at += 1
+        if a == 0x0E || a == 0x0F || a == 0x1B || a >= 128 {}
+        else if set < 2 { c = if set == 1 && a == 0x5C { 0xA5 } else if set == 1 && a == 0x7E { 0x203E } else { a.to_u32() } }
+        else if set == 2 { if a >= 0x21 && a <= 0x5F { c = 0xFF61 - 0x21 + a.to_u32() } }
+        else if a >= 0x21 && a <= 0x7E && at < data.len() && data[at] != 0x1B {
+            let b: u8 = data[at]
+            at += 1
+            if b >= 0x21 && b <= 0x7E { c = d.table[(a - 0x21).to_u64() * 94 + (b - 0x21).to_u64()] }
+        }
+        let _ = out.push_scalar(c)
+    }
+}
+
+/// `text` read as `encoding`.
+priv fn decoded(encoding: str, text: [u8]) -> str fails { std.Malformed } {
+    if Decoder.new(encoding).decode(text) is .Some(out) { out.to_str()? } else { "as it is" }
+}
+
+test "encodings" {
+    assert decoded("latin1", b"caf\xE9 \x80")? == "café €"
+    assert decoded("KOI8-R", b"\xF0\xD2")? == "Пр"
+    assert decoded("shift_jis", b"\x93\xFA\x96\x7B \xB1")? == "日本 ｱ"
+    assert decoded("euc-jp", b"\xC6\xFC\xCB\xDC \x8E\xB1 \x8F\xB0\xA1")? == "日本 ｱ 丂"
+    assert decoded("iso-2022-jp", b"\x1B$BF|K\\\x1B(B ok")? == "日本 ok"
+    assert decoded("gbk", b"\xC4\xE3\xBA\xC3 \x80")? == "你好 €"
+    assert decoded("gb18030", b"\x81\x30\x81\x30 \x90\x30\x81\x30")? == "\u{80} \u{10000}"
+    assert decoded("big5", b"\xA7\x41\xA6\x6E \x88\x62")? == "你好 Ê\u{304}"
+    assert decoded("euc-kr", b"\xC7\xD1\xB1\xDB")? == "한글"
+    // A broken character does not swallow the ASCII one after it.
+    assert decoded("gbk", b"\x81\x20a")? == "\u{FFFD} a"
+}
+
+test "byte-order marks" {
+    assert decoded("auto", b"\xFF\xFEf\0n\0")? == "fn"
+    assert decoded("latin1", b"\xFE\xFF\0f\0n")? == "fn"
+    assert decoded("none", b"\xFF\xFEf\0")? == "as it is"
+    // An odd last byte is a broken character.
+    assert decoded("auto", b"\xFF\xFEa\0b")? == "a\u{FFFD}"
+    assert decoded("auto", b"fn")? == "as it is"
+    assert Decoder.new("auto").mark(b"\xEF\xBB\xBFfn") == 3
+}

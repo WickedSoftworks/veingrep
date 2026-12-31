@@ -1,0 +1,2 @@
+# The same line endings everywhere, also in Windows checkouts.
+* text=auto eol=lf
