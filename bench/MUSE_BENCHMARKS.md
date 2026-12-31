@@ -1,7 +1,7 @@
 # Muse's benchmarks, run on both versions
 
 Run on 2026-12-30 on an Apple M5 Pro (plugged in, Muse stopped, other apps open), one script at a
-time. `main` is commit `efbe8be` (Muse's build, byte for byte) and `improvements` is `75130e3`.
+time. `main` is commit `c8b34ca` (Muse's build, byte for byte) and `improvements` is `7f6475e`.
 Compared with bgrep 0.1.9 and ripgrep 15.2.0.
 
 The scripts are Muse's, from `/tmp`, with only the paths to the program and scratch files changed.
@@ -35,7 +35,7 @@ bgrep and rg were timed again beside each version; the table shows their times f
   every file that is not valid UTF-8. On a real UTF-16 file containing `fn`, rg finds it and both
   versions miss it. `bench/parity.py` has no UTF-16 file, so its 50 of 50 does not cover this.
 
-**Update, same day:** with UTF-16 support added after `75130e3`, 14 of 14 pass (raw output at the
+**Update, same day:** with UTF-16 support added after `7f6475e`, 14 of 14 pass (raw output at the
 end) and `bench/parity.py` now covers byte-order marks. In 11 alternating runs of each build, no
 search changed by more than 0.6 ms. The table above was not rerun.
 
