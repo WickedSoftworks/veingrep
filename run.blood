@@ -8,6 +8,10 @@ const BIG_FILE: u64 = 8388608
 const BATCH: u64 = 16
 /// Output is written in pieces of about this size.
 const WRITE: u64 = 262144
+/// Rows of a large file are looked for in pieces of at least this size.
+const SMALL_PIECE: u64 = 131072
+/// Pieces that a worker counts the lines of at a time.
+const GROUP: u64 = 8
 
 /// All there is to know about one run. Read-only, shared by all workers.
 pub struct Job {
@@ -88,7 +92,7 @@ priv fn Job.search(job: Job, mut t: Tools, path: str, raw: [u8], explicit: bool,
     if t.gave_up {
         t.gave_up = false
         r.failed = true
-        r.errors.push("$path: PCRE2: error matching: match limit exceeded")
+        r.errors.push(gave_up_on(path))
     }
     if timer is .Some(clock) { o.tally.nanos = clock.elapsed_ns() }
     if o.begun { push_end(mut r.out, job.m.print, path, o.tally, o.binary) }
@@ -96,6 +100,8 @@ priv fn Job.search(job: Job, mut t: Tools, path: str, raw: [u8], explicit: bool,
     r.tally.add(o.tally)
     if r.out.len() == start { r.out.truncate(before) }
 }
+
+priv fn gave_up_on(path: str) -> str { "$path: PCRE2: error matching: match limit exceeded" }
 
 /// The bytes to search instead of `raw`, if there are any.
 priv fn Job.unpack(job: Job, path: str, raw: [u8]) -> Option<Vec<u8>> needs { std.sys.Process } fails { UsageError } {
@@ -355,7 +361,49 @@ priv fn Job.look_ahead(job: Job, mut t: Tools, data: [u8]) needs { std.tasks.Tas
 /// Whether pieces of a file can be searched on their own.
 priv fn Job.splits(job: Job) -> bool {
     let p: Print = job.m.print
-    !job.zip && job.threads > 1 && !job.m.multiline && job.m.mode != .Json && job.max_bytes.is_none() && p.max_count.is_none() && !p.stop_on_nonmatch && p.before == 0 && p.after == 0 && !p.passthru
+    !job.zip && !job.m.multiline && job.max_bytes.is_none() && p.max_count.is_none() && !p.stop_on_nonmatch && p.before == 0 && p.after == 0 && !p.passthru
+}
+
+/// The output for a piece of a large file: the first `size` bytes of `out`,
+/// a buffer of the worker `owner`.
+priv struct Sheet { out: std.bytes.Bytes, size: u64, owner: u64 }
+
+/// Pieces that are done but wait for an earlier one.
+priv struct Shelf {
+    ready: Vec<Option<Sheet>>,
+    next: u64,
+    /// Someone is writing.
+    busy: bool,
+    /// Something was written.
+    begun: bool,
+    /// Buffers to use again, for each worker its own: those are still in the
+    /// cache of its core.
+    spare: Vec<Vec<std.bytes.Bytes>>,
+    error: Option<std.sys.IoError>,
+}
+
+/// What can be written now, unless someone else is at it.
+priv fn Shelf.take(mut d: Shelf) -> Vec<Sheet> {
+    let out: Vec<Sheet> = []
+    if d.busy { return out }
+    while d.next < d.ready.len() {
+        let .Some(b) = Option.take(mut d.ready[d.next]) else { break }
+        out.push(move b)
+        d.next += 1
+    }
+    d.busy = !out.is_empty()
+    out
+}
+
+priv fn Shelf.put_back(mut d: Shelf, move written: Vec<Sheet>, begun: bool, move error: Option<std.sys.IoError>) {
+    for s in move written {
+        let Sheet { out, size, owner } = move s
+        if size > 0 { d.spare[owner].push(move out) }
+    }
+    d.begun = begun
+    // After an error, nobody writes any more.
+    d.busy = error.is_some()
+    if error.is_some() { d.error = move error }
 }
 
 /// Search one large file in parallel pieces that end at line ends. If it
@@ -367,7 +415,10 @@ priv fn Job.search_big(job: Job, data: [u8], path: str, mut all: Report) -> bool
     let timer: Option<std.time.Timer> = if job.timed { .Some(std.time.Timer.start()) } else { .None }
     let sum = Tally { files: 1, searched: data.len() }
     let binary = std.sync.Atomic.new(false)
-    let size: u64 = std.num.max(data.len() / 64, PIECE)
+    let gave_up = std.sync.Atomic.new(false)
+    let rows: bool = m.mode == .Matches || m.mode == .Json
+    // Rows are written from small pieces, so that they stay in the cache.
+    let size: u64 = if rows { std.num.max(data.len() / 4096, SMALL_PIECE) } else { std.num.max(data.len() / 64, PIECE) }
     let pieces: Vec<(u64, u64)> = []
     let start: u64 = 0
     while start < data.len() {
@@ -376,7 +427,7 @@ priv fn Job.search_big(job: Job, data: [u8], path: str, mut all: Report) -> bool
         pieces.push((start, end))
         start = end
     }
-    if m.mode != .Matches {
+    if !rows {
         let lists: bool = m.mode == .FilesWithMatches || m.mode == .FilesWithoutMatch
         let stop = std.sync.Atomic.new(false)
         let stats: bool = m.print.stats
@@ -384,6 +435,7 @@ priv fn Job.search_big(job: Job, data: [u8], path: str, mut all: Report) -> bool
             let own = Tally {}
             if lists && !stats && stop.load(std.sync.Ordering.Relaxed) { return (0, own) }
             let t = Tools.new(m)
+            defer { if t.gave_up { gave_up.store(true, std.sync.Ordering.Relaxed) } }
             let part: [u8] = data[pieces[i].0..pieces[i].1]
             if !lists {
                 if wary && std.bytes.find_byte(part, 0, part.len(), 0) < part.len() { binary.store(true, std.sync.Ordering.Relaxed) }
@@ -397,6 +449,7 @@ priv fn Job.search_big(job: Job, data: [u8], path: str, mut all: Report) -> bool
             (1, own)
         })
         if binary.load(std.sync.Ordering.Relaxed) { return false }
+        if gave_up.load(std.sync.Ordering.Relaxed) { job.complain(mut all, gave_up_on(path)) }
         let n: u64 = 0
         for c in counts { n += c.0; sum.add(c.1) }
         if n > 0 { sum.files_matched = 1 }
@@ -410,43 +463,94 @@ priv fn Job.search_big(job: Job, data: [u8], path: str, mut all: Report) -> bool
     }
     // Line numbers first, so that each piece can print its own.
     let numbers: bool = m.print.line_number
-    let newlines: Vec<u64> = std.tasks.for_n_bounded(pieces.len(), job.threads, |i: u64| -> u64 {
-        let part: [u8] = data[pieces[i].0..pieces[i].1]
-        if wary && std.bytes.find_byte(part, 0, part.len(), 0) < part.len() { binary.store(true, std.sync.Ordering.Relaxed) }
-        if numbers { std.bytes.count_byte(part, m.print.eol) } else { 0 }
+    // This is so quick that each worker takes several pieces at a time.
+    let newlines: Vec<Vec<u64>> = std.tasks.for_n_bounded((pieces.len() + GROUP - 1) / GROUP, job.threads, |i: u64| -> Vec<u64> {
+        let own: Vec<u64> = []
+        for (from, to) in pieces[i * GROUP..std.num.min((i + 1) * GROUP, pieces.len())] {
+            let part: [u8] = data[from..to]
+            if wary && std.bytes.find_byte(part, 0, part.len(), 0) < part.len() { binary.store(true, std.sync.Ordering.Relaxed) }
+            own.push(if numbers { std.bytes.count_byte(part, m.print.eol) } else { 0 })
+        }
+        own
     })
     if binary.load(std.sync.Ordering.Relaxed) { return false }
     let lines: Vec<u64> = []
     let line: u64 = 1
-    for n in newlines { lines.push(line); line += n }
+    for own in newlines { for n in own { lines.push(line); line += n } }
     let prefix: Vec<u8> = row_prefix(m, path)
-    let results: Vec<(std.bytes.Bytes, Tally)> = std.tasks.for_n_bounded(pieces.len(), job.threads, |i: u64| -> (std.bytes.Bytes, Tally) {
+    // What comes before the first piece that has something to show.
+    let first = std.bytes.Bytes.new()
+    let between: u64 = if all.printed && m.print.heading && m.print.path { job.between.len() } else { 0 }
+    first.push_bytes(job.between[..between])
+    if m.mode == .Json { push_begin(mut first, m.print, path) } else if m.print.heading && m.print.path { push_path_line(mut first, m.print, path) }
+    let above: u64 = printed_size(m.print, first.view_of()[between..])
+    let quick: bool = emits_json(m)
+    let heads: Heads = Heads.new(m.print, path)
+    let ready: Vec<Option<Sheet>> = []
+    for _ in pieces { ready.push(.None) }
+    let workers: u64 = std.num.min(job.threads, pieces.len())
+    let spare: Vec<Vec<std.bytes.Bytes>> = []
+    for _ in 0..workers { spare.push([]) }
+    let shelf = std.sync.Mutex.new(Shelf { ready, next: 0, busy: false, begun: false, spare, error: .None })
+    let next = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(false)
+    let tallies: Vec<Tally> = std.tasks.for_n_bounded(workers, workers, |owner: u64| -> Tally {
         let own = Tally {}
         let t = Tools.new(m)
         let out = std.bytes.Bytes.new()
-        let part: [u8] = data[pieces[i].0..pieces[i].1]
-        if m.plain { emit_lines(m, mut t, part, prefix, lines[i], mut out) } else {
-            let g = Pager.within(lines[i], pieces[i].0)
-            g.run(m, mut t, part, path, 0, true, mut out)
-            own.lines = g.tally.lines
-            own.matches = g.tally.matches
+        while !stop.load(std.sync.Ordering.Relaxed) {
+            let i: u64 = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if i >= pieces.len() { break }
+            let part: [u8] = data[pieces[i].0..pieces[i].1]
+            let end: u64 = 0
+            if quick { end = emit_json(m, mut t, part, heads, lines[i], pieces[i].0, mut out, mut own) } else { out.clear() }
+            if m.plain { emit_lines(m, mut t, part, prefix, lines[i], mut out) } else if !quick {
+                let g = Pager.within(lines[i], pieces[i].0)
+                g.run(m, mut t, part, path, 0, true, mut out)
+                own.lines += g.tally.lines
+                own.matches += g.tally.matches
+            }
+            if t.gave_up { gave_up.store(true, std.sync.Ordering.Relaxed) }
+            if !quick { end = out.len() }
+            own.printed += if quick { end } else { printed_size(m.print, out) }
+            let full: std.bytes.Bytes = if end == 0 { std.bytes.Bytes.new() } else { std.mem.replace(mut out, std.bytes.Bytes.new()) }
+            let mine: Vec<Sheet> = shelf.with { mut d =>
+                d.ready[i] = .Some(Sheet { out: move full, size: end, owner })
+                if end > 0 { out = d.spare[owner].pop() ?? std.bytes.Bytes.new() }
+                d.take()
+            }
+            while !mine.is_empty() {
+                let begun: bool = shelf.with { mut d => d.begun }
+                let error: Option<std.sys.IoError> = .None
+                for s in mine {
+                    if s.size == 0 { continue }
+                    if !job.quiet && error.is_none() {
+                        error = try { if !begun { std.sys.Stdio.write_out(first)? }; std.sys.Stdio.write_out(s.out.view_range(0, s.size))?; .None } catch { e => .Some(e) }
+                    }
+                    begun = true
+                }
+                if error.is_some() { stop.store(true, std.sync.Ordering.Relaxed) }
+                mine = shelf.with { mut d => d.put_back(move mine, begun, move error); d.take() }
+            }
         }
-        (out, own)
+        own
     })
-    let first = std.bytes.Bytes.new()
-    if m.print.heading && m.print.path { push_path_line(mut first, m.print, path) }
-    for (out, own) in results {
-        if out.is_empty() { continue }
-        if sum.files_matched == 0 { sum.files_matched = 1; sum.printed = printed_size(m.print, first) }
-        sum.printed += printed_size(m.print, out)
-        sum.add(own)
-        if !all.found || !first.is_empty() { job.print(mut all, first)? }
-        first.clear()
+    let end: Shelf = std.sync.Mutex.into_inner(move shelf)
+    if end.error is .Some(e) { fail e.clone() }
+    if gave_up.load(std.sync.Ordering.Relaxed) { job.complain(mut all, gave_up_on(path)) }
+    for own in tallies { sum.add(own) }
+    if end.begun {
+        sum.files_matched = 1
+        sum.printed += above
         all.found = true
-        if !job.quiet { std.sys.Stdio.write_out(out)? }
         all.printed = true
     }
     if timer is .Some(clock) { sum.nanos = clock.elapsed_ns() }
+    if end.begun && m.mode == .Json {
+        first.clear()
+        push_end(mut first, m.print, path, sum, .None)
+        if !job.quiet { std.sys.Stdio.write_out(first)? }
+    }
     all.tally.add(sum)
     true
 }

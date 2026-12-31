@@ -27,8 +27,11 @@ The README lists the ones that users may notice. The rest:
 - `MAC_READERS` (5) was tuned on one M5 Pro. Try other values on other Macs.
 - Files of 8 MiB or more found by a folder walk are searched by one worker. Only files named
   directly are split up.
-- One large file is searched on one thread with `-A -B -C`, `--json`, `-m`, `-P -U`, and `-U -v`.
-  `--json` on a 54 MB log takes 130 ms, more than anything else measured there.
+- One large file is searched on one thread with `-A -B -C`, `-m`, `--passthru`, `-P -U`, and `-U -v`.
+- Matches and `--json` in a large file are searched in pieces of 128 KiB or more, and each piece is
+  written as soon as those before it are. Smaller pieces keep the output in the processor's cache,
+  but handing them out costs time: with few or no matches such a search takes about 0.2 ms longer
+  than it did with 64 pieces.
 - A file in another encoding is converted whole, on one thread, before it is searched.
 - `filter.blood` skips most of the data for patterns with no required text. Patterns it judges too
   loose (`[a-z]{5}`, `a|e`, `\w+\s+\w+`) still step through every byte. Its two cutoffs were measured
