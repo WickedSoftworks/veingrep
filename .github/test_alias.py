@@ -6,6 +6,7 @@ import os, pty, select, shutil, subprocess, sys, tempfile, time
 MAC = sys.platform == "darwin"
 FILES = {"bash": ".bash_profile" if MAC else ".bashrc", "zsh": ".zshrc", "fish": ".config/fish/conf.d/vg.fish"}
 GREP, LOOK = "[y/N] ", "[f/i/N] "
+ICON = "\uf043"  # what --icons shows for .blood files
 failed = 0
 
 def check(name, got, want=True):
@@ -38,6 +39,8 @@ for name in FILES:
     print("==", name)
     home = tempfile.mkdtemp()
     env = {k: v for k, v in os.environ.items() if k not in ("ZDOTDIR", "XDG_CONFIG_HOME", "VG_ALIAS_GREP", "VG_ALIAS_VG")} | {"HOME": home, "SHELL": shell, "TERM": "dumb"}
+    # Else zsh stops to ask about the rights of folders on GitHub's Linux systems.
+    env["skip_global_compinit"] = "1"
     file = os.path.join(home, FILES[name])
     real = os.path.join(home, "dotfiles")
     os.makedirs(os.path.dirname(file), exist_ok=True)
@@ -45,7 +48,7 @@ for name in FILES:
     os.symlink(real, file)
     code = os.path.join(home, "code")
     os.mkdir(code)
-    with open(os.path.join(code, "main.rs"), "w") as f: f.write("word\n")
+    with open(os.path.join(code, "main.blood"), "w") as f: f.write("word\n")
     lines = lambda: open(file).read().splitlines()
     new = ["-l", "-i"] if MAC else ["-i"]
     vg = "vg " + env["VG_VERSION"]
@@ -74,15 +77,15 @@ for name in FILES:
     check("command grep is not", vg not in run("command grep --version", *new))
     check("nor is grep in a script", vg not in run("grep --version"))
     status, out = on_terminal([shell, *new, "-c", "vg word"], env, code)
-    check("vg shows icons on a terminal", "\ue7a8 main.rs" in out or out)
+    check("vg shows icons on a terminal", ICON + " main.blood" in out or out)
     status, out = on_terminal([shell, *new, "-c", "vg -l word | cat"], env, code)
-    check("but not in a pipe", ("main.rs" in out and "\ue7a8" not in out) or out)
-    check("nor in a file", run("vg -l word", *new), "main.rs")
-    check("options get through", run("vg -c -e 'w.r[d]' -- main.rs", *new), "1")
+    check("but not in a pipe", ("main.blood" in out and ICON not in out) or out)
+    check("options get through", run("vg -c -e 'w.r[d]' -- main.blood", *new), "main.blood:1")
+    check("grep has no icons", run("grep --color=always -l word", *new) == run("command vg --color=always -l word", *new) != run("vg --color=always -l word", *new))
 
     check("fancy instead of icons", install(VG_ALIAS_VG="fancy"), (0, False, False, 4))
     status, out = on_terminal([shell, *new, "-c", "vg word"], env, code)
-    check("the last choice counts", ("main.rs  1 match" in out and "\ue7a8" not in out) or out)
+    check("the last choice counts", ("main.blood  1 match" in out and ICON not in out) or out)
     os.remove(os.path.join(home, ".local/bin/vg"))
     check("without vg, grep is the real one", run("echo word | grep -c word", *new), "1")
     shutil.rmtree(home)
