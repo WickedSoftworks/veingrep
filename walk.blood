@@ -240,10 +240,25 @@ priv fn sets_above(w: Walk, root: str, mut steps: Vec<Step>) -> (Vec<IgnoreSet>,
 }
 
 /// Every file to search under the folder `root`, in a repeatable order.
-/// Each round lists one level of the tree in parallel.
 pub fn collect(w: Walk, root: str, mut errors: Vec<str>, mut notes: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let t: Tree = Tree.at(w, root)
     let files: Vec<str> = []
-    if w.max_depth == .Some(0) { return files }
+    while !t.level.is_empty() { files.append_move(t.next(w, mut errors, mut notes)) }
+    files
+}
+
+/// A folder that is listed level by level.
+pub struct Tree {
+    rules: Rules,
+    /// The ignore files so far, and with `--follow` the folders.
+    sets: Vec<IgnoreSet>,
+    steps: Vec<Step>,
+    /// The folders to list next, and how deep they are.
+    pub level: Vec<Dir>,
+    depth: u64,
+}
+
+pub fn Tree.at(w: Walk, root: str) -> Tree needs { std.sys.Fs } {
     let steps: Vec<Step> = []
     let (sets, above, repo) = sets_above(w, root, mut steps)
     // Globs and the like are about paths from the current folder.
@@ -266,32 +281,36 @@ pub fn collect(w: Walk, root: str, mut errors: Vec<str>, mut notes: Vec<str>) ->
             start = .Some(steps.len() - 1)
         }
     }
-    let level: Vec<Dir> = [Dir { path: root.clone(), above, in_repo: repo || !w.needs_git, step: start }]
-    let depth: u64 = 1
-    let readers: u64 = reader_count(w.threads)
-    while !level.is_empty() {
-        let listed: Vec<Listing> = std.tasks.for_n_bounded(level.len(), readers, |i: u64| -> Listing { list(w, r, level[i], sets, steps) })
-        let next: Vec<Dir> = []
-        let i: u64 = 0
-        let deeper: bool = w.max_depth.is_none() || depth < (w.max_depth ?? 0)
-        for l in move listed {
-            let parent: Option<u64> = level[i].step
-            i += 1
-            let Listing { files: found, dirs, own, above: chains, in_repo, errors: bad, notes: said } = move l
-            for e in move bad { errors.push(move e) }
-            for n in move said { notes.push(move n) }
-            for (k, set) in move own { sets.push(move set); chains.heads[k] = .Some(sets.len() - 1) }
-            for f in move found { files.push(move f) }
-            if !deeper { continue }
-            for (path, dev, inode) in move dirs {
-                let step: Option<u64> = .None
-                if w.follow { steps.push(Step { dev, inode, path: path.clone(), parent }); step = .Some(steps.len() - 1) }
-                next.push(Dir { path: move path, above: chains, in_repo, step })
-            }
+    let level: Vec<Dir> = []
+    if w.max_depth != .Some(0) { level.push(Dir { path: root.clone(), above, in_repo: repo || !w.needs_git, step: start }) }
+    Tree { rules: r, sets, steps, level, depth: 1 }
+}
+
+/// List the next level in parallel, and give its files.
+pub fn Tree.next(mut t: Tree, w: Walk, mut errors: Vec<str>, mut notes: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let files: Vec<str> = []
+    let now: Tree = t
+    let listed: Vec<Listing> = std.tasks.for_n_bounded(now.level.len(), reader_count(w.threads), |i: u64| -> Listing { list(w, now.rules, now.level[i], now.sets, now.steps) })
+    let next: Vec<Dir> = []
+    let i: u64 = 0
+    let deeper: bool = w.max_depth.is_none() || t.depth < (w.max_depth ?? 0)
+    for l in move listed {
+        let parent: Option<u64> = t.level[i].step
+        i += 1
+        let Listing { files: found, dirs, own, above: chains, in_repo, errors: bad, notes: said } = move l
+        for e in move bad { errors.push(move e) }
+        for n in move said { notes.push(move n) }
+        for (k, set) in move own { t.sets.push(move set); chains.heads[k] = .Some(t.sets.len() - 1) }
+        for f in move found { files.push(move f) }
+        if !deeper { continue }
+        for (path, dev, inode) in move dirs {
+            let step: Option<u64> = .None
+            if w.follow { t.steps.push(Step { dev, inode, path: path.clone(), parent }); step = .Some(t.steps.len() - 1) }
+            next.push(Dir { path: move path, above: chains, in_repo, step })
         }
-        level = next
-        depth += 1
     }
+    t.level = next
+    t.depth += 1
     files
 }
 

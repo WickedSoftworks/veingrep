@@ -238,9 +238,14 @@ priv fn link_of(opts: Options, cwd: str) -> Option<Link> needs { std.sys.Env, st
 
 // ---- running ---------------------------------------------------------
 
-/// Something to search: files, one large file, or standard input.
+/// How many files `--quiet` tries before it lists the whole folder.
+const QUIET_FILES: u64 = 512
+
+/// Something to search: files, one large file, a folder that is not listed
+/// yet, or standard input.
 priv struct Task {
     files: Vec<str> = [],
+    folder: Option<str> = .None,
     /// The user named them.
     explicit: bool = false,
     large: Option<u64> = .None,
@@ -301,6 +306,7 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
                 git_wide = false
             }
             one_file = false
+            if opts.quiet && !opts.stats && !mixed && opts.sort == .None && opts.mode.searches() && opts.mode != .Json { tasks.push(Task { folder: .Some(path) }); continue }
             let files: Vec<str> = collect(walk, path, mut warnings, mut notes)
             if mixed { flat.append_move(move files); continue }
             if !files.is_empty() { tasks.push(Task { files: sort_files(move files, opts.sort, false) }) }
@@ -329,14 +335,30 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
     }
     // Nothing can match, so there is not even a summary.
     if opts.max_count == .Some(0) || (patterns.is_empty() && !opts.invert) { return if all.failed { 2 } else { 1 } }
+    let listed: u64 = 0
     for t in tasks {
         if all.found && job.one_is_enough { break }
-        if t.files.is_empty() { search_stdin(job, mut all)? } else if t.large is .Some(size) {
+        if t.folder is .Some(path) {
+            // One match is enough, so search each level before the next.
+            let tree: Tree = Tree.at(walk, path)
+            let seen: u64 = 0
+            while !tree.level.is_empty() && !(all.found && job.one_is_enough) {
+                let wrong: Vec<str> = []
+                let said: Vec<str> = []
+                let files: Vec<str> = tree.next(walk, mut wrong, mut said)
+                while seen + files.len() > QUIET_FILES && !tree.level.is_empty() { files.append_move(tree.next(walk, mut wrong, mut said)) }
+                seen += files.len()
+                if opts.debug { for n in said { std.sys.Stdio.eprintln("vg: $n") } }
+                for e in wrong { job.complain(mut all, e) }
+                search_files(job, files, false, mut all)?
+            }
+            listed += seen
+        } else if t.files.is_empty() { search_stdin(job, mut all)? } else if t.large is .Some(size) {
             let r = try { search_named(job, t.files[0], size, mut all)? }
             if r is .Err(e) { job.complain(mut all, "${t.files[0]}: ${why(e)}") }
         } else { search_files(job, t.files, t.explicit, mut all)? }
     }
-    if tasks.is_empty() && implicit {
+    if implicit && (tasks.is_empty() || (tasks[0].folder.is_some() && listed == 0)) {
         job.complain(mut all, "No files were searched, which means vg probably applied a filter you didn't expect.\nRunning with --debug will show why files are being skipped.")
     }
     if opts.stats || job.m.mode == .Json {
