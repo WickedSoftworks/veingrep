@@ -8,7 +8,8 @@ change, and `bench/bench.py` before claiming a speedup.
 
 - `\d` matches ASCII digits only. `\w` uses Blood's alphanumeric table plus `_` and U+0300-036F, so
   a few unusual characters differ (it accepts `²`, and rejects `‿`).
-- UTF-16 files are treated as binary. ripgrep converts files that start with a UTF-16 marker.
+- UTF-16 is recognised only by its byte-order mark, like ripgrep. There is no `-E ENCODING` option.
+- A UTF-16 file is converted whole, on one thread, before it is searched.
 - `.ignore`, `.rgignore` and the global gitignore file are not read.
 - The binary check looks at the first 64 KiB only.
 - File names that are not UTF-8 are untested.
