@@ -207,6 +207,12 @@ priv fn push_row(mut out: std.bytes.Bytes, prefix: [u8], line: u64, text: [u8]) 
 /// selected. `explicit` marks a file named by the user (or stdin), which
 /// is reported even when binary. An empty `path` prints no file name.
 pub fn search_data(m: Matcher, mut dfa: Dfa, data: [u8], path: str, explicit: bool, mut out: std.bytes.Bytes) -> bool {
+    if decode_utf16(data) is .Some(text) { return search_text(m, mut dfa, text.view_of(), path, explicit, mut out) }
+    search_text(m, mut dfa, skip_utf8_mark(data), path, explicit, mut out)
+}
+
+/// `search_data` for bytes that need no decoding.
+priv fn search_text(m: Matcher, mut dfa: Dfa, data: [u8], path: str, explicit: bool, mut out: std.bytes.Bytes) -> bool {
     let binary: Option<u64> = binary_offset(data)
     if binary.is_some() && !explicit { return false }
     if binary is .Some(offset) {
