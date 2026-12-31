@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write src/recorded.js and src/source.txt, the data the site is built from.
 
-    python3 site/record.py PATH_TO_VG
+    python3 record.py PATH_TO_VG PATH_TO_ITS_SOURCE
 
 recorded.js holds what vg really printed for every command shown on the page.
 source.txt is vg's own source with runs of white space made into one space; the
@@ -9,7 +9,7 @@ background is drawn from it.
 """
 import codecs, gzip, itertools, json, os, re, subprocess, sys, tempfile
 
-VG = os.path.abspath(sys.argv[1])
+VG, CODE = map(os.path.abspath, sys.argv[1:])
 SITE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(SITE, "src")
 SOURCE = ["search.blood", "regex.blood", "walk.blood", "run.blood"]
@@ -141,5 +141,5 @@ with open(os.path.join(OUT, "recorded.js"), "w") as f:
         f.write(f"export const {name} = {json.dumps(value, ensure_ascii=False)};\n")
 
 with open(os.path.join(OUT, "source.txt"), "w") as f:
-    text = " ".join(open(os.path.join(SITE, "..", name)).read() for name in SOURCE)
+    text = " ".join(open(os.path.join(CODE, name)).read() for name in SOURCE)
     f.write(re.sub(r"[^\x21-\x7e]+", " ", text).strip())

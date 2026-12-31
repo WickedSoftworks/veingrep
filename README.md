@@ -1,5 +1,7 @@
 # The vg website
 
+This branch holds only the website. `vg` itself is on `main`. The two share no history, so don't merge them.
+
 One page, built with Vite. No framework. Visitors load one package, Lenis, which smooths the scrolling.
 
 ```sh
@@ -16,14 +18,15 @@ bun run preview   # look at dist/
 - With reduced motion, or without WebGL, the page scrolls normally and nothing tilts, decodes or springs.
 - `src/search-worker.js` runs the search box. It uses the browser's regex engine, not `vg`'s.
 - `src/recorded.js` and `src/source.txt` are written by `record.py`. They hold what `vg` really printed.
-  After changing `vg`'s output, run `python3 record.py PATH_TO_VG`.
-- The timings are copied by hand from the main README into `src/main.js` and `index.html`.
+  After changing `vg`'s output, run `python3 record.py PATH_TO_VG PATH_TO_ITS_SOURCE`, where the second is a checkout of `main`.
+- The timings are copied by hand from the README on `main` into `src/main.js` and `index.html`.
 
 ## Hosting
 
-On Vercel, import the repository and set the root directory to `site`. `vercel.json` has the rest,
-including the redirects that make `/install.sh` and `/install.ps1` work. Then add the domain
-`veingrep.wickedsoft.works`.
+On Vercel, import the repository and set the production branch to `site`. `vercel.json` has the rest,
+including the redirects that make `/install.sh` and `/install.ps1` work. So that pushes to other
+branches don't start a build, set the Ignored Build Step to `[ "$VERCEL_GIT_COMMIT_REF" != "site" ]`.
+Then add the domain `veingrep.wickedsoft.works`.
 
 To move to another domain, replace `veingrep.wickedsoft.works` in `index.html`,
 `public/robots.txt` and `public/sitemap.xml`. The install commands follow the canonical link in
