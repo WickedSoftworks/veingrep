@@ -32,6 +32,11 @@ administrator rights, and put `vg` in `~/.local/bin` (`%LOCALAPPDATA%\Programs\v
 is added to your `PATH`). Set `VG_VERSION` or `VG_INSTALL_DIR` to choose another version or folder. To
 uninstall, delete that file.
 
+The scripts also ask whether `grep` should run `vg` in new terminals. That adds one line to the startup
+file of bash, zsh, fish or PowerShell. Scripts still get the real `grep`, except in PowerShell. `vg` takes
+ripgrep's options, not grep's: `-r` means replace, for example. Set `VG_ALIAS_GREP` to `yes` or `no` to
+not be asked.
+
 ## Usage
 
 ```
