@@ -140,16 +140,18 @@ jobs:
             built_on: ubuntu-24.04
             rg: ripgrep-15.2.0-x86_64-unknown-linux-musl
             rg_sha256: 33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c
+          # ripgrep's musl build for ARM has no JIT for -P, and then finds other empty
+          # matches than ripgrep does everywhere else.
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             built_on: ubuntu-24.04-arm
-            rg: ripgrep-15.2.0-aarch64-unknown-linux-musl
-            rg_sha256: 800b1e7206afe799dfb5a6901f23147cfaabe0e52210538100f61e86e1740915
+            rg: ripgrep-15.2.0-aarch64-unknown-linux-gnu
+            rg_sha256: a740b91c82eaf9914cfedd353572f2791cbe0162c84101ee0951058f4dcbc90d
           - platform: linux-arm64-musl
             runner: ubuntu-24.04-arm
             built_on: ubuntu-24.04-arm
-            rg: ripgrep-15.2.0-aarch64-unknown-linux-musl
-            rg_sha256: 800b1e7206afe799dfb5a6901f23147cfaabe0e52210538100f61e86e1740915
+            rg: ripgrep-15.2.0-aarch64-unknown-linux-gnu
+            rg_sha256: a740b91c82eaf9914cfedd353572f2791cbe0162c84101ee0951058f4dcbc90d
           - platform: windows-x86_64
             runner: windows-2025
             built_on: windows-2025
