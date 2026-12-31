@@ -336,6 +336,12 @@ priv fn reader_count() -> u64 needs { std.tasks.Tasks } {
     if std.os.macos() { std.num.min(width, MAC_READERS) } else { width }
 }
 
+/// `path` with `/` between folders, which the ignore rules expect. Windows
+/// accepts it as well as `\`; elsewhere `\` can be part of a name.
+priv fn slashes(path: str) -> str {
+    if std.os.windows() { std.text.replace(path, "\\", "/") } else { path.clone() }
+}
+
 /// A directory waiting to be listed.
 struct Dir {
     path: str,
@@ -389,7 +395,7 @@ priv fn list(dir: Dir, sets: [IgnoreSet]) -> Listing needs { std.sys.Fs, std.os.
 /// `root` is in a repository.
 priv fn sets_above(root: str) -> (Vec<IgnoreSet>, bool) needs { std.sys.Fs, std.sys.FsSys } {
     let cwd: str = try { std.sys.cwd()? } catch { std.sys.IoError { .. } => return ([], false) }
-    let full: str = std.path.normalize(if root.starts_with("/") { root.clone() } else { std.path.join(cwd, root) })
+    let full: str = slashes(std.path.normalize(if std.path.is_abs(root) { root.clone() } else { std.path.join(cwd, root) }))
     // `full` and its parents, innermost first.
     let chain: Vec<str> = [full.clone()]
     while !(std.sys.Fs.exists(std.path.join(chain[chain.len() - 1], ".git")) ?? false) {
@@ -407,7 +413,7 @@ priv fn sets_above(root: str) -> (Vec<IgnoreSet>, bool) needs { std.sys.Fs, std.
         let files: Vec<str> = []
         if i == chain.len() - 1 { files.push(".git/info/exclude") }
         if i > 0 { files.push(".gitignore") }
-        let prefix: Vec<u8> = if i == 0 { [] } else { std.bytes.of_str("${full[dir.len() + (if dir == "/" { 0 } else { 1 })..]}/") }
+        let prefix: Vec<u8> = if i == 0 { [] } else { std.bytes.of_str("${full[dir.len() + (if dir.ends_with("/") { 0 } else { 1 })..]}/") }
         for f in files {
             let rules: Vec<IgnoreRule> = load_ignore(std.path.join(dir, f))
             if rules.is_empty() { continue }
@@ -544,7 +550,8 @@ priv fn run(opts: Options, m: Matcher) -> u8 needs { std.sys.Fs, std.sys.FsSys, 
         let data: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
         return if search_whole(m, data.view_of(), "")? { 0 } else { 1 }
     }
-    let paths: Vec<str> = if opts.paths.is_empty() { ["."] } else { opts.paths.clone() }
+    let paths: Vec<str> = if opts.paths.is_empty() { ["."] } else { [] }
+    for p in opts.paths { paths.push(slashes(p)) }
     for path in paths {
         let stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
         let .Some(st) = stat else { errors.push(path.clone()); continue }
@@ -643,6 +650,7 @@ test "arguments" {
     assert parse_args(["-e", "-x", "a"])?.pattern == .Some("-x")
     assert parse_args(["--", "-x"])?.pattern == .Some("-x")
     assert parse_args(["-V"])?.version && parse_args(["--version"])?.version
+    assert slashes("a\\b/c") == if std.os.windows() { "a/b/c" } else { "a\\b/c" }
     for bad in ["-q", "--nope", "-e"] {
         let r = try { parse_args([bad.clone()])? }
         assert r.is_err()

@@ -50,7 +50,7 @@ def run(argv):
 def check(name, args, path, rgx=None):
     p = os.path.join(ROOT, path)
     v = run([VG, *args, p])
-    r = run([RG, "--no-config", "-nH", "--no-heading", "--color=never", *(rgx or args), p])
+    r = run([RG, "--no-config", "-nH", "--no-heading", "--color=never", "--path-separator=/", *(rgx or args), p])
     norm = lambda o: sorted(x.rstrip(b"\r") for x in o.splitlines() if b"binary file matches" not in x)
     ok = v[0] == r[0] and norm(v[1]) == norm(r[1])
     return ok, name, args, path, v, r, norm
