@@ -110,17 +110,28 @@ priv struct Setting {
     one_file: bool,
     only_stdin: bool,
     threads: u64,
+    /// How wide the terminal is.
+    width: Option<u64> = .None,
 }
 
 priv fn job_of(opts: Options, patterns: [str], place: Setting) -> Job fails { UsageError } {
     let mode: Mode = opts.mode
+    let tree: bool = opts.tree && mode != .Json
+    if tree && mode == .Matches { mode = .CountMatches }
     let rows: bool = mode == .Matches
     let p = Print { path_separator: opts.path_separator }
     let color: bool = mode != .Json && (opts.color == .Always || (opts.color == .Auto && place.colors))
     if color { p.color = .Some(Palette.new(opts.colors)?); p.link = place.link.clone() } else { let _ = Palette.new(opts.colors)? }
     // On a terminal, a single file needs no name.
     p.path = opts.with_filename ?? (opts.vimgrep || !(place.only_stdin || (place.tty && place.one_file)))
-    p.heading = rows && !opts.vimgrep && (opts.heading ?? place.tty)
+    // What other programs read stays as it is.
+    if tree || ((opts.fancy || opts.icons) && mode != .Json && !(rows && opts.vimgrep) && !opts.null && !opts.syntax.null_data) {
+        let kinds: bool = true
+        for c in opts.colors { if c.starts_with("path:") { kinds = false } }
+        p.fancy = .Some(Fancy.new(opts.icons, kinds))
+        p.path = opts.with_filename ?? !place.only_stdin
+    }
+    p.heading = rows && !opts.vimgrep && p.fancy.is_none() && (opts.heading ?? place.tty)
     p.line_number = opts.line_number ?? true
     p.column = opts.column ?? opts.vimgrep
     p.byte_offset = opts.byte_offset
@@ -135,6 +146,7 @@ priv fn job_of(opts: Options, patterns: [str], place: Setting) -> Job fails { Us
     }
     // 0 is no limit.
     if opts.max_columns is .Some(n) { if n > 0 { p.max_columns = .Some(n) } }
+    else if p.fancy.is_some() { if place.width is .Some(n) { p.max_columns = .Some(std.num.max(n, 40) - 11 - (if p.column { 5 } else { 0 }) - (if p.byte_offset { 10 } else { 0 })) } }
     p.preview = opts.preview
     p.trim = opts.trim
     p.only_matching = opts.only_matching
@@ -160,25 +172,37 @@ priv fn job_of(opts: Options, patterns: [str], place: Setting) -> Job fails { Us
             .None
         }))
     }
-    let tracked: bool = (if p.color is .Some(c) { !c.matched.is_empty() } else { false }) || p.column || p.replace.is_some() || p.each || p.only_matching || p.stats || mode == .Json
+    let tracked: bool = (if p.color is .Some(c) { !c.matched.is_empty() } else { false }) || p.column || p.replace.is_some() || p.each || p.only_matching || p.stats || mode == .Json || (rows && p.fancy.is_some())
     // Matches of `^` count as spanning lines too. If all that matters is
     // which lines have one, they are still found line by line.
     let edges: bool = opts.syntax.multiline && re.facts & NL != 0
     let multiline: bool = opts.syntax.multiline && (re.multiline || pcre.is_some() || opts.engine == .Pcre || opts.syntax.null_data || (edges && (tracked || opts.max_count.is_some() || mode == .Count || mode == .CountMatches)))
     p.multiline = multiline || edges
-    let plain: bool = mode == .Matches && !tracked && p.color.is_none() && !p.heading && !p.byte_offset && !p.null && p.field_match == b":" && p.before == 0 && p.after == 0
+    let plain: bool = mode == .Matches && !tracked && p.color.is_none() && !p.heading && p.fancy.is_none() && !p.byte_offset && !p.null && p.field_match == b":" && p.before == 0 && p.after == 0
         && !p.passthru && p.max_columns.is_none() && !p.trim && p.max_count.is_none() && !p.stop_on_nonmatch && p.eol == 10 && !multiline
     let between: Vec<u8> = []
-    if rows && p.heading { between.push(p.eol) } else if rows && p.shows_context() { if p.context_separator is .Some(sep) { between = sep.clone(); between.push(p.eol) } }
+    if rows && (p.heading || p.fancy.is_some()) { between.push(p.eol) } else if rows && p.shows_context() { if p.context_separator is .Some(sep) { between = sep.clone(); between.push(p.eol) } }
+    // For a tree, paths and numbers are only collected at first.
+    let look: Option<Print> = .None
+    if tree {
+        look = .Some(p.clone())
+        p.path = true
+        p.null = true
+        p.color = .None
+        p.link = .None
+        p.fancy = .None
+        p.path_separator = .None
+    }
     let pre_globs: Vec<IgnoreRule> = []
     for g in opts.pre_globs { add_glob(mut pre_globs, g, false)? }
+    let m = Matcher {
+        re, pcre, mode, invert: opts.invert, print: p, plain, spans: tracked, multiline, crlf: opts.syntax.crlf,
+        binary: if opts.text || opts.syntax.null_data { .Text } else if opts.binary { .Report } else { .Skip },
+    }
+    m.rail = rail_of(m)
     Job {
-        m: Matcher {
-            re, pcre, mode, invert: opts.invert, print: p, plain, spans: tracked, multiline, crlf: opts.syntax.crlf,
-            binary: if opts.text || opts.syntax.null_data { .Text } else if opts.binary { .Report } else { .Skip },
-        },
-        decoder: Decoder.new(opts.encoding), zip: opts.zip, pre: opts.pre.clone(), pre_globs, max_bytes: opts.max_bytes, mmap: opts.mmap, between,
-        quiet: opts.quiet, one_is_enough: quiet && mode != .Json, timed: opts.stats || mode == .Json, messages: !opts.no_messages, threads: place.threads,
+        m, decoder: Decoder.new(opts.encoding), zip: opts.zip, pre: opts.pre.clone(), pre_globs, max_bytes: opts.max_bytes, mmap: opts.mmap, between,
+        quiet: opts.quiet, one_is_enough: quiet && mode != .Json, timed: opts.stats || mode == .Json, messages: !opts.no_messages, threads: place.threads, tree: look,
     }
 }
 
@@ -319,13 +343,15 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
     // A classic Windows console shows color codes as text until it is told not to.
     let understood: bool = opts.color == .Never || std.sys.enable_vt_if_console(1)
     let colors: bool = tty && understood && std.sys.Env.var_non_empty("NO_COLOR").is_none() && (std.sys.Env.var_non_empty("TERM") ?? (if std.os.windows() { "xterm" } else { "dumb" })) != "dumb"
-    let place = Setting { tty, colors, link: link_of(opts, cwd), one_file, only_stdin: paths.len() == 1 && paths[0] == "-", threads }
+    let width: Option<u64> = if tty && (opts.fancy || opts.icons) { try { .Some(std.os.term_winsize(1)?.cols.to_u64()) } catch { std.os.Errno { .. } => .None } } else { .None }
+    let place = Setting { tty, colors, width, link: link_of(opts, cwd), one_file, only_stdin: paths.len() == 1 && paths[0] == "-", threads }
     if std.os.windows() && std.sys.win_is_batch_extension(opts.pre) {
         // Found here once, so that `cmd.exe` does not look in the current folder.
         opts.pre = std.sys.which(opts.pre, .AllowScripts) ?? { fail UsageError { message: "${opts.pre}: could not find executable in PATH" } }
     }
     let job: Job = job_of(opts, patterns, place)?
-    if implicit { job.m.print.strip = true }
+    // A tree starts with the folder itself.
+    if implicit && job.tree.is_none() { job.m.print.strip = true }
     if opts.debug {
         std.sys.Stdio.eprintln("vg: $threads threads, patterns: ${std.text.join(patterns, " | ")}")
         std.sys.Stdio.eprintln("vg: engine: ${if job.m.pcre.is_some() { "PCRE" } else if can_jump(job.m.re) { "jumps to where a match may be" } else { "reads every byte" }}")
@@ -336,6 +362,7 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
     if opts.mode == .ListFiles {
         let out = std.bytes.Bytes.new()
         for t in tasks { for f in t.files { push_path_line(mut out, job.m.print, f) } }
+        if job.tree is .Some(p) { out = tree_text(p, out, false) }
         if !out.is_empty() { all.found = true; if !opts.quiet { std.sys.Stdio.write_out(out)? } }
         return if all.failed { 2 } else if all.found { 0 } else { 1 }
     }
@@ -369,6 +396,11 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
     }
     if implicit && (tasks.is_empty() || (tasks[0].folder.is_some() && listed == 0)) {
         job.complain(mut all, "No files were searched, which means vg probably applied a filter you didn't expect.\nRunning with --debug will show why files are being skipped.")
+    }
+    let p: Print = job.m.print
+    if job.tree is .Some(look) { if !opts.quiet { std.sys.Stdio.write_out(tree_text(look, all.out, job.m.mode == .Count || job.m.mode == .CountMatches))? } }
+    else if p.fancy.is_some() && job.m.mode == .Matches && all.printed && all.tally.files > 1 && !opts.quiet && !opts.stats {
+        std.sys.Stdio.write_out(std.bytes.of_str(total_line(p, all.tally, job.m.invert, timer.elapsed_ns())))?
     }
     if opts.stats || job.m.mode == .Json {
         if opts.quiet { all.tally.printed = 0 }
@@ -542,5 +574,17 @@ test "matches across lines are the same when the text is cut" {
             }
             assert join_matches(m, mut t, data, pieces, found) == whole
         }
+    }
+}
+
+test "nicer output only when asked" {
+    let plain: Job = test_job("x")?
+    assert plain.m.plain && plain.m.print.fancy.is_none() && plain.tree.is_none()
+    assert test_job("--fancy x")?.m.print.fancy.is_some() && test_job("--icons x")?.m.print.fancy.is_some()
+    assert test_job("--tree x")?.tree.is_some() && test_job("--tree x")?.m.mode == .CountMatches
+    // Not in what other programs read, nor once it is undone.
+    for args in ["--fancy --json x", "--fancy --vimgrep x", "--fancy -0 x", "--fancy --no-fancy x"] {
+        let job: Job = test_job(args)?
+        assert job.m.print.fancy.is_none() && job.tree.is_none()
     }
 }
