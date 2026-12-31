@@ -124,11 +124,12 @@ priv fn job_of(opts: Options, patterns: [str], place: Setting) -> Job fails { Us
     if color { p.color = .Some(Palette.new(opts.colors)?); p.link = place.link.clone() } else { let _ = Palette.new(opts.colors)? }
     // On a terminal, a single file needs no name.
     p.path = opts.with_filename ?? (opts.vimgrep || !(place.only_stdin || (place.tty && place.one_file)))
-    // What other programs read stays as it is.
-    if tree || ((opts.fancy || opts.icons) && mode != .Json && !(rows && opts.vimgrep) && !opts.null && !opts.syntax.null_data) {
+    // Like colors, not for files and other programs, unless --color=always asks for it.
+    let shown: bool = place.tty || opts.color == .Always
+    if tree || (shown && (opts.fancy || opts.icons) && mode != .Json && !(rows && opts.vimgrep) && !opts.null && !opts.syntax.null_data) {
         let kinds: bool = true
         for c in opts.colors { if c.starts_with("path:") { kinds = false } }
-        p.fancy = .Some(Fancy.new(opts.icons, kinds))
+        p.fancy = .Some(Fancy.new(opts.icons && shown, kinds))
         p.path = opts.with_filename ?? !place.only_stdin
     }
     p.heading = rows && !opts.vimgrep && p.fancy.is_none() && (opts.heading ?? place.tty)
@@ -464,12 +465,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdi
 // ---- tests -----------------------------------------------------------
 
 /// What to search for with some arguments, on one thread.
-priv fn test_job(args: str) -> Job fails { UsageError } {
+priv fn test_job(args: str) -> Job fails { UsageError } { test_job_on(args, false)? }
+
+priv fn test_job_on(args: str, tty: bool) -> Job fails { UsageError } {
     let words: Vec<str> = args.split(" ")
     let opts: Options = parse_args(words, Options {})?
     let patterns: Vec<str> = opts.patterns.clone()
     if patterns.is_empty() { patterns.push(opts.paths[0].clone()) }
-    job_of(opts, patterns, Setting { tty: false, colors: false, link: .None, one_file: false, only_stdin: false, threads: 1 })?
+    job_of(opts, patterns, Setting { tty, colors: false, link: .None, one_file: false, only_stdin: false, threads: 1 })?
 }
 
 /// Output of searching `text` as the file `f` with some arguments.
@@ -577,14 +580,25 @@ test "matches across lines are the same when the text is cut" {
     }
 }
 
-test "nicer output only when asked" {
-    let plain: Job = test_job("x")?
-    assert plain.m.plain && plain.m.print.fancy.is_none() && plain.tree.is_none()
-    assert test_job("--fancy x")?.m.print.fancy.is_some() && test_job("--icons x")?.m.print.fancy.is_some()
-    assert test_job("--tree x")?.tree.is_some() && test_job("--tree x")?.m.mode == .CountMatches
+test "nicer output only when asked, and for people" {
+    let plain: Job = test_job_on("x", true)?
+    assert plain.m.print.fancy.is_none() && plain.tree.is_none() && test_job("x")?.m.plain
+    for look in ["--fancy", "--icons"] {
+        assert test_job_on("$look x", true)?.m.print.fancy.is_some()
+        assert test_job_on("$look x", false)?.m.print.fancy.is_none()
+        assert test_job_on("$look --color=always x", false)?.m.print.fancy.is_some()
+    }
+    // A tree is always one, but icons in it are for people too.
+    for tty in [true, false] {
+        let job: Job = test_job_on("--tree --icons x", tty)?
+        assert job.m.mode == .CountMatches
+        let .Some(p) = job.tree else { assert false; return }
+        let .Some(f) = p.fancy else { assert false; return }
+        assert f.icons == tty
+    }
     // Not in what other programs read, nor once it is undone.
     for args in ["--fancy --json x", "--fancy --vimgrep x", "--fancy -0 x", "--fancy --no-fancy x"] {
-        let job: Job = test_job(args)?
+        let job: Job = test_job_on(args, true)?
         assert job.m.print.fancy.is_none() && job.tree.is_none()
     }
 }
