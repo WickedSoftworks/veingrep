@@ -77,12 +77,12 @@ showSystem(/Win/.test(navigator.platform) ? "windows" : "unix");
 
 // Milliseconds from the table in the README.
 const races = [
-  ["worker", "The 53.7 MB log, a word on every line", 9.9, 52.1, 13.1],
-  ["[a-z]{10,100}", "The 53.7 MB log, no matches", 5.9, 71.2, 11.5],
-  ["-o worker_[0-9]+", "The 53.7 MB log, only the matches", 15.9, 89.0, 36.4],
-  ["'fn '", "About 8,000 source files", 56.7, 76.5, 80.1],
-  ["--sort path -l fn", "About 8,000 source files, in order", 55.0, 153.9, 83.5],
-  ["--json worker", "The 53.7 MB log, as JSON", 129.8, 326.7, 111.7],
+  ["worker", "The 53.7 MB log, a word on every line", 7.3, 51.9, 12.9],
+  ["[a-z]{10,100}", "The 53.7 MB log, no matches", 6.1, 72.6, 11.4],
+  ["-o worker_[0-9]+", "The 53.7 MB log, only the matches", 13.2, 90.8, 37.4],
+  ["'fn '", "About 8,000 source files", 57.6, 77.5, 79.3],
+  ["--sort path -l fn", "About 8,000 source files, in order", 55.2, 157.6, 83.7],
+  ["--json worker", "The 53.7 MB log, as JSON", 9.9, 331.8, 113.8],
 ];
 const tools = ["vg", "ripgrep 15.2", "bgrep 0.1.9"];
 const lanes = tools.map((name) => {
