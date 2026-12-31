@@ -85,6 +85,8 @@ pub struct Regex {
     pub needle: Vec<u8>,
     /// The pattern is exactly `needle`: finding it is the whole match.
     pub literal: bool,
+    /// Finds where a match may start when there is no needle.
+    pub filter: Option<Filter>,
 }
 
 @derive(Copy)
@@ -116,8 +118,9 @@ pub fn compile(pattern: str, syntax: Syntax) -> Regex fails { RegexError } {
         whole = required_literal(root, mut needle) && !needle.is_empty() && !syntax.word
     }
     if syntax.word { root = .Concat([.At(.WordStart), root, .At(.WordEnd)]) }
-    let re = Regex { insts: [.Match], sets: [], start: 0, ignore_case: syntax.ignore_case, needle, literal: whole }
+    let re = Regex { insts: [.Match], sets: [], start: 0, ignore_case: syntax.ignore_case, needle, literal: whole, filter: .None }
     re.start = emit(mut re, root, 0)?
+    if re.needle.is_empty() { re.filter = Filter.of(re) }
     re
 }
 
@@ -471,6 +474,16 @@ priv fn set_has(set: CharSet, c: u32) -> bool {
 priv fn set_matches(set: CharSet, c: u32, ignore_case: bool) -> bool {
     let hit: bool = set_has(set, c) || (ignore_case && (set_has(set, fold(c)) || set_has(set, upper(c))))
     hit != set.negated
+}
+
+/// Whether the instruction reads character `c`.
+priv fn accepts(re: Regex, pc: u32, c: u32) -> bool {
+    match re.insts[pc.to_u64()] {
+        .Char(want, _) => want == (if re.ignore_case { fold(c) } else { c }),
+        .Any(_) => true,
+        .Set(set, _) => set_matches(re.sets[set.to_u64()], c, re.ignore_case),
+        _ => false,
+    }
 }
 
 // ---- lazy DFA --------------------------------------------------------

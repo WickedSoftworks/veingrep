@@ -1,0 +1,262 @@
+namespace veingrep
+
+// A quick test for patterns that have no fixed text to jump to. It works
+// out which bytes can stand at each of the first few places of a match,
+// then checks 64 starting points at a time. It never skips a right place
+// but may let wrong ones through, so unless it says it is sure, the line
+// still goes through `Dfa`.
+
+/// Places looked at, and different byte sets kept.
+const MAX_PLACES: u64 = 16
+const MAX_CLASSES: u64 = 4
+/// `1 << h` for the ASCII rows `h` 0 to 7, and 0 above.
+const ROW_BIT: [u8; 64] = [
+    1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// A set of ASCII bytes, as a bitmap and as a lookup table: byte `b` is in
+/// it when bit `b >> 4` of `low[b & 15]` is set. SIMD lookups need the
+/// 16-entry table repeated four times.
+@derive(Copy)
+priv struct Class {
+    bits: [u64; 2],
+    low: [u8; 64],
+}
+
+@derive(Copy)
+priv struct Place {
+    /// Index into `classes`. `.None`: any ASCII byte may stand here.
+    class: Option<u64>,
+    /// A character above ASCII may stand here too. Its length is not
+    /// known, so later places say nothing about such a match.
+    wide: bool,
+}
+
+pub struct Filter {
+    classes: Vec<Class>,
+    places: Vec<Place>,
+    /// Bytes that fit every place are a match, with nothing left to check.
+    exact: bool,
+}
+
+/// What 64 bytes look like: one bit per byte for each class, and for
+/// bytes above ASCII.
+@derive(Copy)
+priv struct Block {
+    classes: [u64; 4],
+    wide: u64,
+}
+
+/// The filter for `re`, or `.None` if it would let too much through.
+pub fn Filter.of(re: Regex) -> Option<Filter> {
+    let f: Filter = Filter.places_of(re)
+    // Roughly how many of a million starting points pass.
+    let passing: u64 = 1000000
+    for p in f.places { if p.class is .Some(c) { passing = passing * share(f.classes[c].bits) / 1000 } }
+    // Measured on the Blood repository: where the filter stops being
+    // faster than `Dfa.matching_lines`. A line it is not sure of costs more.
+    if passing > (if f.exact { 20000 } else { 2000 }) { .None } else { .Some(f) }
+}
+
+priv fn Filter.places_of(re: Regex) -> Filter {
+    let f = Filter { classes: [], places: [], exact: false }
+    // Holds while the whole pattern so far is one byte set after another.
+    let simple: bool = true
+    let states: Vec<u32> = [re.start]
+    while f.places.len() < MAX_PLACES {
+        let (atoms, done, looks) = consuming(re, states)
+        if looks { simple = false }
+        if done { f.exact = simple; break }
+        if atoms.is_empty() || atoms.len() > 256 { break }
+        let bits: [u64; 2] = [0, 0]
+        let place = Place { class: .None, wide: false }
+        for pc in atoms {
+            let own: [u64; 2] = [0, 0]
+            for b: u64 in 0..128 {
+                if b != 10 && accepts(re, pc, b.to_u32()) { own[b / 64] |= 1u64 << (b % 64) }
+            }
+            // Different sets side by side (`ab|cd`) also let mixtures through.
+            if pc != atoms[0] && (own[0] != bits[0] || own[1] != bits[1]) { simple = false }
+            bits[0] |= own[0]
+            bits[1] |= own[1]
+            if may_be_wide(re, pc) { place.wide = true }
+        }
+        place.class = f.class_of(bits)
+        if place.class.is_none() { simple = false }
+        f.places.push(place)
+        states.clear()
+        for pc in atoms {
+            match re.insts[pc.to_u64()] {
+                .Char(_, to) => states.push(to),
+                .Any(to) => states.push(to),
+                .Set(_, to) => states.push(to),
+                _ => (),
+            }
+        }
+        states.sort()
+        states.dedup()
+    }
+    f
+}
+
+/// The instructions reachable from `states` that read a character, taking
+/// every zero-width check as passed. Also says whether a match can end
+/// here, and whether there was such a check.
+priv fn consuming(re: Regex, states: [u32]) -> (Vec<u32>, bool, bool) {
+    let seen: Vec<bool> = Vec.filled<bool>(re.insts.len(), false)
+    let stack: Vec<u32> = states.to_vec()
+    let atoms: Vec<u32> = []
+    let done: bool = false
+    let looks: bool = false
+    while !stack.is_empty() {
+        let pc: u32 = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if seen[pc.to_u64()] { continue }
+        seen[pc.to_u64()] = true
+        match re.insts[pc.to_u64()] {
+            .Match => done = true,
+            .Split(a, b) => { stack.push(a); stack.push(b) },
+            .At(_, to) => { looks = true; stack.push(to) },
+            _ => atoms.push(pc),
+        }
+    }
+    (atoms, done, looks)
+}
+
+/// Whether the instruction may read a character above ASCII. Says yes
+/// when unsure: some of those fold to ASCII letters.
+priv fn may_be_wide(re: Regex, pc: u32) -> bool {
+    match re.insts[pc.to_u64()] {
+        .Char(want, _) => want >= 128 || re.ignore_case,
+        .Set(i, _) => {
+            let set: CharSet = re.sets[i.to_u64()]
+            if set.negated || re.ignore_case { return true }
+            for r in set.ranges { if r.hi >= 128 { return true } }
+            for k in set.kinds { if k.negated || k.kind != .Digit { return true } }
+            false
+        },
+        _ => true,
+    }
+}
+
+/// How many of a thousand bytes of ordinary text or code are in the set.
+/// Only used to judge whether the filter is worth running.
+priv fn share(bits: [u64; 2]) -> u64 {
+    let n: u64 = 0
+    for b: u64 in 0..128 {
+        if bits[b / 64] & (1u64 << (b % 64)) == 0 { continue }
+        n += if b >= 'a' && b <= 'z' { 22 } else if b == ' ' { 170 } else { 5 }
+    }
+    std.num.min(n, 1000)
+}
+
+priv fn Filter.class_of(mut f: Filter, bits: [u64; 2]) -> Option<u64> {
+    for i in 0..f.classes.len() {
+        if f.classes[i].bits[0] == bits[0] && f.classes[i].bits[1] == bits[1] { return .Some(i) }
+    }
+    if f.classes.len() == MAX_CLASSES || share(bits) > 900 { return .None }
+    let low: [u8; 64] = [0u8; 64]
+    for i: u64 in 0..64 {
+        for h: u64 in 0..8 {
+            let b: u64 = h * 16 + i % 16
+            if bits[b / 64] & (1u64 << (b % 64)) != 0 { low[i] |= 1u8 << h.to_u8() }
+        }
+    }
+    f.classes.push(Class { bits, low })
+    .Some(f.classes.len() - 1)
+}
+
+/// Look at the 64 bytes from `at`. Past the end it sees newlines, which no
+/// match contains.
+@inline
+@overflow(wrap)
+priv fn Filter.block(f: Filter, data: [u8], at: u64) -> Block {
+    let v: simd<u8, 64> = if at + 64 <= data.len() { std.simd.u8x64.load_slice(data, at) } else {
+        let padded: [u8; 64] = [10u8; 64]
+        let i: u64 = 0
+        while at + i < data.len() { padded[i] = data[at + i]; i += 1 }
+        std.simd.u8x64.from_array(padded)
+    }
+    let low: simd<u8, 64> = v & std.simd.u8x64.splat(15u8)
+    let row: simd<u8, 64> = std.simd.u8x64.from_array(ROW_BIT).swizzle(v >> std.simd.u8x64.splat(4u8))
+    let out = Block { classes: [0, 0, 0, 0], wide: (v >= 128u8).bitmask() }
+    for i in 0..f.classes.len() {
+        let table: simd<u8, 64> = std.simd.u8x64.from_array(f.classes[i].low)
+        out.classes[i] = ((table.swizzle(low) & row) != 0u8).bitmask()
+    }
+    out
+}
+
+/// The first place at or after `from` where a match may start, or the
+/// length of `data`, and whether there certainly is one there.
+@overflow(wrap)
+pub fn Filter.next(f: Filter, data: [u8], from: u64) -> (u64, bool) {
+    let at: u64 = from
+    if at >= data.len() { return (data.len(), false) }
+    let here: Block = f.block(data, at)
+    while at < data.len() {
+        let after: Block = f.block(data, at + 64)
+        // Bit `i` of `open`: every place so far fits a match starting at `at + i`.
+        let open: u64 = ~0u64
+        let found: u64 = 0
+        let shift: u64 = 0
+        for p in f.places {
+            if p.wide { found |= open & window(here.wide, after.wide, shift) }
+            if p.class is .Some(c) { open &= window(here.classes[c], after.classes[c], shift) }
+            shift += 1
+        }
+        found |= open
+        if found != 0 {
+            let bit: u64 = found.trailing_zeros()
+            return (std.num.min(at + bit, data.len()), f.exact && (open >> bit) & 1 == 1)
+        }
+        at += 64
+        here = after
+    }
+    (data.len(), false)
+}
+
+/// 64 bits starting at bit `shift` of `here` followed by `after`.
+@inline(always)
+@overflow(wrap)
+priv fn window(here: u64, after: u64, shift: u64) -> u64 {
+    if shift == 0 { here } else { (here >> shift) | (after << (64 - shift)) }
+}
+
+test "the filter never skips a matching line" {
+    let text: str = "a TODO b\nerr\nERROR x\nthe quick_brown fox\n\nsome longlowercaseword here\nna\u{EF}ve caf\u{E9}\n12:34:56 7\n\u{17F}lash \u{212A}elvin tasK\nlast fixme"
+    let data = std.bytes.of_str(text.repeat(3))
+    for (p, fold) in [("TODO|FIXME", false), ("todo|fixme", true), ("error", true), ("[a-z]{10,100}", false), ("na.ve", true),
+        ("caf\u{E9}", true), ("slash", true), ("kelvin", true), ("task", true), ("\\d\\d:\\d\\d:", false), ("\\bfox\\b|zzz", false), ("[^a-z ]{4}", false)] {
+        let re: Regex = compile(p, Syntax { ignore_case: fold })?
+        let f: Filter = Filter.places_of(re)
+        assert !f.places.is_empty()
+        let want: Vec<(u64, u64)> = []
+        let got: Vec<(u64, u64)> = []
+        let d = Dfa.new(re)
+        let at: u64 = 0
+        while at < data.len() {
+            let end: u64 = std.bytes.find_byte(data, at, data.len(), 10u8)
+            let hit: bool = Dfa.scan(mut d, re, data, at, end) is .Some(_)
+            let (place, sure) = f.next(data, at)
+            if hit { want.push((at, end)) }
+            if hit && place < end { got.push((at, end)) }
+            if sure && place < end { assert hit }
+            at = end + 1
+        }
+        assert !want.is_empty()
+        assert got == want
+    }
+}
+
+test "when the filter is sure" {
+    for (p, fold, exact) in [("[a-z]{10,100}", false, true), ("error", true, true), ("TODO|FIXME", false, false),
+        ("\\bfox", false, false), ("fox$", false, false), ("a[bc]d*", false, true), ("ab?c", false, false)] {
+        let re: Regex = compile(p, Syntax { ignore_case: fold })?
+        let f: Filter = Filter.places_of(re)
+        assert f.exact == exact
+    }
+}

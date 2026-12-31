@@ -131,40 +131,45 @@ pub fn binary_offset(data: [u8]) -> Option<u64> {
 /// Steps through the lines of `data` that match, as `(start, end)`
 /// without the newline.
 struct Finder {
-    /// All matches, found up front, when there is no needle to jump to.
+    /// All matches, found up front, when there is nothing to jump to.
     hits: Vec<(u64, u64)>,
     next: u64,
     at: u64,
 }
 
+/// Whether there is something to jump to, so that most of the data can be
+/// skipped.
+priv fn can_jump(re: Regex) -> bool { !re.needle.is_empty() || re.filter.is_some() }
+
 priv fn Finder.new(m: Matcher, mut dfa: Dfa, data: [u8]) -> Finder {
-    Finder { hits: if m.re.needle.is_empty() { Dfa.matching_lines(mut dfa, m.re, data) } else { [] }, next: 0, at: 0 }
+    Finder { hits: if can_jump(m.re) { [] } else { Dfa.matching_lines(mut dfa, m.re, data) }, next: 0, at: 0 }
 }
 
 @overflow(wrap)
 priv fn Finder.step(mut f: Finder, m: Matcher, mut dfa: Dfa, data: [u8]) -> Option<(u64, u64)> {
-    if m.re.needle.is_empty() {
+    if !can_jump(m.re) {
         if f.next == f.hits.len() { return .None }
         f.next += 1
         return .Some(f.hits[f.next - 1])
     }
-    // Every matching line contains the needle, so jump to it first.
+    // Every matching line contains the needle or passes the filter, so jump
+    // to that first.
     while f.at < data.len() {
-        let hit: u64 = std.bytes.find(data, f.at, data.len(), m.re.needle)
+        let (hit, sure): (u64, bool) = if m.re.filter is .Some(filter) { filter.next(data, f.at) } else {
+            (std.bytes.find(data, f.at, data.len(), m.re.needle), m.re.literal)
+        }
         if hit == data.len() { break }
         let start: u64 = line_start(data, f.at, hit)
         let end: u64 = std.bytes.find_byte(data, hit, data.len(), NEWLINE_BYTE)
         f.at = end + 1
-        if m.re.literal || Dfa.scan(mut dfa, m.re, data, start, end) is .Some(_) { return .Some((start, end)) }
+        if sure || Dfa.scan(mut dfa, m.re, data, start, end) is .Some(_) { return .Some((start, end)) }
     }
     .None
 }
 
 @overflow(wrap)
 priv fn line_start(data: [u8], floor: u64, at: u64) -> u64 {
-    let start: u64 = at
-    while start > floor && data[start - 1] != NEWLINE_BYTE { start -= 1 }
-    start
+    if std.bytes.rfind_byte(data[floor..at], NEWLINE_BYTE) is .Some(i) { floor + i + 1 } else { floor }
 }
 
 /// Number of lines in `data`, counting a last line without a newline.
@@ -249,7 +254,7 @@ priv fn search_text(m: Matcher, mut dfa: Dfa, data: [u8], path: str, explicit: b
 priv fn any_line(m: Matcher, mut dfa: Dfa, data: [u8]) -> bool {
     if m.invert { return count_lines(m, mut dfa, data) > 0 }
     // One match is enough here, so do not look for them all.
-    if m.re.needle.is_empty() { return !data.is_empty() && Dfa.scan(mut dfa, m.re, data, 0, data.len()) is .Some(_) }
+    if !can_jump(m.re) { return !data.is_empty() && Dfa.scan(mut dfa, m.re, data, 0, data.len()) is .Some(_) }
     let f = Finder.new(m, mut dfa, data)
     f.step(m, mut dfa, data) is .Some(_)
 }
@@ -443,9 +448,9 @@ struct BatchResult {
 priv fn search_files(m: Matcher, files: [str], mut errors: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let batches: u64 = (files.len() + BATCH - 1) / BATCH
     let readers: u64 = reader_count()
-    // Looking for fixed text is so cheap that the readers can do it all.
-    // Otherwise the remaining threads search while the readers read.
-    let workers: u64 = if m.re.needle.is_empty() { std.tasks.Tasks.width() } else { readers }
+    // Jumping is so cheap that the readers can do it all. Otherwise the
+    // remaining threads search while the readers read.
+    let workers: u64 = if can_jump(m.re) { readers } else { std.tasks.Tasks.width() }
     let reading = std.sync.Semaphore.new(readers)
     let next = std.sync.Atomic.new(0u64)
     let done: Vec<Vec<BatchResult>> = std.tasks.for_n_bounded(workers, workers, |_: u64| -> Vec<BatchResult> {
