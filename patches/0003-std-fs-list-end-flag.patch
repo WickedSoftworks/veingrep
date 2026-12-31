@@ -1,0 +1,58 @@
+diff --git a/std/sys/fs/stat.blood b/std/sys/fs/stat.blood
+index cfab3ee..af2dbe2 100644
+--- a/std/sys/fs/stat.blood
++++ b/std/sys/fs/stat.blood
+@@ -470,12 +470,17 @@ priv fn push_packed(raw: i32, buf: [u8], n: u64, unknown: UnknownEntry, mut out:
+ 
+ /// Appends the entries of the directory open as `raw` to `out` with `getdents64` (Linux) or
+ /// `getdirentries` (Darwin), skipping `.` and `..` and sending each non-UTF-8 name to `invalid`
+-/// as its raw bytes: `0`, or the `errno` it failed with.
++/// as its raw bytes: `0`, or the `errno` it failed with. Darwin says when a chunk was the last
++/// one, which saves the final empty read: for a buffer of 1024 bytes or more it keeps the last
++/// four bytes for flags, and bit 0 means end of directory. A kernel that does not know the flags
++/// leaves the zero stored here, or fills those bytes with records (`n > flags_at`).
+ priv fn read_dir_bulk_raw(raw: i32, _path: str, unknown: UnknownEntry, mut out: Vec<std.sys.DirEntry>, mut invalid: Vec<Vec<u8>>) -> i32 {
+     provide { Arena } {
+         let buf: [u8] = std.slice.new<u8>(32768, 0);
+         let base: std.sys.DirSeek = std.sys.DirSeek { pos: 0 };
++        let flags_at: u64 = buf.len - 4;
+         loop {
++            buf[flags_at] = 0;
+             let n: i64 = try {
+                 read_dents_raw_fd(raw, mut buf, mut base)?
+             } catch {
+@@ -484,6 +489,7 @@ priv fn read_dir_bulk_raw(raw: i32, _path: str, unknown: UnknownEntry, mut out:
+             if n <= 0 { break 0 };
+             let code: i32 = push_packed(raw, buf, n.to_u64(), unknown, mut out, mut invalid);
+             if code != 0 { break code }
++            if std.os.macos() && n.to_u64() <= flags_at && (buf[flags_at] & 1) != 0 { break 0 }
+         }
+     }
+ }
+diff --git a/std/sys/fs/os_tests.blood b/std/sys/fs/os_tests.blood
+index be62329..5332a76 100644
+--- a/std/sys/fs/os_tests.blood
++++ b/std/sys/fs/os_tests.blood
+@@ -975,4 +975,22 @@ test "read_file into a buffer with room matches a fresh read at every size" {
+     }
+ }
+ 
++test "list_dir returns every entry of empty, small and many-chunk directories" {
++    provide { std.os.Libc, std.sys.SystemFs } {
++        let dir = std.os.temp_dir("/tmp", "b2_fs_list")?
++        defer { let _ = (try std.os.remove_all(dir)).ok() }
++        let made: u64 = 0
++        for want in [0u64, 1, 2, 400, 1500] {
++            while made < want {
++                std.sys.Fs.write(std.path.join(dir, "an_entry_with_a_fairly_long_name_$made"), [])?
++                made += 1
++            }
++            let names: std.Set<str> = std.Set.new()
++            for e in std.os.list_dir(dir)? { names.insert(e.name.clone()) }
++            assert names.len() == want
++            assert std.os.list_dir(dir)?.len() == want
++        }
++    }
++}
++
+ namespace std.sys.fs_os_tests

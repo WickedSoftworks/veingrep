@@ -1,0 +1,77 @@
+diff --git a/std/sys/fs/os.blood b/std/sys/fs/os.blood
+index 3ff7270..60c1f69 100644
+--- a/std/sys/fs/os.blood
++++ b/std/sys/fs/os.blood
+@@ -243,9 +243,16 @@ priv fn regular_file_prealloc(fd: std.os.Fd) -> u64 needs { std.os.Libc } {
+ }
+ 
+ /// Appends through EOF without taking ownership of `fd`; discards any partial append on error.
++/// Fills spare room of at least `READ_STREAM_CHUNK` before asking `fstat` for a size, so reading
++/// many small files into one reused buffer saves that call for each file that fits.
+ priv fn read_to_end(fd: std.os.Fd, mut into: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
+     let start_len: u64 = into.len();
+     try {
++        if into.cap() - start_len >= READ_STREAM_CHUNK {
++            while into.len() < into.cap() {
++                if into.read_from_fd(fd, 1)? == 0 { return }
++            }
++        };
+         let size: u64 = regular_file_prealloc(fd);
+         if size > 0 {
+             let want_opt: Option<u64> = try {
+@@ -255,14 +262,14 @@ priv fn read_to_end(fd: std.os.Fd, mut into: std.bytes.Bytes) needs { std.os.Lib
+                 std.Overflow {} => .None,
+             };
+             if want_opt is .Some(want) && want > into.cap() {
+-                if start_len == 0 {
++                if into.is_empty() {
+                     into = std.bytes.Bytes.with_capacity(want);
+-                } else if size > start_len && size > READ_PREALLOC_CAP {
++                } else if size > into.len() && size > READ_PREALLOC_CAP {
+                     let exact: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want);
+                     exact.push_bytes(into.view_of());
+                     into = exact;
+                 } else {
+-                    into.reserve(want - start_len);
++                    into.reserve(want - into.len());
+                 }
+             };
+         };
+diff --git a/std/sys/fs/os_tests.blood b/std/sys/fs/os_tests.blood
+index 48d8c57..be62329 100644
+--- a/std/sys/fs/os_tests.blood
++++ b/std/sys/fs/os_tests.blood
+@@ -946,4 +946,33 @@ test "sparse copy helpers handle block thresholds, unsupported seeks, and pread/
+     }
+ }
+ 
++test "read_file into a buffer with room matches a fresh read at every size" {
++    provide { std.os.Libc, std.sys.SystemFs } {
++        let dir = std.os.temp_dir("/tmp", "b2_fs_room")?
++        defer { let _ = (try std.os.remove_all(dir)).ok() }
++        let path = std.path.join(dir, "f")
++        let room: u64 = 70_000
++        for size in [0u64, 1, 4096, room - 4, room - 3, room - 2, room + 1, 200_000] {
++            let data = std.rand.stream_bytes(size + 7, size)
++            std.sys.Fs.write(path, data)?
++            // Three bytes already in the buffer must stay in front.
++            let into = std.bytes.Bytes.with_capacity(room)
++            into.push_str("abc")
++            std.os.read_file(path, mut into)?
++            assert into.len() == size + 3
++            assert std.bytes.eq(into.view_range(0, 3), b"abc")
++            assert std.bytes.eq(into.view_range(3, size + 3), data)
++            // The same buffer again, now holding stale bytes past its length.
++            into.clear()
++            std.os.read_file(path, mut into)?
++            assert std.bytes.eq(into.view_of(), data)
++        }
++        // A failed read keeps what the buffer held.
++        let kept = std.bytes.Bytes.with_capacity(room)
++        kept.push_str("abc")
++        assert (try std.os.read_file(dir, mut kept)).is_err()
++        assert std.bytes.eq(kept.view_of(), b"abc")
++    }
++}
++
+ namespace std.sys.fs_os_tests

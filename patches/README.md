@@ -1,9 +1,13 @@
 # Patches to Blood's standard library
 
-Patches here modify `std/` in a Blood checkout so veingrep can use
-faster primitives. They are *not* required by the shipped
-`veingrep-bin`: the release build uses the installed 0.0.28 toolchain
-unchanged. Apply a patch only to test it in a workspace build.
+Patches here modify Blood's `std/` to make veingrep faster. They are
+optional: veingrep builds and gives the same results with the installed
+0.0.28 toolchain unchanged. To build with 0002 and 0003 applied:
+
+    patches/build.sh BLOOD_CHECKOUT OUTPUT
+
+The checkout needs the `v0.0.28` tag. It is only read; the work happens
+in a temporary copy.
 
 ## How Blood applies std changes (verified)
 
@@ -42,10 +46,36 @@ numbers), and on the 53.7 MB log the patched build measured 24.0 ms
 vs 21.0 ms unpatched for `-F worker` (within run-to-run variance).
 Offset selection was never the cost; the SIMD pair scan dominates.
 Kept here so the idea isn't re-investigated. Veingrep does not use
-it (the shipped toolchain lacks it).
+it (the shipped toolchain lacks it). Measured again later on a much
+faster veingrep, on the Blood repository: still no difference, even for
+`let `, which matches 941,000 lines.
+
+### 0002-std-fs-read-into-spare-room.patch
+
+`std.os.read_file` asked `fstat` for the size of every file, only to
+size the buffer. Now, when the buffer already has 64 KiB or more to
+spare, it reads first and asks only if the file does not fit. That saves
+one system call per file when many files are read into one buffer.
+Results are the same, and other callers get it too
+(`std.sys.Fs.read_into`, `std.os.read_stdin`).
+
+### 0003-std-fs-list-end-flag.patch
+
+Listing a folder always took one more `getdirentries` call to learn that
+it was finished. macOS already says so in the last four bytes of the
+buffer, so `std.os.list_dir` now reads that flag. An older kernel that
+does not set it gets the extra call as before. Other systems are
+unchanged. The flag is not in Apple's public headers; it was checked on
+macOS 26 (Darwin 25.5) on 825 real folders and one of 5,000 files.
+
+Status of 0002 and 0003: each adds a test, and all 915 `std/sys`,
+`std/os` and `std/bytes` tests that run on macOS pass. Together they
+save up to 1 ms per folder search, about 1%. More is not available
+here: opening files inside macOS takes most of the time.
 
 ## Studied and rejected
 
+- `std.simd` — has everything `filter.blood` needs, so no patch.
 - `std.bytes.find` / `find_byte` — already SIMD pair-probing
   (`pair_eq32`, `find_byte_one` SWAR). No safe speed headroom.
 - `std.bytes.find_non_ascii` — SWAR 256-byte blocks.
