@@ -159,7 +159,8 @@ git tag v0.1.0-rc.1 && git push origin v0.1.0-rc.1
 - Each one has a macOS (Apple silicon, macOS 15 or newer) and a Linux (x86-64 with AVX2) build, plus
   `SHA256SUMS.txt`. Nothing is published unless the tests and `bench/parity.py` pass on both.
 - After a full release, raise the version before the next push to `main`.
-- Changes to only documents, `bench/` or `patches/` do not publish anything.
+- Changes to only documents, `bench/` or `patches/` do not publish anything. The "Run workflow"
+  button on GitHub's Actions page makes a prerelease at any time.
 - To build the same archive yourself: `.github/build.sh 0.1.0-rc.1 macos-arm64 dist`
 - The builds use the ordinary Blood library, without `patches/`.
 

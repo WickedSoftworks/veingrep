@@ -2,6 +2,7 @@ name: Release
 
 # What gets published, where X.Y.Z is the version in package.blood:
 #   push to main           prerelease vX.Y.Z-dev.N, automatically
+#   "Run workflow" button  the same, from the chosen branch
 #   push tag vX.Y.Z-rc.N   release candidate (GitHub also marks it as a prerelease)
 #   push tag vX.Y.Z        full release
 # Nothing is published unless the tests pass and the results match ripgrep on
@@ -13,6 +14,7 @@ on:
     tags: ["v*"]
     # Only applies to main; tags always build.
     paths-ignore: ["**.md", "bench/**", "patches/**"]
+  workflow_dispatch:
 
 permissions:
   contents: read
