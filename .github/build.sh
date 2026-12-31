@@ -15,7 +15,7 @@ echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-(dev|rc)\.[0-9]+)?$' || { e
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/src" "$work/$name"
-cp "$root"/*.blood "$work/src/"
+cp "$root"/*.blood "$root/package.lock" "$work/src/"
 sed "s/^const VERSION: str = .*/const VERSION: str = \"$version\"/" "$root/main.blood" > "$work/src/main.blood"
 cp "$root/README.md" "$work/$name/"
 
