@@ -41,6 +41,7 @@ pub struct Print {
     pub multiline: bool = false,
     /// Lines end with `\r\n`.
     pub crlf: bool = false,
+    pub fancy: Option<Fancy> = .None,
 }
 
 pub fn Print.shows_context(p: Print) -> bool { p.before > 0 || p.after > 0 }
@@ -100,6 +101,7 @@ priv fn paint(mut out: std.bytes.Bytes, codes: str) { out.push_str(RESET); out.p
 
 /// The path as `Print.shown` has it.
 priv fn push_shown(mut out: std.bytes.Bytes, p: Print, path: str) {
+    if p.fancy is .Some(f) { push_nice_path(mut out, p, f, p.shown(path)); return }
     if p.color is .Some(c) { paint(mut out, c.path) }
     if p.path_separator.is_some() { out.push_str(p.shown(path)) }
     else if p.strip && path.starts_with("./") { out.push_str(path[2..]) }
@@ -145,7 +147,8 @@ pub fn push_path(mut out: std.bytes.Bytes, p: Print, path: str) {
 }
 
 /// Everything on a row before the text.
-priv fn push_fields(mut out: std.bytes.Bytes, p: Print, path: str, matched: bool, line: u64, column: Option<u64>, offset: u64) {
+priv fn push_fields(mut out: std.bytes.Bytes, p: Print, path: str, gutter: u64, matched: bool, line: u64, column: Option<u64>, offset: u64) {
+    if gutter > 0 { push_gutter(mut out, p, path, gutter, matched, line, column, offset); return }
     let sep: [u8] = if matched { p.field_match } else { p.field_context }
     let line_shown: Option<u64> = if p.line_number { .Some(line) } else { .None }
     let with_path: bool = p.path && !p.heading
@@ -199,14 +202,15 @@ pub fn end_line(mut out: std.bytes.Bytes, p: Print) {
 /// Rows for one block of lines: a matching line, several that a match
 /// spans, or a line of context. `spans` are the matches in it, if they
 /// were asked for, and `count` how many there were before replacing.
-pub fn push_block(mut out: std.bytes.Bytes, p: Print, path: str, bytes: [u8], spans: [Span], count: u64, matched: bool, first_line: u64, offset: u64) {
+/// `gutter` is the room for line numbers with `--fancy`, or 0.
+pub fn push_block(mut out: std.bytes.Bytes, p: Print, path: str, gutter: u64, bytes: [u8], spans: [Span], count: u64, matched: bool, first_line: u64, offset: u64) {
     let line: u64 = first_line
     let one_line: bool = line_ends(p, bytes, 0).0 == bytes.len()
     // Across lines, no match on them means that there is nothing to show.
     if spans.is_empty() && matched && p.multiline && (p.only_matching || p.each) { return }
     if !spans.is_empty() && p.only_matching && !p.multiline {
         for s in spans {
-            push_fields(mut out, p, path, matched, line, .Some(s.start + 1), offset + s.start)
+            push_fields(mut out, p, path, gutter, matched, line, .Some(s.start + 1), offset + s.start)
             let whole = Span { start: 0, end: s.end - s.start }
             let at: u64 = 0
             push_text(mut out, p, bytes[s.start..s.end], 0, whole.end, whole.end, [whole], count, matched, mut at)
@@ -223,7 +227,7 @@ pub fn push_block(mut out: std.bytes.Bytes, p: Print, path: str, bytes: [u8], sp
                 if next <= s.start && next < bytes.len() { from = next; row += 1; continue }
                 // Across lines, an empty match at the start of one is on none.
                 if p.multiline && s.end == from { break }
-                push_fields(mut out, p, path, matched, row, .Some(s.start - from + 1), offset + from)
+                push_fields(mut out, p, path, gutter, matched, row, .Some(s.start - from + 1), offset + from)
                 let at: u64 = 0
                 push_text(mut out, p, bytes, from, stop, next, [s], count, matched, mut at)
                 break
@@ -236,7 +240,7 @@ pub fn push_block(mut out: std.bytes.Bytes, p: Print, path: str, bytes: [u8], sp
     while from < bytes.len() || (one_line && from == 0) {
         let (next, stop) = line_ends(p, bytes, from)
         if spans.is_empty() || !p.only_matching {
-            push_fields(mut out, p, path, matched, line, if spans.is_empty() { .None } else { .Some(spans[0].start + 1) }, offset + from)
+            push_fields(mut out, p, path, gutter, matched, line, if spans.is_empty() { .None } else { .Some(spans[0].start + 1) }, offset + from)
             push_text(mut out, p, bytes, from, stop, next, spans, count, matched, mut at)
         } else {
             // `-o` across lines: the part of each match on this line.
@@ -246,7 +250,7 @@ pub fn push_block(mut out: std.bytes.Bytes, p: Print, path: str, bytes: [u8], sp
                 if spans[at].end <= left { if at + 1 < spans.len() { at += 1; continue }; break }
                 if left < spans[at].start { left = std.num.min(stop, spans[at].start); continue }
                 let upto: u64 = std.num.min(stop, spans[at].end)
-                push_fields(mut out, p, path, matched, line, .Some(spans[at].start + 1), offset + spans[at].start)
+                push_fields(mut out, p, path, gutter, matched, line, .Some(spans[at].start + 1), offset + spans[at].start)
                 let here: u64 = at
                 push_text(mut out, p, bytes, left, upto, upto, spans, count, matched, mut here)
                 left = upto
@@ -264,6 +268,14 @@ priv fn push_text(mut out: std.bytes.Bytes, p: Print, bytes: [u8], start: u64, s
     let from: u64 = start
     if p.trim { while from < stop && std.text.is_ascii_space(bytes[from]) { from += 1 } }
     if p.max_columns is .Some(most) {
+        if p.fancy.is_some() {
+            let (left, right) = row_part(bytes, from, stop, spans[std.num.min(at, spans.len())..], most)
+            if left > from { push_in(mut out, p.color.is_some(), DIM, "…") }
+            push_colored(mut out, p, bytes, left, right, spans, mut at)
+            if right < stop { push_in(mut out, p.color.is_some(), DIM, "…") }
+            end_line(mut out, p)
+            return
+        }
         if full > from && full - from > most {
             if p.preview {
                 let cut: u64 = std.num.min(cut_at(bytes, from, full, most), stop)
@@ -333,6 +345,79 @@ priv fn push_colored(mut out: std.bytes.Bytes, p: Print, bytes: [u8], start: u64
     if inside { out.push_str(RESET); if lit { out.push_str(colors.highlight) } }
     if lit { out.push_str(RESET) }
 }
+
+// ---- rows ------------------------------------------------------------
+
+/// What is the same on every row, each with 32 bytes after its size for
+/// `lay_bytes`. There is one if rows are nothing but numbers and the text.
+/// With `ends`, the end of each match is enough to count them. Plain rows
+/// have `emit_lines`.
+pub struct Rail {
+    /// What goes before and after the line number with `--fancy`.
+    nice: Option<((Vec<u8>, u64), (Vec<u8>, u64))>,
+    column: (Vec<u8>, u64), on: (Vec<u8>, u64), off: (Vec<u8>, u64), cut: (Vec<u8>, u64), ends: bool,
+}
+
+const BLANK: ([u8; 32], u64) = (b"                                ", 32)
+
+priv fn roomy(text: [u8]) -> (Vec<u8>, u64) {
+    let v: Vec<u8> = text.to_vec()
+    for _ in 0..32 { v.push(' ') }
+    (v, text.len())
+}
+
+pub fn rail_of(m: Matcher) -> Option<Rail> {
+    let p: Print = m.print
+    if m.plain || m.mode != .Matches || m.invert || m.multiline || m.crlf || p.crlf || p.multiline || p.eol != NEWLINE_BYTE { return .None }
+    if p.replace.is_some() || p.shows_context() || p.passthru || p.max_count.is_some() || p.stop_on_nonmatch || p.only_matching || p.each || p.byte_offset || p.trim { return .None }
+    if p.column && (p.fancy.is_some() || !p.line_number) { return .None }
+    if p.max_columns.is_some() && p.fancy.is_none() { return .None }
+    if p.path { if p.link is .Some(l) { if l.format.contains("{line}") { return .None } } }
+    let line: str = ""
+    let matched: str = ""
+    let sep = std.bytes.Bytes.new()
+    if p.color.is_some() { sep.push_str(RESET) }
+    sep.push_bytes(p.field_match)
+    if p.color is .Some(c) {
+        if !c.highlight.is_empty() { return .None }
+        line = c.line.clone()
+        matched = c.matched.clone()
+        paint(mut sep, c.column)
+    }
+    let bar: str = if p.line_number { " │ " } else { "│ " }
+    let ends: str = if line.is_empty() || !p.line_number { "" } else { RESET }
+    .Some(Rail {
+        nice: if p.fancy.is_none() { .None } else {
+            .Some((roomy(std.bytes.of_str(if p.line_number { line } else { "" })), roomy(std.bytes.of_str(if p.color.is_some() { "$ends$DIM$bar$RESET" } else { bar }))))
+        },
+        column: roomy(sep.view_of()),
+        on: if matched.is_empty() { ([], 0u64) } else { roomy(std.bytes.of_str("$RESET$matched")) },
+        off: roomy(std.bytes.of_str(RESET)),
+        cut: roomy(std.bytes.of_str(if p.color.is_some() { "$DIM…$RESET" } else { "…" })),
+        ends: m.pcre.is_none() && !m.re.literal && !m.re.may_be_empty(),
+    })
+}
+
+/// What goes before the line number and between the numbers and the text,
+/// as `push_fields` has it.
+priv fn row_ends(p: Print, rail: Rail, path: str) -> ((Vec<u8>, u64), (Vec<u8>, u64)) {
+    if rail.nice is .Some(n) { return n.clone() }
+    let head = std.bytes.Bytes.new()
+    let with_path: bool = p.path && !p.heading
+    let linked: bool = with_path && open_link(mut head, p, path, .None, .None)
+    if with_path {
+        push_shown(mut head, p, path)
+        if p.null { head.push_byte(0) } else if p.line_number { head.push_bytes(p.field_match) }
+    }
+    let bar = std.bytes.Bytes.new()
+    if p.line_number { if p.color is .Some(c) { paint(mut head, c.line); bar.push_str(RESET) } }
+    if linked { close_link(mut bar) }
+    if p.line_number || (with_path && !p.null) { bar.push_bytes(p.field_match) }
+    (roomy(head.view_of()), roomy(bar.view_of()))
+}
+
+@inline(always)
+priv fn lay_part(mut out: [u8], at: u64, part: (Vec<u8>, u64)) -> u64 { lay_bytes(mut out, at, part.0, 0, part.1) }
 
 // ---- JSON ------------------------------------------------------------
 
