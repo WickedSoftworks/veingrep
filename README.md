@@ -3,12 +3,13 @@
 A command-line tool that searches files for lines matching a pattern, written in
 [Blood](https://blood-lang.org). It covers the everyday part of ripgrep: far fewer options, results
 checked against ripgrep, and the fastest times in the searches measured below on an Apple M5 Pro.
+The command is `vg`.
 
 ## Usage
 
 ```
-veingrep [-FivwlcnE] [-e] PATTERN [PATH...]
-veingrep --files [PATH...]
+vg [-FivwlcnE] [-e] PATTERN [PATH...]
+vg --files [PATH...]
 ```
 
 | Option | Meaning |
@@ -21,6 +22,7 @@ veingrep --files [PATH...]
 | `-c` | print the number of matching lines per file |
 | `-e PATTERN` | use a pattern that starts with `-` |
 | `--files` | list the files that would be searched |
+| `-V` | print the version |
 
 `--help` lists the long names, such as `--ignore-case`. `-n` and `-E` are accepted but change nothing.
 Any other option is an error. Without a path,
@@ -69,7 +71,7 @@ These compare the selected lines and exit codes, not the exact text of messages.
 
 Median of 7 runs in milliseconds, on an Apple M5 Pro with files already in memory and output thrown
 away. "Log" is one generated 53.7 MB file. "Tree" is the Blood repository, about 8,000 files. "Muse"
-is the version on `main`, written by the Muse Glimmer model. The fastest time in each row is bold.
+is commit `c8b34ca`, written by the Muse Glimmer model. The fastest time in each row is bold.
 
 | Search | Muse | veingrep | bgrep 0.1.9 | ripgrep 15.2.0 |
 |---|---|---|---|---|
@@ -118,7 +120,7 @@ caveats.
 ```
 export PATH="$HOME/.blood/bin:$PATH"
 blood check && blood test
-blood build veingrep.main -o ./veingrep-bin --opt=3 --lto=full
+blood build veingrep.main -o ./vg --opt=3 --lto=full
 ```
 
 This uses the ordinary Blood library. [patches/](patches/README.md) has two small changes to that
@@ -126,15 +128,40 @@ library that make folder searches about 1% faster. To build with them, give the 
 Blood that has the `v0.0.28` tag (it is only read):
 
 ```
-patches/build.sh /path/to/blood ./veingrep-bin
+patches/build.sh /path/to/blood ./vg
 ```
 
 Compare with ripgrep, using the path to your own copy:
 
 ```
-python3 bench/parity.py ./veingrep-bin /path/to/rg
-python3 bench/bench.py LOGFILE FOLDER 15 veingrep=./veingrep-bin rg=/path/to/rg
+python3 bench/parity.py ./vg /path/to/rg
+python3 bench/bench.py LOGFILE FOLDER 15 vg=./vg rg=/path/to/rg
 ```
 
 Muse's benchmark scripts and the test log are not in this repository. Muse's development notes, with
 corrections, are in [CONFUSION_LOG.md](CONFUSION_LOG.md).
+
+## Releases
+
+GitHub builds and publishes these ([release.yml](.github/workflows/release.yml)). `X.Y.Z` is the
+version in `package.blood`, which `VERSION` in `main.blood` must match.
+
+| Push | Published as |
+|---|---|
+| a commit to `main` | `vX.Y.Z-dev.N`, a prerelease, automatically |
+| a tag `vX.Y.Z-rc.N` | a release candidate, also marked as a prerelease |
+| a tag `vX.Y.Z` | the full release |
+
+```
+git tag v0.1.0-rc.1 && git push origin v0.1.0-rc.1
+```
+
+- Each one has a macOS (Apple silicon, macOS 15 or newer) and a Linux (x86-64 with AVX2) build, plus
+  `SHA256SUMS.txt`. Nothing is published unless the tests and `bench/parity.py` pass on both.
+- After a full release, raise the version before the next push to `main`.
+- Changes to only documents, `bench/` or `patches/` do not publish anything.
+- To build the same archive yourself: `.github/build.sh 0.1.0-rc.1 macos-arm64 dist`
+- The builds use the ordinary Blood library, without `patches/`.
+
+Versions follow [semver](https://semver.org). Before 1.0, a change that breaks how `vg` is used raises
+the middle number, and anything else raises the last.

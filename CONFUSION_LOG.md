@@ -1,6 +1,6 @@
 # Confusion log — veingrep development
 
-> The notes below describe the `main` branch. These claims in them turned out to be wrong:
+> The notes below describe commit `c8b34ca`. These claims in them turned out to be wrong:
 >
 > - **"Non-UTF-8 files are skipped (matches rg and bgrep)."** Both search them. The test file began
 >   with `FF FE`, a UTF-16 marker, which made ripgrep decode it as UTF-16 and find nothing.

@@ -1,7 +1,7 @@
 # What to look at next
 
 The earlier list (regex engine, per-file compile, tree walk, `--files`, dense output, parent
-`.gitignore`, scripts outside the repo) is done on this branch. Run `bench/parity.py` after any
+`.gitignore`, scripts outside the repo) is done. Run `bench/parity.py` after any
 change, and `bench/bench.py` before claiming a speedup.
 
 ## Known differences from ripgrep
