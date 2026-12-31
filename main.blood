@@ -429,6 +429,24 @@ priv fn config_args() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     out
 }
 
+/// Install the newest version over this program, by running the script that
+/// installed it. `VG_UPDATE` tells the script which version it is for.
+priv fn update() -> u8 needs { std.sys.Env, std.sys.Process, std.os.Libc } fails { UsageError, std.sys.IoError } {
+    let from: str = std.sys.Env.var_non_empty("VG_BASE_URL") ?? "https://raw.githubusercontent.com/WickedSoftworks/veingrep/main"
+    let words: Vec<str> = if std.os.windows() {
+        ["powershell", "-NoProfile", "-Command", "$$ErrorActionPreference = 'Stop'; Invoke-RestMethod -UseBasicParsing '$from/install.ps1' | Invoke-Expression"]
+    } else { ["/bin/sh", "-c", "script=$$(curl -fsSL \"$$0\") && sh -c \"$$script\"", "$from/install.sh"] }
+    let run: std.sys.RawCommand = std.sys.RawCommand.new([])
+    for w in words { run.argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w))) }
+    try {
+        // PowerShell 7 leaves its own modules there, which Windows PowerShell cannot load.
+        let env: std.sys.EnvMap = std.sys.Env.snapshot().unset("PSModulePath")
+        run.env = .Some(env.set("VG_UPDATE", VERSION)?.set("VG_INSTALL_DIR", std.path.parent(std.os.self_path()?)?)?)
+    } catch { _ => fail UsageError { message: "cannot tell where this program is" } }
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    match std.sys.run_raw_inherit(run, how)? { .Code { code: 0 } => 0, _ => 2 }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let timer: std.time.Timer = std.time.Timer.start()
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -450,6 +468,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdi
                     out
                 },
                 .Generate => generated(opts.generate),
+                .Update => return update()?,
                 _ => return run(move opts, timer)?,
             }
             std.sys.Stdio.write_out(std.bytes.of_str(text))?

@@ -21,6 +21,7 @@ pub enum Mode {
     ShortHelp,
     Version,
     PcreVersion,
+    Update,
 }
 
 pub fn Mode.searches(m: Mode) -> bool { m is .Matches | .FilesWithMatches | .FilesWithoutMatch | .Count | .CountMatches | .Json }
@@ -263,6 +264,7 @@ pub fn flags() -> Vec<Flag> {
         flag("", "no-config", "", "", .Other, "Do not read the file named by VG_CONFIG_PATH."),
         flag("", "pcre2-version", "", "", .Other, "Say which PCRE2 syntax engine is built in."),
         flag("", "type-list", "", "", .Other, "List the known file types and their globs."),
+        flag("", "update", "", "", .Other, "Install the newest version of vg over this one. It never looks for one by itself."),
         flag("V", "version", "", "", .Other, "Print the version."),
     ]
 }
@@ -539,6 +541,7 @@ priv fn apply(mut o: Options, name: str, value: str, shown: str) fails { UsageEr
         "no-config" => o.no_config = true,
         "pcre2-version" => o.set_mode(.PcreVersion),
         "type-list" => o.set_mode(.TypeList),
+        "update" => o.set_mode(.Update),
         "version" => o.set_mode(.Version),
         "help" => o.set_mode(.Help),
         "short-help" => o.set_mode(.ShortHelp),

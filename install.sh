@@ -10,6 +10,7 @@
 #   VG_ALIAS_VG     fancy, icons or no: which of vg's options for nicer output
 #                   `vg` should use in new terminals (default: the same)
 #   VG_BASE_URL     where to download from; only for testing this script
+# `vg --update` runs this too, with its own version in VG_UPDATE.
 set -eu
 
 repo=WickedSoftworks/veingrep
@@ -137,10 +138,16 @@ main() {
                    awk -F '"' '$2 == "tag_name" { tag = $4 } $2 == "published_at" && $4 > date { date = $4; newest = tag } END { print newest }')
                version=${version#v} ;;
         esac
+        # Do not go back from a build that is newer than the newest full release.
+        have=${VG_UPDATE:-0}
+        have=${have%%-*}
+        if [ "$have" != "$version" ] && [ "$(printf '%s\n' "$have" "$version" | sort -V | tail -n 1)" = "$have" ]; then version=$VG_UPDATE; fi
     fi
     case $version in
         '' | *[!0-9A-Za-z.-]*) die "cannot tell which version to install; set VG_VERSION" ;;
     esac
+
+    if [ "$version" = "${VG_UPDATE:-}" ]; then echo "vg $version is the newest version"; return; fi
 
     name=vg-$version-$platform
     url=${VG_BASE_URL:-https://github.com/$repo/releases/download/v$version}
@@ -160,6 +167,7 @@ main() {
     cp "$work/$name/vg" "$dir/.vg.new"
     mv -f "$dir/.vg.new" "$dir/vg"
     echo "Installed $("$dir/vg" --version) to $dir/vg"
+    if [ -n "${VG_UPDATE:-}" ]; then return; fi
     case ":$PATH:" in
         *":$dir:"*) ;;
         *) echo "To run it as 'vg', add this line to your shell's startup file:"

@@ -199,9 +199,17 @@ jobs:
           file="vg-$VERSION-$PLATFORM.tar.gz"
           site=$(mktemp -d)
           cp "dist/$file" "$site/"
-          echo "$(openssl dgst -sha256 -r "dist/$file" | cut -d ' ' -f 1)  $file" > "$site/SHA256SUMS.txt"
+          # The same program as version 99.0.0, for `vg --update`.
+          mkdir "$site/new" && tar -xzf "dist/$file" -C "$site/new"
+          mv "$site/new/vg-$VERSION-$PLATFORM" "$site/new/vg-99.0.0-$PLATFORM"
+          tar -czf "$site/vg-99.0.0-$PLATFORM.tar.gz" -C "$site/new" "vg-99.0.0-$PLATFORM"
+          cp install.sh "$site/"
+          (cd "$site" && openssl dgst -sha256 -r ./*.tar.gz | sed 's/ \*\.\// /' > SHA256SUMS.txt)
           export VG_VERSION=$VERSION VG_BASE_URL="file://$site"
-          try='sh < install.sh && [ "$("$HOME/.local/bin/vg" --version)" = "vg $VG_VERSION" ]'
+          try='vg=$HOME/.local/bin/vg
+            sh < install.sh && [ "$("$vg" --version)" = "vg $VG_VERSION" ] &&
+            VG_VERSION=99.0.0 "$vg" --update | grep "^Installed" && [ "$("$vg" --version)" = "vg $VG_VERSION" ] &&
+            "$vg" --update | grep "is the newest version"'
           case $PLATFORM in
             *-musl)
               # One has no glibc, and the other has 2.28.
@@ -222,7 +230,13 @@ jobs:
           $site = "$env:RUNNER_TEMP\site"
           New-Item -ItemType Directory $site | Out-Null
           Copy-Item "dist\$file" $site
-          "$((Get-FileHash "dist\$file").Hash.ToLower())  $file" | Set-Content "$site\SHA256SUMS.txt"
+          # The same program as version 99.0.0, for `vg --update`.
+          $new = "vg-99.0.0-$env:PLATFORM"
+          Expand-Archive "dist\$file" "$env:RUNNER_TEMP\new"
+          Rename-Item "$env:RUNNER_TEMP\new\vg-$env:VERSION-$env:PLATFORM" $new
+          Compress-Archive "$env:RUNNER_TEMP\new\$new" "$site\$new.zip"
+          Copy-Item install.ps1 $site
+          Get-ChildItem "$site\*.zip" | ForEach-Object { "$((Get-FileHash $_).Hash.ToLower())  $($_.Name)" } | Set-Content "$site\SHA256SUMS.txt"
           $server = Start-Process python -ArgumentList '-m', 'http.server', '8321', '--bind', '127.0.0.1', '--directory', $site -PassThru
           Start-Sleep 3
           $env:VG_VERSION = $env:VERSION
@@ -231,6 +245,14 @@ jobs:
           foreach ($shell in 'powershell', 'pwsh') {
             & $shell -NoProfile -Command "Get-Content -Raw install.ps1 | Invoke-Expression; if ((vg --version) -ne 'vg $env:VERSION') { throw 'wrong version' }"
             if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed in $shell" }
+            $vg = "$env:LOCALAPPDATA\Programs\vg\vg.exe"
+            $env:VG_VERSION = '99.0.0'
+            $said = & $shell -NoProfile -Command "& '$vg' --update; exit `$LASTEXITCODE" | Out-String
+            if ($LASTEXITCODE -ne 0 -or $said -notmatch 'Installed vg') { throw "vg --update failed in ${shell}: $said" }
+            $env:VG_VERSION = $env:VERSION
+            if ((& $vg --version) -ne "vg $env:VERSION") { throw "vg does not run after --update in $shell" }
+            $said = & $vg --update | Out-String
+            if ($LASTEXITCODE -ne 0 -or $said -notmatch 'is the newest version') { throw "vg --update should have nothing to do in ${shell}: $said" }
             # Twice, to see that the profile gets the alias once.
             $env:VG_ALIAS_GREP = 'yes'
             $env:VG_ALIAS_VG = 'icons'

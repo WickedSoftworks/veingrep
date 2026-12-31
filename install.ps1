@@ -9,6 +9,7 @@
 #   VG_ALIAS_VG     fancy, icons or no: which of vg's options for nicer output it
 #                   should use from now on (default: the same)
 #   VG_BASE_URL     where to download from; only for testing this script
+# `vg --update` runs this too, with its own version in VG_UPDATE.
 
 # Offers --fancy or --icons for the vg in $Dir. They go in a settings file next
 # to it: an alias cannot have options, and a function changes some arguments.
@@ -108,8 +109,12 @@ function Install-Vg {
             $tag = ((Invoke-RestMethod -UseBasicParsing "${api}?per_page=100") | Sort-Object published_at | Select-Object -Last 1).tag_name
         }
         $version = "$tag" -replace '^v', ''
+        # Do not go back from a build that is newer than the newest full release.
+        if ($env:VG_UPDATE -and [version]($env:VG_UPDATE -replace '-.*') -gt [version]($version -replace '-.*')) { $version = $env:VG_UPDATE }
     }
     if ($version -notmatch '^[0-9A-Za-z.-]+$') { throw 'Cannot tell which version to install; set VG_VERSION.' }
+
+    if ($version -eq $env:VG_UPDATE) { Write-Host "vg $version is the newest version"; return }
 
     $name = "vg-$version-$platform"
     $url = if ($env:VG_BASE_URL) { $env:VG_BASE_URL } else { "https://github.com/$repo/releases/download/v$version" }
@@ -135,11 +140,21 @@ function Install-Vg {
         }
         $dir = if ($env:VG_INSTALL_DIR) { $env:VG_INSTALL_DIR } else { "$env:LOCALAPPDATA\Programs\vg" }
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
-        Copy-Item -Force "$work\$name\vg.exe" "$dir\vg.exe"
+        # Windows does not let a running program be overwritten, only renamed. After
+        # `vg --update`, the old one stays until the next time.
+        $old = "$dir\vg.old.exe"
+        if (Test-Path -LiteralPath "$dir\vg.exe") { Move-Item -Force -LiteralPath "$dir\vg.exe" $old }
+        try { Copy-Item -LiteralPath "$work\$name\vg.exe" "$dir\vg.exe" }
+        catch {
+            if (Test-Path -LiteralPath $old) { Move-Item -Force -LiteralPath $old "$dir\vg.exe" }
+            throw
+        }
+        Remove-Item -Force -LiteralPath $old -ErrorAction Ignore
         Write-Host "Installed $(& "$dir\vg.exe" --version) to $dir\vg.exe"
     } finally {
         Remove-Item -Recurse -Force $work
     }
+    if ($env:VG_UPDATE) { return }
 
     # Read the user's PATH unexpanded, so entries like %USERPROFILE% survive.
     $path = (Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
