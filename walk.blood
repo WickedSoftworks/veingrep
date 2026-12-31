@@ -339,13 +339,32 @@ pub fn path_order(a: str, b: str) -> std.Ordering {
     a.len().cmp(b.len())
 }
 
+/// When the file at `path` was created. Only Linux needs this: its `stat`
+/// does not say, but `statx` does.
+priv fn born(dir: std.os.DirFd, path: str) -> Option<(i64, i64)> needs { std.os.Libc } fails { std.os.Errno } {
+    let name = std.bytes.Bytes.new()
+    name.push_str(path)
+    name.push_byte(0)
+    let st: std.os.StatxBuf = std.os.zero_statx()
+    dir.statx_in(name, 0, path.len(), 0, STATX_BTIME, mut st)?
+    if st.mask & STATX_BTIME == 0 { return .None }
+    .Some((st.btime_sec, st.btime_nsec.to_i64()))
+}
+
+const STATX_BTIME: u32 = 0x800
+
 /// Put `files` in the order that `--sort` asks for.
 pub fn sort_files(move files: Vec<str>, key: SortKey, reverse: bool) -> Vec<str> needs { std.os.Libc } {
     if key == .None { return files }
     let keyed: Vec<(Option<(i64, i64)>, str)> = []
+    // Paths are relative to this, unless they are absolute.
+    let here: Option<std.os.DirFd> = if key == .Created && std.os.linux() { try { .Some(std.os.DirFd.open_dir(".")?) } catch { std.os.Errno { .. } => .None } } else { .None }
+    defer { match move here { .Some(d) => { let _ = try std.os.DirFd.close(move d); () }, .None => {} } }
     for f in move files {
         let time: Option<(i64, i64)> = .None
-        if key != .Path {
+        if here is .Some(dir) {
+            time = try { born(dir, f)? } catch { std.os.Errno { .. } => .None }
+        } else if key != .Path {
             time = try {
                 let st: std.sys.CStat = std.os.stat_bytes(std.bytes.of_str(f))?
                 let t: Option<std.os.Timespec> = match key { .Modified => .Some(std.sys.stat_mtime(st)), .Accessed => .Some(std.sys.stat_atime(st)), _ => std.sys.stat_birth(st) }

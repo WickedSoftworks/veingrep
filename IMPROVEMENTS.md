@@ -14,7 +14,8 @@ The README lists the ones that users may notice. The rest:
   always ends it like the others.
 - With `-L`, a link to a folder above the first one is reported as a loop, as in ripgrep 16.
 - File names that are not UTF-8 are untested.
-- `bench/options.py` has not been run on Linux, and does not run on Windows.
+- `--sort created` is refused on Windows, because Blood's `stat` leaves out the creation time there.
+- `bench/options.py` does not run on Windows.
 
 ## Speed ideas
 

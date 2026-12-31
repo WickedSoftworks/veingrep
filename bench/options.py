@@ -2,7 +2,7 @@
 """Compare vg's options with ripgrep's, byte for byte. Usage: options.py VG RG [seed] [random_count]
 
 Takes about a minute. RG must be ripgrep 15.2.0 with PCRE2. Needs a system with symbolic links."""
-import concurrent.futures as cf, gzip, hashlib, os, random, re, shlex, shutil, subprocess, sys, tempfile
+import concurrent.futures as cf, gzip, hashlib, os, random, re, shlex, shutil, subprocess, sys, tempfile, time
 VG, RG = (os.path.abspath(p) for p in sys.argv[1:3])
 SEED = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 RANDOM_COUNT = int(sys.argv[4]) if len(sys.argv) > 4 else 700
@@ -22,7 +22,9 @@ put("q/p.txt", "a{ b\na{x}\naaa\na-b_c\nK k \u212a\n".encode() + b"\xff\xfe raw\
 put("q/empty", ""); put("q/sp \u00e9.txt", "foo\n"); put("q/fake.gz", "hello foo\n")
 good = gzip.compress(b"hello foo\n", mtime=0); put("q/good.gz", good); put("q/cut.gz", good[:20])
 put("q/tb/b", b"abc foo\nx\0y\nfoo z\n"); put("q/tb/late", b"foo line\n" * 20000 + b"\nx\0y\nfoo\n")
-for f in (".bashrc", ".hid/h.txt", "a/x.txt", "a/.env", "a/b/y.rs", "big.bin", "c/z.sh"): put("w/" + f, "foo\n")
+for f in (".bashrc", ".hid/h.txt", "a/x.txt", "a/.env", "a/b/y.rs", "big.bin", "c/z.sh"):
+    put("w/" + f, "foo\n")
+    time.sleep(0.02)  # so that sorting by time has one answer everywhere
 put("w/.ignore", "x.txt\n"); put("w/empty", ""); put("w/ign", "X.TXT\nc\n"); put("w/pats", "foo\nz\n")
 os.symlink("a/x.txt", ROOT + "/w/link"); os.symlink("..", ROOT + "/w/a/b/loop")
 def lines(a, b): return "".join(f"line {i} of it\n" for i in range(a, b)).encode()

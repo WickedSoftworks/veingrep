@@ -490,6 +490,8 @@ priv fn apply(mut o: Options, name: str, value: str, shown: str) fails { UsageEr
                 _ => fail UsageError { message: "error parsing flag $shown: choice '$value' is unrecognized" },
             }
             o.sort_reverse = name == "sortr"
+            // Blood does not say when a file was created there.
+            if o.sort == .Created && std.os.windows() { fail UsageError { message: "sorting by creation time is not supported on Windows" } }
         },
         "sort-files" => { o.sort = .Path; o.sort_reverse = false },
         "no-sort-files" => o.sort = .None,
