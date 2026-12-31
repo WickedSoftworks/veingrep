@@ -28,7 +28,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: version
@@ -49,25 +49,23 @@ jobs:
           fi
           echo "version=$version" | tee -a "$GITHUB_OUTPUT"
 
+  # Blood does not run on Intel Macs or on Windows on ARM, so the builds for them
+  # are made on a system next to them. `check` tries every build where it belongs.
   build:
-    name: build ${{ matrix.platform }}
+    name: build on ${{ matrix.runner }}
     needs: version
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-arm64
-            runner: macos-15
-            rg: ripgrep-15.2.0-aarch64-apple-darwin
-            rg_sha256: 3750b2e93f37e0c692657da574d7019a101c0084da05a790c83fd335bad973e4
-          - platform: linux-x86_64
-            runner: ubuntu-24.04
-            rg: ripgrep-15.2.0-x86_64-unknown-linux-musl
-            rg_sha256: 33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c
-          - platform: windows-x86_64
-            runner: windows-2025
-            rg: ripgrep-15.2.0-x86_64-pc-windows-msvc
-            rg_sha256: 71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5
+          - runner: macos-15
+            platforms: macos-arm64 macos-x86_64
+          - runner: ubuntu-24.04
+            platforms: linux-x86_64 linux-x86_64-musl
+          - runner: ubuntu-24.04-arm
+            platforms: linux-arm64 linux-arm64-musl
+          - runner: windows-2025
+            platforms: windows-x86_64 windows-arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     defaults:
@@ -75,23 +73,21 @@ jobs:
         shell: bash
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      PLATFORM: ${{ matrix.platform }}
-      RG: ${{ matrix.rg }}
-      RG_SHA256: ${{ matrix.rg_sha256 }}
-      EXT: ${{ matrix.platform == 'windows-x86_64' && 'zip' || 'tar.gz' }}
+      PLATFORMS: ${{ matrix.platforms }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the linker
+      - name: Install the linker and musl
         if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends lld
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends lld musl-dev
+      # Blood's setup action runs on only two of these, and still needs Node 20.
       - name: Install Blood
         if: runner.os != 'Windows'
-        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
-        with:
-          version: 0.0.28
-      # That action does not run on Windows, so use Blood's own installer.
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/install-blood.sh" https://raw.githubusercontent.com/anomalyco/blood/c3b7430d145ebedb7248e0b92a86780d14c8c211/tools/install/install.sh
+          sh "$RUNNER_TEMP/install-blood.sh" --root "$HOME/.blood" --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Install Blood (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -103,7 +99,83 @@ jobs:
       - name: Test
         run: blood check && blood test
       - name: Build
-        run: .github/build.sh "$VERSION" "$PLATFORM" dist
+        run: for platform in $PLATFORMS; do .github/build.sh "$VERSION" "$platform" dist; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.runner }}
+          path: dist/
+          if-no-files-found: error
+
+  check:
+    name: check ${{ matrix.platform }}
+    needs: [version, build]
+    # If one system's builds fail, still check the others.
+    if: ${{ !cancelled() && needs.version.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            runner: macos-15
+            built_on: macos-15
+            rg: ripgrep-15.2.0-aarch64-apple-darwin
+            rg_sha256: 3750b2e93f37e0c692657da574d7019a101c0084da05a790c83fd335bad973e4
+          - platform: macos-x86_64
+            runner: macos-15-intel
+            built_on: macos-15
+            rg: ripgrep-15.2.0-x86_64-apple-darwin
+            rg_sha256: af7825fcc69a2afc7a7aea55fc9af90e26421d8f20fe59df32e233c0b8a231c1
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            built_on: ubuntu-24.04
+            rg: ripgrep-15.2.0-x86_64-unknown-linux-musl
+            rg_sha256: 33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c
+          - platform: linux-x86_64-musl
+            runner: ubuntu-24.04
+            built_on: ubuntu-24.04
+            rg: ripgrep-15.2.0-x86_64-unknown-linux-musl
+            rg_sha256: 33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c
+          # ripgrep's musl build for ARM has no JIT for -P, and then finds other empty
+          # matches than ripgrep does everywhere else.
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            built_on: ubuntu-24.04-arm
+            rg: ripgrep-15.2.0-aarch64-unknown-linux-gnu
+            rg_sha256: a740b91c82eaf9914cfedd353572f2791cbe0162c84101ee0951058f4dcbc90d
+          - platform: linux-arm64-musl
+            runner: ubuntu-24.04-arm
+            built_on: ubuntu-24.04-arm
+            rg: ripgrep-15.2.0-aarch64-unknown-linux-gnu
+            rg_sha256: a740b91c82eaf9914cfedd353572f2791cbe0162c84101ee0951058f4dcbc90d
+          - platform: windows-x86_64
+            runner: windows-2025
+            built_on: windows-2025
+            rg: ripgrep-15.2.0-x86_64-pc-windows-msvc
+            rg_sha256: 71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5
+          - platform: windows-arm64
+            runner: windows-11-arm
+            built_on: windows-2025
+            rg: ripgrep-15.2.0-aarch64-pc-windows-msvc
+            rg_sha256: e4abca10c3a64ebea742667dd7009449d49403db5460dd6873e389fa2945360f
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      RG: ${{ matrix.rg }}
+      RG_SHA256: ${{ matrix.rg_sha256 }}
+      EXT: ${{ startsWith(matrix.platform, 'windows') && 'zip' || 'tar.gz' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.built_on }}
+          path: dist
       - name: Compare the finished program with ripgrep
         env:
           GH_TOKEN: ${{ github.token }}
@@ -127,8 +199,17 @@ jobs:
           site=$(mktemp -d)
           cp "dist/$file" "$site/"
           echo "$(openssl dgst -sha256 -r "dist/$file" | cut -d ' ' -f 1)  $file" > "$site/SHA256SUMS.txt"
-          VG_VERSION=$VERSION VG_BASE_URL="file://$site" sh < install.sh
-          [ "$("$HOME/.local/bin/vg" --version)" = "vg $VERSION" ]
+          export VG_VERSION=$VERSION VG_BASE_URL="file://$site"
+          try='sh < install.sh && [ "$("$HOME/.local/bin/vg" --version)" = "vg $VG_VERSION" ]'
+          case $PLATFORM in
+            *-musl)
+              # One has no glibc, and the other has 2.28.
+              for image in alpine:3.22 almalinux:8; do
+                docker run --rm -e VG_VERSION -e VG_BASE_URL -v "$site:$site:ro" -v "$PWD:/src:ro" -w /src "$image" \
+                  sh -c "command -v curl > /dev/null || apk add -q curl; $try"
+              done ;;
+            *) sh -c "$try" ;;
+          esac
       - name: Try install.ps1
         if: runner.os == 'Windows'
         shell: pwsh
@@ -150,14 +231,9 @@ jobs:
           Stop-Process $server
           $path = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'
           if (@($path -eq "$env:LOCALAPPDATA\Programs\vg").Count -ne 1) { throw "vg should be on the user's PATH exactly once" }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ${{ matrix.platform }}
-          path: dist/
-          if-no-files-found: error
 
   publish:
-    needs: [version, build]
+    needs: [version, build, check]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -168,7 +244,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
