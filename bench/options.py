@@ -55,13 +55,15 @@ failed = 0
 def compare(name, cases, jobs):
     """Each case: folder, arguments, standard input, arguments that come first."""
     global failed
-    def one(c): return c, run(RG, c[0], c[3] + c[1], c[2]), run(VG, c[0], c[3] + c[1], c[2])
+    # On Linux ripgrep maps named files into memory, and then counts the lines
+    # of a binary file in another way than it does without, or on macOS.
+    def one(c): return c, run(RG, c[0], ["--no-mmap", *c[3], *(a for a in c[1] if a != "--mmap")], c[2]), run(VG, c[0], c[3] + c[1], c[2])
     bad = 0
     with cf.ThreadPoolExecutor(jobs) as pool:
         for c, a, b in pool.map(one, cases):
             if a[:2] == b[:2]: continue
             bad += 1
-            if bad <= 5: print("DIFFERS", c[0], shlex.join(c[1]), repr(c[2])[:60], f"\n  rg {a[0]} {a[1][:200]} {a[2][:80]}\n  vg {b[0]} {b[1][:200]} {b[2][:80]}")
+            if bad <= 12: print("DIFFERS", c[0], shlex.join(c[1]), repr(c[2])[:60], f"\n  rg {a[0]} {a[1][:200]} {a[2][:80]}\n  vg {b[0]} {b[1][:200]} {b[2][:80]}")
     failed += bad
     print(f"{name}: {len(cases) - bad} of {len(cases)} match ripgrep", flush=True)
 

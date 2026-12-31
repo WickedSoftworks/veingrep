@@ -70,6 +70,8 @@ Exit codes: 0 = found, 1 = not found, 2 = bad option, bad pattern, or something 
   threads, like `-j`.
 - A character cut off at the very end of a file in an old encoding prints as `�`. ripgrep drops it.
 - `--sort created` does not work on Windows. It stops with an error.
+- In a binary file, a zero byte ends a line, as in ripgrep on macOS. On Linux, ripgrep counts such
+  lines differently unless you give it `--no-mmap`.
 - With `-m` and `-A` or `-v`, "bytes searched" in `--stats` can be off by a line.
 
 What ripgrep 16 added is included where its release notes describe it, but has only been compared
