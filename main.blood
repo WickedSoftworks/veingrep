@@ -342,6 +342,20 @@ priv fn slashes(path: str) -> str {
     if std.os.windows() { std.text.replace(path, "\\", "/") } else { path.clone() }
 }
 
+/// `path` as seen from the folder `from`, in full and with `/`. The plain
+/// functions in `std.path` take `C:/x` for a relative path.
+priv fn whole_path(flavor: std.path.PathFlavor, from: str, path: str) -> str {
+    let full: str = std.path.normalize_in(flavor, std.path.join_in(flavor, from, path))
+    if flavor is .Windows { std.text.replace(full, "\\", "/") } else { full }
+}
+
+test "whole paths on every system" {
+    assert whole_path(.Posix, "/a/b", "c/../d") == "/a/b/d"
+    assert whole_path(.Posix, "/a/b", "/c") == "/c"
+    assert whole_path(.Windows, "D:/a/b", "C:/c/d") == "C:/c/d"
+    assert whole_path(.Windows, "D:/a/b", "c\\.\\d") == "D:/a/b/c/d"
+}
+
 /// A directory waiting to be listed.
 struct Dir {
     path: str,
@@ -395,7 +409,7 @@ priv fn list(dir: Dir, sets: [IgnoreSet]) -> Listing needs { std.sys.Fs, std.os.
 /// `root` is in a repository.
 priv fn sets_above(root: str) -> (Vec<IgnoreSet>, bool) needs { std.sys.Fs, std.sys.FsSys } {
     let cwd: str = try { std.sys.cwd()? } catch { std.sys.IoError { .. } => return ([], false) }
-    let full: str = slashes(std.path.normalize(if std.path.is_abs(root) { root.clone() } else { std.path.join(cwd, root) }))
+    let full: str = whole_path(std.path.host_flavor(), cwd, root)
     // `full` and its parents, innermost first.
     let chain: Vec<str> = [full.clone()]
     while !(std.sys.Fs.exists(std.path.join(chain[chain.len() - 1], ".git")) ?? false) {
