@@ -132,7 +132,10 @@ main() {
         latest=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest") || die "cannot reach GitHub"
         case $latest in
             */tag/v*) version=${latest##*/tag/v} ;;
-            *) version=$(curl -fsSL "https://api.github.com/repos/$repo/releases?per_page=1" | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p') ;;
+            # GitHub does not list them by date: dev.8 comes before dev.20.
+            *) version=$(curl -fsSL "https://api.github.com/repos/$repo/releases?per_page=100" | tr , '\n' |
+                   awk -F '"' '$2 == "tag_name" { tag = $4 } $2 == "published_at" && $4 > date { date = $4; newest = tag } END { print newest }')
+               version=${version#v} ;;
         esac
     fi
     case $version in

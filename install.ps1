@@ -103,7 +103,10 @@ function Install-Vg {
         $api = "https://api.github.com/repos/$repo/releases"
         # "latest" is the newest full release, and an error if there is none.
         try { $tag = (Invoke-RestMethod -UseBasicParsing "$api/latest").tag_name }
-        catch { $tag = @(Invoke-RestMethod -UseBasicParsing "${api}?per_page=1")[0].tag_name }
+        catch {
+            # GitHub does not list them by date: dev.8 comes before dev.20.
+            $tag = ((Invoke-RestMethod -UseBasicParsing "${api}?per_page=100") | Sort-Object published_at | Select-Object -Last 1).tag_name
+        }
         $version = "$tag" -replace '^v', ''
     }
     if ($version -notmatch '^[0-9A-Za-z.-]+$') { throw 'Cannot tell which version to install; set VG_VERSION.' }
