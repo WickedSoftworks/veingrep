@@ -605,12 +605,7 @@ pub fn Dfa.scan(mut d: Dfa, re: Regex, data: [u8], from: u64, to: u64) -> Option
             at += 1
         } else {
             let (c, width) = decode(data, at, to)
-            let wide_key: u64 = (row.to_u64() << 24) | c.to_u64()
-            if d.wide.lookup(wide_key) is .Some(known) { next = known } else {
-                if d.wide.len() > 65536 { d.wide.clear() }
-                next = step(mut d, re, row, c)
-                d.wide.insert(wide_key, next)
-            }
+            next = wide_step(mut d, re, row, c)
             if next == MATCHED { return .Some(at) }
             at += width
         }
@@ -619,6 +614,155 @@ pub fn Dfa.scan(mut d: Dfa, re: Regex, data: [u8], from: u64, to: u64) -> Option
     // The last line may have no newline.
     if to > from && data[to - 1] == 10u8 { return .None }
     if step(mut d, re, row, END) == MATCHED { .Some(to) } else { .None }
+}
+
+/// Every matching line in `data`, in order, as `(start, end)` without the
+/// newline. The data is cut into four parts at line ends and the scan steps
+/// through all four in turn: each step has to wait for a table lookup, and
+/// this way a core has four lookups under way instead of one.
+@overflow(wrap)
+pub fn Dfa.matching_lines(mut d: Dfa, re: Regex, data: [u8]) -> Vec<(u64, u64)> {
+    let e0: u64 = part_end(data, data.len() / 4)
+    let e1: u64 = part_end(data, std.num.max(e0, data.len() / 2))
+    let e2: u64 = part_end(data, std.num.max(e1, data.len() / 4 * 3))
+    let e3: u64 = data.len()
+    let a0: u64 = 0
+    let a1: u64 = e0
+    let a2: u64 = e1
+    let a3: u64 = e2
+    let r0: u32 = d.first
+    let r1: u32 = d.first
+    let r2: u32 = d.first
+    let r3: u32 = d.first
+    let hits: Vec<(u64, u64)> = []
+    let h1: Vec<(u64, u64)> = []
+    let h2: Vec<(u64, u64)> = []
+    let h3: Vec<(u64, u64)> = []
+    while a0 < e0 && a1 < e1 && a2 < e2 && a3 < e3 {
+        let n0: u32 = d.table[r0.to_u64() + data[a0].to_u64()]
+        let n1: u32 = d.table[r1.to_u64() + data[a1].to_u64()]
+        let n2: u32 = d.table[r2.to_u64() + data[a2].to_u64()]
+        let n3: u32 = d.table[r3.to_u64() + data[a3].to_u64()]
+        if n0 > MATCHED && n1 > MATCHED && n2 > MATCHED && n3 > MATCHED {
+            r0 = n0
+            r1 = n1
+            r2 = n2
+            r3 = n3
+            a0 += 1
+            a1 += 1
+            a2 += 1
+            a3 += 1
+            continue
+        }
+        if d.states.len() > MAX_STATES {
+            let keys: Vec<Vec<u32>> = [d.key(r0), d.key(r1), d.key(r2), d.key(r3)]
+            reset(mut d, re)
+            r0 = state_id(mut d, keys[0].clone())
+            r1 = state_id(mut d, keys[1].clone())
+            r2 = state_id(mut d, keys[2].clone())
+            r3 = state_id(mut d, keys[3].clone())
+        }
+        let (a0_next, r0_next) = Dfa.advance(mut d, re, data, 0, a0, e0, r0, mut hits)
+        a0 = a0_next
+        r0 = r0_next
+        let (a1_next, r1_next) = Dfa.advance(mut d, re, data, e0, a1, e1, r1, mut h1)
+        a1 = a1_next
+        r1 = r1_next
+        let (a2_next, r2_next) = Dfa.advance(mut d, re, data, e1, a2, e2, r2, mut h2)
+        a2 = a2_next
+        r2 = r2_next
+        let (a3_next, r3_next) = Dfa.advance(mut d, re, data, e2, a3, e3, r3, mut h3)
+        a3 = a3_next
+        r3 = r3_next
+    }
+    // Finish the parts one by one. Rows may move when the table fills up,
+    // so carry the later parts over as keys.
+    let k1: Vec<u32> = d.key(r1)
+    let k2: Vec<u32> = d.key(r2)
+    let k3: Vec<u32> = d.key(r3)
+    Dfa.finish(mut d, re, data, 0, a0, e0, r0, mut hits)
+    r1 = state_id(mut d, k1)
+    Dfa.finish(mut d, re, data, e0, a1, e1, r1, mut h1)
+    r2 = state_id(mut d, k2)
+    Dfa.finish(mut d, re, data, e1, a2, e2, r2, mut h2)
+    r3 = state_id(mut d, k3)
+    Dfa.finish(mut d, re, data, e2, a3, e3, r3, mut h3)
+    for h in h1 { hits.push(h) }
+    for h in h2 { hits.push(h) }
+    for h in h3 { hits.push(h) }
+    hits
+}
+
+/// Just past the first newline at or after `at`.
+priv fn part_end(data: [u8], at: u64) -> u64 {
+    std.num.min(std.bytes.find_byte(data, at, data.len(), 10u8) + 1, data.len())
+}
+
+priv fn Dfa.key(d: Dfa, row: u32) -> Vec<u32> { d.states[row.to_u64() / ROW].clone() }
+
+/// Take one step at `at`, working out the table entry if it is missing.
+/// After a match, record the line and move to the next one.
+priv fn Dfa.advance(mut d: Dfa, re: Regex, data: [u8], floor: u64, at: u64, to: u64, row: u32, mut hits: Vec<(u64, u64)>) -> (u64, u32) {
+    let b: u8 = data[at]
+    let next: u32 = d.table[row.to_u64() + b.to_u64()]
+    let width: u64 = 1
+    if next == UNKNOWN {
+        if b < 128 {
+            next = step(mut d, re, row, b.to_u32())
+            d.table[row.to_u64() + b.to_u64()] = next
+        } else {
+            let (c, n) = decode(data, at, to)
+            width = n
+            next = wide_step(mut d, re, row, c)
+        }
+    }
+    if next != MATCHED { return (at + width, next) }
+    let start: u64 = at
+    while start > floor && data[start - 1] != 10u8 { start -= 1 }
+    let end: u64 = std.bytes.find_byte(data, at, to, 10u8)
+    hits.push((start, end))
+    (std.num.min(end + 1, to), d.first)
+}
+
+@overflow(wrap)
+priv fn Dfa.finish(mut d: Dfa, re: Regex, data: [u8], floor: u64, from: u64, to: u64, first: u32, mut hits: Vec<(u64, u64)>) {
+    let at: u64 = from
+    let row: u32 = first
+    while at < to {
+        let next: u32 = d.table[row.to_u64() + data[at].to_u64()]
+        if next > MATCHED {
+            row = next
+            at += 1
+            continue
+        }
+        if d.states.len() > MAX_STATES {
+            let key: Vec<u32> = d.key(row)
+            reset(mut d, re)
+            row = state_id(mut d, key)
+        }
+        let (at_next, row_next) = Dfa.advance(mut d, re, data, floor, at, to, row, mut hits)
+        at = at_next
+        row = row_next
+    }
+    // Only the last line of the data can lack a newline. If it matched
+    // above, it is already recorded.
+    if to == floor || data[to - 1] == 10u8 { return }
+    if !hits.is_empty() && hits[hits.len() - 1].1 == to { return }
+    if step(mut d, re, row, END) == MATCHED {
+        let start: u64 = to
+        while start > floor && data[start - 1] != 10u8 { start -= 1 }
+        hits.push((start, to))
+    }
+}
+
+/// `step` for a character above ASCII, remembered in `wide`.
+priv fn wide_step(mut d: Dfa, re: Regex, row: u32, c: u32) -> u32 {
+    let key: u64 = (row.to_u64() << 24) | c.to_u64()
+    if d.wide.lookup(key) is .Some(known) { return known }
+    if d.wide.len() > 65536 { d.wide.clear() }
+    let next: u32 = step(mut d, re, row, c)
+    d.wide.insert(key, next)
+    next
 }
 
 /// Decode one scalar; a malformed byte comes back as `INVALID`, width 1.
@@ -696,6 +840,28 @@ test "ignore case" {
     assert matches("école", "ÉCOLE", s)?
     assert matches("BA[RZ]", "baz", s)?
     assert !matches("[^a]", "AaA", s)?
+}
+
+test "all matching lines, however the data is cut" {
+    for p in ["b", "^a|c$", "^$", "é|b", "x*", "zz", "(a|b)*a(a|b){11}"] {
+        let re: Regex = compile(p, Syntax { })?
+        let data = std.bytes.Bytes.new()
+        for i in 0..60 {
+            data.push_str(["ab", "", "é", "ca", "abc", "aabbabaabbabab", "zc"][i * i % 7])
+            if i < 59 { data.push_byte(10u8) }
+            // One line at a time is the slow but obvious answer.
+            let want: Vec<(u64, u64)> = []
+            let d = Dfa.new(re)
+            let at: u64 = 0
+            while at < data.len() {
+                let end: u64 = std.bytes.find_byte(data, at, data.len(), 10u8)
+                if Dfa.scan(mut d, re, data, at, std.num.min(end + 1, data.len())) is .Some(_) { want.push((at, end)) }
+                at = end + 1
+            }
+            let fresh = Dfa.new(re)
+            assert Dfa.matching_lines(mut fresh, re, data) == want
+        }
+    }
 }
 
 test "nested repeats stay fast" {

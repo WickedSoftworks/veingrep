@@ -33,6 +33,10 @@ const USAGE: str = "usage: veingrep [-FivwlcnE] [-e] PATTERN [PATH...]\n       v
 const BIG_FILE: u64 = 8388608
 /// Files handed to a worker at a time.
 const BATCH: u64 = 16
+/// Threads that open files or list folders at once on macOS. More of them
+/// only slow each other down inside the kernel: on an M5 Pro, 5 or 6 were
+/// fastest and 18 were no faster than 2.
+const MAC_READERS: u64 = 5
 const NEWLINE_BYTE: u8 = 10
 
 /// Parse argv (without the program name). Unknown flags are errors: a
@@ -124,24 +128,34 @@ pub fn binary_offset(data: [u8]) -> Option<u64> {
     if hit == probe { .None } else { .Some(hit) }
 }
 
-/// The first line at or after `from` (a line start) that the pattern
-/// matches, as `(start, end)` without its newline.
+/// Steps through the lines of `data` that match, as `(start, end)`
+/// without the newline.
+struct Finder {
+    /// All matches, found up front, when there is no needle to jump to.
+    hits: Vec<(u64, u64)>,
+    next: u64,
+    at: u64,
+}
+
+priv fn Finder.new(m: Matcher, mut dfa: Dfa, data: [u8]) -> Finder {
+    Finder { hits: if m.re.needle.is_empty() { Dfa.matching_lines(mut dfa, m.re, data) } else { [] }, next: 0, at: 0 }
+}
+
 @overflow(wrap)
-priv fn next_match(m: Matcher, mut dfa: Dfa, data: [u8], from: u64) -> Option<(u64, u64)> {
-    let at: u64 = from
+priv fn Finder.step(mut f: Finder, m: Matcher, mut dfa: Dfa, data: [u8]) -> Option<(u64, u64)> {
     if m.re.needle.is_empty() {
-        if at >= data.len() { return .None }
-        let .Some(hit) = Dfa.scan(mut dfa, m.re, data, at, data.len()) else { return .None }
-        return .Some((line_start(data, from, hit), std.bytes.find_byte(data, hit, data.len(), NEWLINE_BYTE)))
+        if f.next == f.hits.len() { return .None }
+        f.next += 1
+        return .Some(f.hits[f.next - 1])
     }
     // Every matching line contains the needle, so jump to it first.
-    while at < data.len() {
-        let hit: u64 = std.bytes.find(data, at, data.len(), m.re.needle)
-        if hit == data.len() { return .None }
-        let start: u64 = line_start(data, at, hit)
+    while f.at < data.len() {
+        let hit: u64 = std.bytes.find(data, f.at, data.len(), m.re.needle)
+        if hit == data.len() { break }
+        let start: u64 = line_start(data, f.at, hit)
         let end: u64 = std.bytes.find_byte(data, hit, data.len(), NEWLINE_BYTE)
+        f.at = end + 1
         if m.re.literal || Dfa.scan(mut dfa, m.re, data, start, end) is .Some(_) { return .Some((start, end)) }
-        at = end + 1
     }
     .None
 }
@@ -161,12 +175,9 @@ priv fn line_count(data: [u8]) -> u64 {
 
 /// Number of selected lines.
 pub fn count_lines(m: Matcher, mut dfa: Dfa, data: [u8]) -> u64 {
+    let f = Finder.new(m, mut dfa, data)
     let n: u64 = 0
-    let at: u64 = 0
-    while next_match(m, mut dfa, data, at) is .Some(hit) {
-        n += 1
-        at = hit.1 + 1
-    }
+    while f.step(m, mut dfa, data) is .Some(_) { n += 1 }
     if m.invert { line_count(data) - n } else { n }
 }
 
@@ -175,8 +186,9 @@ pub fn count_lines(m: Matcher, mut dfa: Dfa, data: [u8]) -> u64 {
 pub fn emit_lines(m: Matcher, mut dfa: Dfa, data: [u8], prefix: [u8], first_line: u64, mut out: std.bytes.Bytes) {
     let line: u64 = first_line
     let at: u64 = 0
+    let f = Finder.new(m, mut dfa, data)
     while at < data.len() {
-        let (start, end) = next_match(m, mut dfa, data, at) ?? (data.len(), data.len())
+        let (start, end) = f.step(m, mut dfa, data) ?? (data.len(), data.len())
         if m.invert {
             while at < start {
                 let stop: u64 = std.bytes.find_byte(data, at, start, NEWLINE_BYTE)
@@ -235,7 +247,11 @@ priv fn search_text(m: Matcher, mut dfa: Dfa, data: [u8], path: str, explicit: b
 }
 
 priv fn any_line(m: Matcher, mut dfa: Dfa, data: [u8]) -> bool {
-    if m.invert { count_lines(m, mut dfa, data) > 0 } else { next_match(m, mut dfa, data, 0) is .Some(_) }
+    if m.invert { return count_lines(m, mut dfa, data) > 0 }
+    // One match is enough here, so do not look for them all.
+    if m.re.needle.is_empty() { return !data.is_empty() && Dfa.scan(mut dfa, m.re, data, 0, data.len()) is .Some(_) }
+    let f = Finder.new(m, mut dfa, data)
+    f.step(m, mut dfa, data) is .Some(_)
 }
 
 priv fn row_prefix(path: str) -> Vec<u8> {
@@ -303,6 +319,11 @@ priv fn search_big(m: Matcher, data: [u8], path: str) -> bool needs { std.sys.St
 }
 
 // ---- walking directories ---------------------------------------------
+
+priv fn reader_count() -> u64 needs { std.tasks.Tasks } {
+    let width: u64 = std.tasks.Tasks.width()
+    if std.os.macos() { std.num.min(width, MAC_READERS) } else { width }
+}
 
 /// A directory waiting to be listed.
 struct Dir {
@@ -394,7 +415,7 @@ priv fn collect(root: str, mut errors: Vec<str>) -> Vec<str> needs { std.sys.Fs,
     let files: Vec<str> = []
     let level: Vec<Dir> = [Dir { path: root.clone(), outer, in_repo, top: true }]
     while !level.is_empty() {
-        let listed: Vec<Listing> = std.tasks.par_map_dynamic(level.view_of(), 4, |d: Dir| -> Listing { list(d, sets) })
+        let listed: Vec<Listing> = std.tasks.for_n_bounded(level.len(), reader_count(), |i: u64| -> Listing { list(level[i], sets) })
         let next: Vec<Dir> = []
         let i: u64 = 0
         for l in move listed {
@@ -412,6 +433,7 @@ priv fn collect(root: str, mut errors: Vec<str>) -> Vec<str> needs { std.sys.Fs,
 }
 
 struct BatchResult {
+    batch: u64,
     out: std.bytes.Bytes,
     found: bool,
     errors: Vec<str>,
@@ -419,24 +441,46 @@ struct BatchResult {
 
 /// Search files in parallel; output keeps the order of `files`.
 priv fn search_files(m: Matcher, files: [str], mut errors: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let batches: Vec<(u64, u64)> = []
-    let at: u64 = 0
-    while at < files.len() {
-        batches.push((at, std.num.min(at + BATCH, files.len())))
-        at += BATCH
-    }
-    let results: Vec<BatchResult> = std.tasks.par_map_dynamic(batches.view_of(), 1, |b: (u64, u64)| -> BatchResult {
-        let r = BatchResult { out: std.bytes.Bytes.new(), found: false, errors: [] }
+    let batches: u64 = (files.len() + BATCH - 1) / BATCH
+    let readers: u64 = reader_count()
+    // Looking for fixed text is so cheap that the readers can do it all.
+    // Otherwise the remaining threads search while the readers read.
+    let workers: u64 = if m.re.needle.is_empty() { std.tasks.Tasks.width() } else { readers }
+    let reading = std.sync.Semaphore.new(readers)
+    let next = std.sync.Atomic.new(0u64)
+    let done: Vec<Vec<BatchResult>> = std.tasks.for_n_bounded(workers, workers, |_: u64| -> Vec<BatchResult> {
+        let results: Vec<BatchResult> = []
         let dfa = Dfa.new(m.re)
         let data = std.bytes.Bytes.new()
-        for path in files[b.0..b.1] {
+        // Where each file of the batch starts in `data`, then the end.
+        let starts: Vec<u64> = []
+        while true {
+            let batch: u64 = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if batch >= batches { break }
+            let r = BatchResult { batch, out: std.bytes.Bytes.new(), found: false, errors: [] }
+            let part: [str] = files[batch * BATCH..std.num.min((batch + 1) * BATCH, files.len())]
             data.clear()
-            let ok: bool = try { std.sys.Fs.read_into(path, mut data)?; true } catch { std.sys.IoError { .. } => false }
-            if !ok { r.errors.push(path.clone()); continue }
-            if search_data(m, mut dfa, data.view_of(), path, false, mut r.out) { r.found = true }
+            starts.clear()
+            reading.acquire(1)
+            for path in part {
+                let start: u64 = data.len()
+                starts.push(start)
+                let ok: bool = try { std.sys.Fs.read_into(path, mut data)?; true } catch { std.sys.IoError { .. } => false }
+                if !ok { data.truncate(start); r.errors.push(path.clone()) }
+            }
+            reading.release(1)
+            starts.push(data.len())
+            for i in 0..part.len() {
+                if search_data(m, mut dfa, data.view_range(starts[i], starts[i + 1]), part[i], false, mut r.out) { r.found = true }
+            }
+            results.push(r)
         }
-        r
+        results
     })
+    // Put the batches back in order.
+    let results: Vec<BatchResult> = []
+    for w in move done { for r in move w { results.push(move r) } }
+    results.sort_by { (a: BatchResult, b: BatchResult) -> std.Ordering => a.batch.cmp(b.batch) }
     let found: bool = false
     let pending = std.bytes.Bytes.new()
     for r in results {
