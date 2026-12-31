@@ -336,28 +336,136 @@ priv fn push_colored(mut out: std.bytes.Bytes, p: Print, bytes: [u8], start: u64
 
 // ---- JSON ------------------------------------------------------------
 
-/// `{"text":..}`, or `{"bytes":..}` in Base64 for what is not UTF-8.
-priv fn push_data(mut out: std.bytes.Bytes, bytes: [u8]) {
-    let ok: bool = try { std.bytes.validate_utf8(bytes)?; true } catch { std.Malformed { .. } => false }
-    if !ok {
-        out.push_str("{\"bytes\":\"")
-        out.push_str(std.enc.base64_str(bytes, .Standard))
-        out.push_str("\"}")
-        return
+/// The pieces of a message and how long they are. Each is written as 32
+/// bytes in one step, and the next one goes over the spaces.
+const TEXT: ([u8; 32], u64) = (b"{\"text\":\"                       ", 9)
+const CLOSE: ([u8; 32], u64) = (b"\"}                              ", 2)
+const LINE: ([u8; 32], u64) = (b",\"line_number\":                 ", 15)
+const NULL: ([u8; 32], u64) = (b"null                            ", 4)
+const OFFSET: ([u8; 32], u64) = (b",\"absolute_offset\":             ", 19)
+const SUBMATCHES: ([u8; 32], u64) = (b",\"submatches\":[                 ", 15)
+const MATCH: ([u8; 32], u64) = (b"{\"match\":                       ", 9)
+const REPLACEMENT: ([u8; 32], u64) = (b",\"replacement\":                 ", 15)
+const START: ([u8; 32], u64) = (b",\"start\":                       ", 9)
+const STOP: ([u8; 32], u64) = (b",\"end\":                         ", 7)
+const CLOSE_MATCH: ([u8; 32], u64) = (b"}                               ", 1)
+const COMMA: ([u8; 32], u64) = (b",                               ", 1)
+const LAST: ([u8; 32], u64) = (b"]}}\n                            ", 4)
+
+/// Room for the pieces of a message, and a step too much. Each match takes
+/// some more, besides its text.
+const SPARE: u64 = 192
+const MATCH_SPARE: u64 = 128
+
+// What follows writes to `out` at `at`, where there must be room, and
+// returns or sets where to go on. Everything from there on means nothing.
+
+@inline(always)
+@overflow(wrap)
+priv fn lay(mut out: [u8], at: u64, piece: ([u8; 32], u64)) -> u64 {
+    std.simd.u8x32.store_slice(std.simd.u8x32.from_array(piece.0), mut out, at)
+    at + piece.1
+}
+
+/// Write 32 bytes of `data`, or what is left of it.
+@inline(always)
+@overflow(wrap)
+priv fn lay_step(mut out: [u8], at: u64, data: [u8], from: u64) -> simd<u8, 32> {
+    let v: simd<u8, 32> = if from + 32 <= data.len() { std.simd.u8x32.load_slice(data, from) } else { std.simd.u8x32.load_tail(data, from, 'a') }
+    std.simd.u8x32.store_slice(v, mut out, at)
+    v
+}
+
+/// `data[from..to]` as it is.
+@inline(always)
+@overflow(wrap)
+priv fn lay_bytes(mut out: [u8], at: u64, data: [u8], from: u64, to: u64) -> u64 {
+    let done: u64 = 0
+    while from + done < to { let _ = lay_step(mut out, at + done, data, from + done); done += 32 }
+    at + (to - from)
+}
+
+/// The bytes of `v` that JSON escapes.
+@inline(always)
+priv fn special(v: simd<u8, 32>) -> u32 {
+    ((v < std.simd.u8x32.splat(32u8)) | (v == std.simd.u8x32.splat('"')) | (v == std.simd.u8x32.splat('\\'))).bitmask()
+}
+
+/// How long `data[from..to]` can get, escaped or in Base64. An escape takes
+/// 6 bytes at most, and only in a long text is it worth it to count them.
+@inline
+@overflow(wrap)
+priv fn most_room(data: [u8], from: u64, to: u64) -> u64 {
+    let n: u64 = to - from
+    if n < 4096 { return n * 6 + 8 }
+    let escapes: u64 = 0
+    let at: u64 = from
+    while at < to { escapes += special(std.simd.u8x32.load_tail(data, at, 'a')).popcount().to_u64(); at += 32 }
+    n + n / 3 + escapes * 5 + 8
+}
+
+/// Make sure that there are `n` bytes from `at` on.
+@inline(always)
+@overflow(wrap)
+priv fn make_room(mut out: std.bytes.Bytes, at: u64, n: u64) {
+    if at + n > out.len() { out.resize(std.num.max(at + n, out.len() * 2), 0) }
+}
+
+/// `data[from..to]` as `{"text":..}`, or as `{"bytes":..}` in Base64 for what
+/// is not UTF-8. The text up to the offset it returns is written unchanged.
+@inline
+@overflow(wrap)
+priv fn lay_data(mut out: [u8], mut at: u64, data: [u8], from: u64, to: u64) -> u64 {
+    let start: u64 = at
+    let end: u64 = lay(mut out, at, TEXT)
+    let next: u64 = from
+    let same: u64 = to
+    let seen: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    while next < to {
+        // Copy a step and look for what must be escaped in it.
+        let v: simd<u8, 32> = lay_step(mut out, end, data, next)
+        seen = seen | v
+        let most: u64 = std.num.min(to - next, 32)
+        let good: u64 = std.num.min(special(v).trailing_zeros().to_u64(), most)
+        next += good
+        end += good
+        if good == most { continue }
+        if same == to { same = next }
+        end = lay_escaped(mut out, end, data[next])
+        next += 1
     }
-    out.push_str("{\"text\":\"")
-    let from: u64 = 0
-    for i in 0..bytes.len() {
-        let b: u8 = bytes[i]
-        if b >= 32 && b != '"' && b != '\\' { continue }
-        out.push_bytes(bytes[from..i])
-        from = i + 1
-        if b == '"' { out.push_str("\\\"") } else if b == '\\' { out.push_str("\\\\") } else if b == 10 { out.push_str("\\n") }
-        else if b == 13 { out.push_str("\\r") } else if b == 9 { out.push_str("\\t") } else if b == 8 { out.push_str("\\b") } else if b == 12 { out.push_str("\\f") }
-        else { out.push_str("\\u00"); out.push_str(std.text.ascii_lower_str(std.text.fmt_hex_u64_upper(b.to_u64(), 2))) }
+    if (seen >= std.simd.u8x32.splat(128u8)).any() {
+        same = from
+        let ok: bool = try { std.bytes.validate_utf8(data[from..to])?; true } catch { std.Malformed { .. } => false }
+        if !ok {
+            let coded: str = "{\"bytes\":\"${std.enc.base64_str(data[from..to], .Standard)}"
+            end = lay_bytes(mut out, start, std.bytes.of_str(coded), 0, coded.len())
+        }
     }
-    out.push_bytes(bytes[from..])
-    out.push_str("\"}")
+    at = lay(mut out, end, CLOSE)
+    same
+}
+
+/// How JSON escapes `b`.
+@overflow(wrap)
+priv fn lay_escaped(mut out: [u8], at: u64, b: u8) -> u64 {
+    out[at] = '\\'
+    let short: u8 = if b == 10 { 'n' } else if b == '"' || b == '\\' { b } else if b == 13 { 'r' } else if b == 9 { 't' } else if b == 8 { 'b' } else if b == 12 { 'f' } else { 0u8 }
+    if short != 0 { out[at + 1] = short; return at + 2 }
+    out[at + 1] = 'u'
+    out[at + 2] = '0'
+    out[at + 3] = '0'
+    out[at + 4] = '0' + b / 16
+    out[at + 5] = if b % 16 < 10 { '0' + b % 16 } else { 'a' + b % 16 - 10 }
+    at + 6
+}
+
+priv fn push_data(mut out: std.bytes.Bytes, data: [u8]) {
+    let room = std.bytes.Bytes.zeroed(most_room(data, 0, data.len()) + SPARE)
+    let at: u64 = 0
+    let into: [u8] = room.slice_mut(0, room.len())
+    let _ = lay_data(mut into, mut at, data, 0, data.len())
+    out.push_bytes(room.view_range(0, at))
 }
 
 priv fn push_json_path(mut out: std.bytes.Bytes, p: Print, path: str) {
@@ -370,33 +478,64 @@ pub fn push_begin(mut out: std.bytes.Bytes, p: Print, path: str) {
     out.push_str("}}\n")
 }
 
-/// A `match` or `context` message. `replaced` holds the replacement of each
-/// match when there is one.
-pub fn push_json_block(mut out: std.bytes.Bytes, p: Print, path: str, bytes: [u8], spans: [Span], replaced: [Vec<u8>], matched: bool, line: u64, offset: u64) {
-    out.push_str(if matched { "{\"type\":\"match\",\"data\":{\"path\":" } else { "{\"type\":\"context\",\"data\":{\"path\":" })
-    push_json_path(mut out, p, path)
-    out.push_str(",\"lines\":")
-    push_data(mut out, bytes)
-    out.push_str(",\"line_number\":")
-    if p.line_number { out.push_u64(line) } else { out.push_str("null") }
-    out.push_str(",\"absolute_offset\":")
-    out.push_u64(offset)
-    out.push_str(",\"submatches\":[")
-    for i in 0..spans.len() {
-        if i > 0 { out.push_byte(',') }
-        out.push_str("{\"match\":")
-        push_data(mut out, bytes[spans[i].start..spans[i].end])
-        if i < replaced.len() {
-            out.push_str(",\"replacement\":")
-            push_data(mut out, replaced[i])
-        }
-        out.push_str(",\"start\":")
-        out.push_u64(spans[i].start)
-        out.push_str(",\"end\":")
-        out.push_u64(spans[i].end)
-        out.push_byte('}')
+/// How the messages about lines of one file begin, up to the text, with
+/// spaces behind to make it whole steps.
+pub struct Heads { matched: Vec<u8>, context: Vec<u8>, matched_size: u64, context_size: u64 }
+
+pub fn Heads.new(p: Print, path: str) -> Heads {
+    let out: Vec<(Vec<u8>, u64)> = []
+    for kind in ["match", "context"] {
+        let head = std.bytes.Bytes.new()
+        head.push_str("{\"type\":\"$kind\",\"data\":{\"path\":")
+        push_json_path(mut head, p, path)
+        head.push_str(",\"lines\":")
+        let size: u64 = head.len()
+        head.resize(size + 32, ' ')
+        out.push((head.into_vec(), size))
     }
-    out.push_str("]}}\n")
+    let (context, context_size) = out.pop() ?? ([], 0u64)
+    let (matched, matched_size) = out.pop() ?? ([], 0u64)
+    Heads { matched, context, matched_size, context_size }
+}
+
+/// Write a `match` or `context` message about `data[from..to]`, which is at
+/// `offset` in the file, to `room`, and set `at` to its end. `room` grows as
+/// needed. `replaced` holds the replacement of each match when there is one.
+@inline
+@overflow(wrap)
+pub fn lay_json_block(mut room: std.bytes.Bytes, mut at: u64, p: Print, heads: Heads, data: [u8], from: u64, to: u64, spans: [Span], replaced: [Vec<u8>], matched: bool, line: u64, offset: u64) {
+    let most: u64 = heads.context_size + most_room(data, from, to) + SPARE
+    for s in spans { most += most_room(data, from + s.start, from + s.end) + MATCH_SPARE }
+    for r in replaced { most += most_room(r, 0, r.len()) }
+    make_room(mut room, at, most)
+    let out: [u8] = room.slice_mut(at, at + most)
+    let k: u64 = if matched { lay_bytes(mut out, 0, heads.matched, 0, heads.matched_size) } else { lay_bytes(mut out, 0, heads.context, 0, heads.context_size) }
+    let same: u64 = lay_data(mut out, mut k, data, from, to)
+    k = lay(mut out, k, LINE)
+    k = if p.line_number { std.text.write_decimal(mut out, k, line) } else { lay(mut out, k, NULL) }
+    k = lay(mut out, k, OFFSET)
+    k = std.text.write_decimal(mut out, k, offset)
+    k = lay(mut out, k, SUBMATCHES)
+    for i in 0..spans.len() {
+        let s: Span = spans[i]
+        if i > 0 { k = lay(mut out, k, COMMA) }
+        k = lay(mut out, k, MATCH)
+        if from + s.end <= same {
+            k = lay(mut out, k, TEXT)
+            k = lay_bytes(mut out, k, data, from + s.start, from + s.end)
+            k = lay(mut out, k, CLOSE)
+        } else { let _ = lay_data(mut out, mut k, data, from + s.start, from + s.end) }
+        if i < replaced.len() {
+            k = lay(mut out, k, REPLACEMENT)
+            let _ = lay_data(mut out, mut k, replaced[i], 0, replaced[i].len())
+        }
+        k = lay(mut out, k, START)
+        k = std.text.write_decimal(mut out, k, s.start)
+        k = lay(mut out, k, STOP)
+        k = std.text.write_decimal(mut out, k, s.end)
+        k = lay(mut out, k, CLOSE_MATCH)
+    }
+    at += lay(mut out, k, LAST)
 }
 
 /// Totals, for `--stats` and JSON.
@@ -470,4 +609,27 @@ test "JSON strings" {
     push_data(mut out, b"a\"\\\n\x01")
     push_data(mut out, b"\xFF")
     assert out.to_str()? == "{\"text\":\"a\\\"\\\\\\n\\u0001\"}{\"bytes\":\"/w==\"}"
+}
+
+test "JSON strings of every length" {
+    // Each byte in turn is moved along, past the ends of whole steps.
+    let all: Vec<Vec<u8>> = [b"\"", b"\n", b"\x1F", b"\xC3\xA9", b"\xFF"]
+    for bad in all {
+        for n in 0..70 {
+            let text: Vec<u8> = Vec.filled<u8>(n, 'x')
+            text.push_bytes(bad)
+            text.push_bytes(b"yz")
+            let out = std.bytes.Bytes.new()
+            push_data(mut out, text)
+            let raw: [u8] = text
+            let body: str = "x".repeat(n)
+            let want: str = if bad[0] == 0xFF { "{\"bytes\":\"${std.enc.base64_str(raw, .Standard)}\"}" } else {
+                "{\"text\":\"$body${if bad[0] == '"' { "\\\"" } else if bad[0] == 10 { "\\n" } else if bad[0] == 31 { "\\u001f" } else { "\u{E9}" }}yz\"}"
+            }
+            assert out.to_str()? == want
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    push_data(mut out, Vec.filled<u8>(5000, 1))
+    assert out.to_str()? == "{\"text\":\"${"\\u0001".repeat(5000)}\"}"
 }

@@ -96,8 +96,8 @@ Last run on 2026-12-31 against ripgrep 15.2.0, on macOS:
 |---|---|
 | Options and combinations of them (`bench/options.py`) | 2,856 of 2,856 |
 | Every encoding (`bench/options.py`) | 580 of 580 |
-| Large files searched in parallel (`bench/options.py`) | 193 of 193 |
-| Random patterns with random options (`bench/options.py`, three runs) | 3,183 of 3,200 |
+| Large files searched in parallel (`bench/options.py`) | 210 of 210 |
+| Random patterns with random options (`bench/options.py`, three runs) | 2,092 of 2,100 |
 | Older targeted cases and random patterns (`bench/parity.py`) | 73 of 73, 1,000 of 1,000 |
 
 `options.py` compares the output byte for byte, and leaves out four kinds of cases that differ on
@@ -107,49 +107,49 @@ and with `-U` it forgets what was before a match.
 
 ## Speed
 
-Median of 7 runs in milliseconds, on an Apple M5 Pro with files already in memory and output thrown
+Median of 15 runs in milliseconds, on an Apple M5 Pro with files already in memory and output thrown
 away. "Log" is one generated 53.7 MB file. "Tree" is the Blood repository, about 8,000 files. The
 fastest time in each row is bold.
 
 | Search | veingrep | ripgrep 15.2.0 | bgrep 0.1.9 |
 |---|---|---|---|
-| log, plain text `fn ` | **5.3** | 9.3 | 7.5 |
-| log, plain text `worker` (every line) | **9.9** | 52.1 | 13.1 |
-| log, `fn worker_[0-9]+` | **5.8** | 9.4 | 9.9 |
-| log, `[a-z]{10,100}` (no matches) | **5.9** | 71.2 | 11.5 |
-| log, no matches | 5.2 | 8.6 | **5.0** |
-| log, `-c worker` | **6.6** | 19.5 | 6.8 |
-| log, `-v worker` | **6.9** | 18.6 | 7.2 |
-| log, `-o worker_[0-9]+` | **15.9** | 89.0 | 36.4 |
-| log, `-r X worker` | **23.6** | 79.3 | 27.8 |
-| log, `--json worker` | 129.8 | 326.7 | **111.7** |
-| log, `-m10 worker` | 2.9 | 3.0 | **2.7** |
-| log, `--stats -c worker` | **9.8** | 31.2 | 18.6 |
-| log, `-U ok[^\n]*\n` | **41.6** | 77.0 | 394.8 |
-| log, `-P worker_(?=1)` | **9.4** | 29.6 | 11.0 |
-| log, `-E utf-16le -c x` | **43.3** | 46.0 | 83.0 |
-| tree, plain text `fn ` | **56.7** | 76.5 | 80.1 |
-| tree, `-l fn` | **53.6** | 76.9 | 78.6 |
-| tree, `-c fn` | **56.1** | 77.1 | 78.9 |
-| tree, `fn [a-z_]+\(` | **58.2** | 77.2 | 80.2 |
-| tree, `[a-z]{10,100}` | **57.1** | 84.9 | 76.8 |
-| tree, `--files` | **9.6** | 14.4 | 12.6 |
-| tree, no matches | **52.6** | 79.7 | 80.0 |
-| tree, `-i needs` | **58.0** | 78.2 | 80.1 |
-| tree, `TODO\|FIXME` | **56.7** | 78.4 | 79.7 |
-| tree, `-w let` | **65.9** | 78.3 | 79.8 |
-| tree, `-C2 TODO` | **52.6** | 78.2 | 79.1 |
-| tree, `-o [a-z]+_[a-z]+` | **82.6** | 107.5 | 270.0 |
-| tree, `-r X 'fn '` | **63.0** | 77.1 | 79.4 |
-| tree, `--json 'fn '` | **64.1** | 77.2 | 79.2 |
-| tree, `--color always 'let '` | **75.5** | 79.2 | 78.6 |
-| tree, `-tpy import` | **9.6** | 14.6 | 12.3 |
-| tree, `-uuu 'fn '` | **61.6** | 76.9 | 81.6 |
-| tree, `-U fn [^{]*\n` | **67.2** | 79.5 | 78.4 |
-| tree, `-P (?<=pub )fn` | **55.2** | 78.0 | 80.4 |
-| tree, `--sort path -l fn` | **55.0** | 153.9 | 83.5 |
-| tree, `--stats 'fn '` | **62.9** | 77.7 | 79.0 |
-| tree, `-q -v zzzz` | **3.0** | 5.7 | 3.3 |
+| log, plain text `fn ` | **5.4** | 9.1 | 7.2 |
+| log, plain text `worker` (every line) | **7.3** | 51.9 | 12.9 |
+| log, `fn worker_[0-9]+` | **6.6** | 10.0 | 10.4 |
+| log, `[a-z]{10,100}` (no matches) | **6.1** | 72.6 | 11.4 |
+| log, no matches | 5.5 | 8.9 | **5.4** |
+| log, `-c worker` | **5.7** | 19.6 | 7.0 |
+| log, `-v worker` | **5.7** | 19.0 | 7.4 |
+| log, `-o worker_[0-9]+` | **13.2** | 90.8 | 37.4 |
+| log, `-r X worker` | **18.1** | 81.0 | 28.9 |
+| log, `--json worker` | **9.9** | 331.8 | 113.8 |
+| log, `-m10 worker` | 2.7 | 3.2 | **2.6** |
+| log, `--stats -c worker` | **7.0** | 31.1 | 18.7 |
+| log, `-U ok[^\n]*\n` | **42.7** | 77.1 | 394.1 |
+| log, `-P worker_(?=1)` | **7.8** | 30.3 | 11.4 |
+| log, `-E utf-16le -c x` | **45.8** | 47.1 | 84.3 |
+| tree, plain text `fn ` | **57.6** | 77.5 | 79.3 |
+| tree, `-l fn` | **52.6** | 78.1 | 78.7 |
+| tree, `-c fn` | **55.4** | 77.8 | 78.8 |
+| tree, `fn [a-z_]+\(` | **56.2** | 78.0 | 79.7 |
+| tree, `[a-z]{10,100}` | **62.8** | 87.5 | 77.2 |
+| tree, `--files` | **10.7** | 14.0 | 12.5 |
+| tree, no matches | **54.5** | 78.8 | 79.1 |
+| tree, `-i needs` | **58.8** | 78.8 | 80.1 |
+| tree, `TODO\|FIXME` | **58.8** | 79.2 | 79.7 |
+| tree, `-w let` | **67.7** | 80.7 | 80.0 |
+| tree, `-C2 TODO` | **54.4** | 79.2 | 79.0 |
+| tree, `-o [a-z]+_[a-z]+` | **86.3** | 114.0 | 301.6 |
+| tree, `-r X 'fn '` | **66.4** | 80.0 | 80.1 |
+| tree, `--json 'fn '` | **66.0** | 78.9 | 79.5 |
+| tree, `--color always 'let '` | **77.9** | 81.7 | 79.1 |
+| tree, `-tpy import` | **9.6** | 14.4 | 12.5 |
+| tree, `-uuu 'fn '` | **62.8** | 79.4 | 82.4 |
+| tree, `-U fn [^{]*\n` | **67.5** | 81.6 | 79.7 |
+| tree, `-P (?<=pub )fn` | **59.9** | 79.0 | 81.3 |
+| tree, `--sort path -l fn` | **55.2** | 157.6 | 83.7 |
+| tree, `--stats 'fn '` | **62.4** | 77.9 | 78.7 |
+| tree, `-q -v zzzz` | **3.3** | 5.3 | 3.7 |
 
 - Treat gaps of a few percent as ties. `bgrep`'s output was not checked for the rows with options.
 - Most of a tree search goes on opening and reading files, not on matching. veingrep is ahead there
