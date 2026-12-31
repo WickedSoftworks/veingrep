@@ -15,10 +15,13 @@ change, and `bench/bench.py` before claiming a speedup.
 - File names that are not UTF-8 are untested.
 - No context lines (`-A -B -C`), `-m`, `-o`, `-g`, replacement or colour.
 
-## Speed ideas, unmeasured
+## Speed ideas
 
-- Tree searches look limited by opening files. Opening relative to a folder handle
-  (`std.os.DirFd.open_file_at`) would shorten each path lookup.
+- Tree searches are limited by opening and reading files. A bare C loop that only opens, reads and
+  closes the Blood repository's files takes about 41 ms at best on an M5 Pro, and listing them adds
+  about 9, so 54 ms for a search is close to the floor. In that C loop, opening relative to a folder
+  handle, mapping files and using separate processes were no faster.
+- `MAC_READERS` (5) was tuned on one M5 Pro. Try other values on other Macs.
 - Files of 8 MiB or more found by a folder walk are searched by one worker. Only files named
   directly are split up.
 - Patterns with no required text (`foo|bar`, `-i foo`) scan every byte. A SIMD search for several
