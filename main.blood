@@ -461,7 +461,9 @@ priv fn search_named(m: Matcher, path: str, size: u64) -> bool needs { std.sys.F
             .Some(map) => {
                 defer { let _ = try std.ReadMap.close(move map); () }
                 let data: [u8] = std.ReadMap.view_of(map)
-                if binary_offset(data) is .None { return search_big(m, data, path)? }
+                if decode_utf16(data) is .Some(text) {
+                    if binary_offset(text.view_of()) is .None { return search_big(m, text.view_of(), path)? }
+                } else if binary_offset(data) is .None { return search_big(m, skip_utf8_mark(data), path)? }
                 return search_whole(m, data, path)?
             },
             .None => {},
