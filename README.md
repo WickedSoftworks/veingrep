@@ -18,6 +18,9 @@ Folder searches skip hidden files, symlinks and binary files (a NUL in the first
 inside a Git repository, whatever `.gitignore` and `.git/info/exclude` ignore. Rules above the
 searched folder count too.
 
+Files that start with a UTF-16 byte-order mark are converted to UTF-8 before searching, and a UTF-8
+mark is skipped. Matching lines are always printed as UTF-8.
+
 ## Patterns
 
 Literals, `.`, `[...]`, `\d \w \s \D \W \S`, `\b \B`, `^ $`, `* + ? {n,m}`, `|`, `(...)`, `(?:...)`
