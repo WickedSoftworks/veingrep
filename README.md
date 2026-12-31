@@ -39,7 +39,7 @@ not be asked.
 
 They also ask whether `vg` should always use `--fancy` or `--icons` ([below](#nicer-output)). In bash,
 zsh and fish that is an alias too. On Windows it is a settings file next to `vg.exe`, which
-`VG_CONFIG_PATH` then names. Set `VG_ALIAS_VG` to `fancy`, `icons` or `no` to not be asked.
+`VG_CONFIG_PATH` then names; to uninstall, delete both of those too. Set `VG_ALIAS_VG` to `fancy`, `icons` or `no` to not be asked.
 
 ## Usage
 
