@@ -22,14 +22,15 @@ irm https://raw.githubusercontent.com/WickedSoftworks/veingrep/main/install.ps1 
 
 | System | Works on |
 |---|---|
-| macOS | Apple silicon, macOS 15 or newer |
-| Linux | x86-64 with AVX2, glibc 2.34 or newer (Ubuntu 22.04, Debian 12) |
-| Windows | x86-64 with AVX2 |
+| macOS | Apple silicon and Intel, macOS 15 or newer |
+| Linux | x86-64 with AVX2, and ARM64 |
+| Windows | x86-64 with AVX2, and ARM64 |
 
-There are no builds for Intel Macs, or for Linux and Windows on ARM. The scripts check the download
-against its checksum, need no administrator rights, and put `vg` in `~/.local/bin`
-(`%LOCALAPPDATA%\Programs\vg` on Windows, which is added to your `PATH`). Set `VG_VERSION` or
-`VG_INSTALL_DIR` to choose another version or folder. To uninstall, delete that file.
+On Linux without glibc 2.34 or newer, such as Alpine and Debian 11, `install.sh` picks a `-musl`
+build, which needs no libraries. The scripts check the download against its checksum, need no
+administrator rights, and put `vg` in `~/.local/bin` (`%LOCALAPPDATA%\Programs\vg` on Windows, which
+is added to your `PATH`). Set `VG_VERSION` or `VG_INSTALL_DIR` to choose another version or folder. To
+uninstall, delete that file.
 
 ## Usage
 
@@ -222,9 +223,11 @@ version in `package.blood`, which `VERSION` in `main.blood` must match.
 git tag v0.1.0-rc.1 && git push origin v0.1.0-rc.1
 ```
 
-- Each one has a macOS, a Linux and a Windows build, plus `SHA256SUMS.txt`. Nothing is published
-  unless the tests, `bench/parity.py` and the install script pass on all three, and `bench/options.py`
-  on macOS and Linux. Pull requests run the same checks without publishing.
+- Each one has eight builds, plus `SHA256SUMS.txt`: ARM64 and x86-64 for macOS, Windows, Linux and
+  Linux with musl. Nothing is published unless `bench/parity.py` and the install script pass for each
+  one on its own kind of machine, and `bench/options.py` on macOS and Linux. The unit tests run on the
+  machines that build, which leaves out Intel Macs and Windows on ARM. Pull requests run the same
+  checks without publishing.
 - After a full release, raise the version before the next push to `main`.
 - Changes to only documents, `bench/` or `patches/` do not publish anything. The "Run workflow"
   button on GitHub's Actions page makes a prerelease at any time.

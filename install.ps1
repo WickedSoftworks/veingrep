@@ -1,4 +1,4 @@
-# Install vg on Windows (x86-64), in PowerShell:
+# Install vg on Windows, in PowerShell:
 #   irm https://raw.githubusercontent.com/WickedSoftworks/veingrep/main/install.ps1 | iex
 # Optional settings, as environment variables:
 #   VG_VERSION      version to install, such as 0.1.0 (default: the newest full
@@ -14,6 +14,15 @@ function Install-Vg {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $repo = 'WickedSoftworks/veingrep'
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'There is no build of vg for 32-bit Windows.' }
+    # The process's own variable says AMD64 in an x86-64 PowerShell on ARM.
+    $machine = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+    if ($machine.PROCESSOR_ARCHITECTURE -eq 'ARM64') {
+        $platform = 'windows-arm64'
+        $needs = 'the Microsoft Visual C++ Redistributable (https://aka.ms/vs/17/release/vc_redist.arm64.exe)'
+    } else {
+        $platform = 'windows-x86_64'
+        $needs = 'a processor with AVX2 and the Microsoft Visual C++ Redistributable (https://aka.ms/vs/17/release/vc_redist.x64.exe)'
+    }
 
     $version = "$env:VG_VERSION" -replace '^v', ''
     if (-not $version) {
@@ -25,12 +34,12 @@ function Install-Vg {
     }
     if ($version -notmatch '^[0-9A-Za-z.-]+$') { throw 'Cannot tell which version to install; set VG_VERSION.' }
 
-    $name = "vg-$version-windows-x86_64"
+    $name = "vg-$version-$platform"
     $url = if ($env:VG_BASE_URL) { $env:VG_BASE_URL } else { "https://github.com/$repo/releases/download/v$version" }
     $work = Join-Path ([IO.Path]::GetTempPath()) "vg-$([guid]::NewGuid())"
     New-Item -ItemType Directory -Path $work | Out-Null
     try {
-        Write-Host "Downloading vg $version for windows-x86_64"
+        Write-Host "Downloading vg $version for $platform"
         Invoke-WebRequest -UseBasicParsing "$url/$name.zip" -OutFile "$work\$name.zip"
         Invoke-WebRequest -UseBasicParsing "$url/SHA256SUMS.txt" -OutFile "$work\sums"
         $want = ''
@@ -45,7 +54,7 @@ function Install-Vg {
         $global:LASTEXITCODE = 1
         & "$work\$name\vg.exe" --version | Out-Null
         if ($LASTEXITCODE -ne 0) {
-            throw 'vg does not run on this system; nothing was installed. It needs a processor with AVX2 and the Microsoft Visual C++ Redistributable (https://aka.ms/vs/17/release/vc_redist.x64.exe).'
+            throw "vg does not run on this system; nothing was installed. It needs $needs."
         }
         $dir = if ($env:VG_INSTALL_DIR) { $env:VG_INSTALL_DIR } else { "$env:LOCALAPPDATA\Programs\vg" }
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
