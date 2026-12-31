@@ -112,6 +112,11 @@ priv fn decode_utf16(data: [u8]) -> Option<std.bytes.Bytes> {
     .Some(out)
 }
 
+/// `data` without a leading UTF-8 byte-order mark.
+priv fn skip_utf8_mark(data: [u8]) -> [u8] {
+    if data.starts_with(b"\xEF\xBB\xBF") { data[3..] } else { data }
+}
+
 /// Offset of the first NUL in the first 64 KiB, or `None` for text.
 pub fn binary_offset(data: [u8]) -> Option<u64> {
     let probe: u64 = std.num.min(data.len(), 65536)
