@@ -5,6 +5,8 @@
 #   VG_VERSION      version to install, such as 0.1.0 (default: the newest full
 #                   release, or the newest prerelease if there is none)
 #   VG_INSTALL_DIR  folder to put vg in (default: ~/.local/bin)
+#   VG_ALIAS_GREP   yes or no: whether `grep` should run vg in new terminals
+#                   (default: ask, or no if there is nobody to ask)
 #   VG_BASE_URL     where to download from; only for testing this script
 set -eu
 
@@ -14,6 +16,54 @@ die() { echo "install.sh: $*" >&2; exit 1; }
 
 sha256() {
     if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d ' ' -f 1
+}
+
+# Offer `grep` as another name for the vg at $1, in the shell's startup file.
+offer_alias() {
+    [ "${VG_ALIAS_GREP:-}" != no ] || return 0
+    # The alias turns itself off if vg is deleted.
+    line="if [ -x \"$1\" ]; then alias grep='\"$1\"'; fi # from vg's install.sh"
+    case ${SHELL:-} in
+        */bash)
+            file=$HOME/.bashrc
+            if [ "$(uname -s)" = Darwin ]; then
+                # New terminals read only the first of these that exists.
+                for file in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile" "$HOME/.bash_profile"; do
+                    if [ -e "$file" ]; then break; fi
+                done
+            fi ;;
+        */zsh) file=${ZDOTDIR:-$HOME}/.zshrc ;;
+        */fish)
+            file=${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/vg.fish
+            line="if status is-interactive; and test -x \"$1\"; alias grep '\"$1\"'; end # from vg's install.sh" ;;
+        *) file= ;;
+    esac
+    # These would need quoting in that line.
+    case $1 in *[\"\'\$\`\\]*) file= ;; esac
+    if [ -z "$file" ]; then
+        if [ "${VG_ALIAS_GREP:-}" = yes ]; then echo "Cannot set up 'grep' for this shell. Make it an alias of $1"; fi
+        return 0
+    fi
+    if grep -qxF "$line" "$file" 2> /dev/null; then return 0; fi
+    if [ "${VG_ALIAS_GREP:-}" != yes ]; then
+        # Standard input is this script, so ask on the terminal, if there is one.
+        (: < /dev/tty) 2> /dev/null || return 0
+        cat > /dev/tty << 'EOF'
+
+vg can also run when you type 'grep'. It takes ripgrep's options, not grep's:
+it searches folders without -r, and -r means replace. Scripts still get the
+real grep, and so do you with 'command grep'.
+EOF
+        printf "Run vg when you type 'grep'? [y/N] " > /dev/tty
+        read -r answer < /dev/tty || return 0
+        case $answer in [Yy]*) ;; *) return 0 ;; esac
+    fi
+    if mkdir -p "$(dirname "$file")" && { [ -z "$(tail -c 1 "$file" 2> /dev/null)" ] || echo >> "$file"; } && printf '%s\n' "$line" >> "$file"; then
+        echo "In new terminals, 'grep' runs vg. To undo that, delete the last line of $file"
+    else
+        echo "Cannot write to $file. The line to add is:"
+        echo "  $line"
+    fi
 }
 
 # Everything is in a function, so a download that is cut off runs nothing.
@@ -76,6 +126,7 @@ main() {
         *) echo "To run it as 'vg', add this line to your shell's startup file:"
            echo "  export PATH=\"$dir:\$PATH\"" ;;
     esac
+    offer_alias "$(cd "$dir" && pwd)/vg"
 }
 
 main

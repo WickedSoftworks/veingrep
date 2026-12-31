@@ -4,7 +4,42 @@
 #   VG_VERSION      version to install, such as 0.1.0 (default: the newest full
 #                   release, or the newest prerelease if there is none)
 #   VG_INSTALL_DIR  folder to put vg.exe in (default: %LOCALAPPDATA%\Programs\vg)
+#   VG_ALIAS_GREP   yes or no: whether `grep` should run vg in this PowerShell
+#                   (default: ask, or no if there is nobody to ask)
 #   VG_BASE_URL     where to download from; only for testing this script
+
+# Offers `grep` as another name for vg, in this PowerShell's profile.
+function Add-VgAlias($File = $PROFILE.CurrentUserAllHosts) {
+    # The alias turns itself off if vg is deleted.
+    $line = "if (Get-Command vg.exe -ErrorAction Ignore) { Set-Alias grep vg.exe } # from vg's install.ps1"
+    $answer = "$env:VG_ALIAS_GREP"
+    $text = Get-Content -LiteralPath $File -Raw -ErrorAction SilentlyContinue
+    if ($answer -eq 'no' -or "$text".Contains($line)) { return }
+    if ($answer -ne 'yes') {
+        if ([Console]::IsInputRedirected) { return }
+        Write-Host "`nvg can also run when you type 'grep'. It takes ripgrep's options, not grep's:"
+        Write-Host 'it searches folders without -r, and -r means replace. Scripts that you run from'
+        Write-Host "PowerShell see this too, so type 'grep.exe' for another grep."
+        # Fails if nobody can answer, as with -NonInteractive.
+        try { $answer = Read-Host "Run vg when you type 'grep'? [y/N]" } catch { return }
+        if ($answer -notmatch '^\s*y') { return }
+    }
+    # Where scripts are not allowed, a profile only shows an error in each new window.
+    $policy = Get-ExecutionPolicy -List | Where-Object { $_.Scope -ne 'Process' -and $_.ExecutionPolicy -ne 'Undefined' } | Select-Object -First 1
+    if ("$($policy.ExecutionPolicy)" -notin 'RemoteSigned', 'Unrestricted', 'Bypass') {
+        Write-Host "'grep' was not set up, because this PowerShell is not allowed to read a profile. To allow"
+        Write-Host 'that, and scripts made on this computer, run this line and then the installer again:'
+        Write-Host '  Set-ExecutionPolicy RemoteSigned -Scope CurrentUser'
+        return
+    }
+    try {
+        New-Item -ItemType Directory -Force -Path (Split-Path $File) | Out-Null
+        $start = if ($text -and -not $text.EndsWith("`n")) { "`r`n" } else { '' }
+        Add-Content -LiteralPath $File "$start$line"
+        Set-Alias grep vg.exe -Scope Global
+        Write-Host "'grep' runs vg in PowerShell $($PSVersionTable.PSVersion.Major). To undo that, delete the last line of $File"
+    } catch { Write-Host "Cannot write to $File. The line to add is:`n  $line" }
+}
 
 # In a function, so its settings do not leak into the PowerShell window.
 function Install-Vg {
@@ -75,6 +110,7 @@ function Install-Vg {
         Write-Host 'Added that folder to your PATH. New terminal windows will find vg.'
     }
     if (($env:PATH -split ';') -notcontains $dir) { $env:PATH = "$dir;$env:PATH" }
+    Add-VgAlias
 }
 
 Install-Vg
