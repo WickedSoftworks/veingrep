@@ -114,7 +114,7 @@ jobs:
           [ "$(openssl dgst -sha256 -r "$t/$RG.$EXT" | cut -d ' ' -f 1)" = "$RG_SHA256" ]
           cp "dist/vg-$VERSION-$PLATFORM.$EXT" "$t/"
           for name in "$RG" "vg-$VERSION-$PLATFORM"; do
-            if [ "$EXT" = zip ]; then unzip -q "$t/$name.zip" -d "$t"; else tar -xzf "$t/$name.tar.gz" -C "$t"; fi
+            if [ "$EXT" = zip ]; then (cd "$t" && 7z x -bso0 "$name.zip"); else tar -xzf "$t/$name.tar.gz" -C "$t"; fi
           done
           exe=
           if [ "$EXT" = zip ]; then exe=.exe; fi
