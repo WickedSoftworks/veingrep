@@ -20,9 +20,11 @@ change, and `bench/bench.py` before claiming a speedup.
 - Tree searches are limited by opening and reading files. A bare C loop that only opens, reads and
   closes the Blood repository's files takes about 41 ms at best on an M5 Pro, and listing them adds
   about 9, so 54 ms for a search is close to the floor. In that C loop, opening relative to a folder
-  handle, mapping files and using separate processes were no faster.
+  handle, mapping files and using separate processes were no faster. Nearly all of that is macOS
+  checking permission to open each file: `access` costs about as much as `open`, `stat` a sixth.
 - `MAC_READERS` (5) was tuned on one M5 Pro. Try other values on other Macs.
 - Files of 8 MiB or more found by a folder walk are searched by one worker. Only files named
   directly are split up.
-- Patterns with no required text (`foo|bar`, `-i foo`) scan every byte. A SIMD search for several
-  first bytes at once would help on large files.
+- `filter.blood` skips most of the data for patterns with no required text. Patterns it judges too
+  loose (`[a-z]{5}`, `a|e`, `\w+\s+\w+`) still step through every byte. Its two cutoffs were measured
+  on the Blood repository only.

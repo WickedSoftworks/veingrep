@@ -73,22 +73,24 @@ is the version on `main`, written by the Muse Glimmer model. The fastest time in
 
 | Search | Muse | veingrep | bgrep 0.1.9 | ripgrep 15.2.0 |
 |---|---|---|---|---|
-| log, plain text `fn ` | 6.5 | **5.0** | 6.6 | 10.5 |
-| log, plain text `worker` (every line) | 13.2 | **11.4** | 11.8 | 27.4 |
-| log, `fn worker_[0-9]+` | 7.3 | **5.8** | 9.0 | 8.7 |
-| log, `[a-z]{10,100}` (no matches) | 15.8 | **6.4** | 12.1 | 71.8 |
-| tree, plain text `fn ` | 83.7 | **58.3** | 79.9 | 77.2 |
-| tree, `-l fn` | 76.3 | **54.5** | 79.1 | 76.5 |
-| tree, `-c fn` | 79.2 | **56.4** | 79.1 | 75.7 |
-| tree, `fn [a-z_]+\(` | 85.3 | **59.6** | 79.6 | 76.6 |
-| tree, `[a-z]{10,100}` | 121.6 | **71.1** | 76.3 | 83.1 |
-| tree, `--files` | 21.9 | **9.8** | 13.0 | 14.6 |
+| log, plain text `fn ` | 6.5 | **4.8** | 6.2 | 7.9 |
+| log, plain text `worker` (every line) | 13.2 | **9.9** | 11.4 | 26.9 |
+| log, `fn worker_[0-9]+` | 7.3 | **5.7** | 8.7 | 8.4 |
+| log, `[a-z]{10,100}` (no matches) | 15.8 | **5.6** | 11.7 | 70.8 |
+| tree, plain text `fn ` | 83.7 | **56.6** | 80.3 | 76.5 |
+| tree, `-l fn` | 76.3 | **52.6** | 79.4 | 76.5 |
+| tree, `-c fn` | 79.2 | **54.4** | 79.6 | 76.3 |
+| tree, `fn [a-z_]+\(` | 85.3 | **57.4** | 80.5 | 76.3 |
+| tree, `[a-z]{10,100}` | 121.6 | **61.6** | 77.2 | 83.0 |
+| tree, `--files` | 21.9 | **8.5** | 12.6 | 14.2 |
 
-- Treat gaps of a few percent as ties, such as log `worker` against bgrep.
+- Treat gaps of a few percent as ties.
 - The "Muse" column is from an earlier run the same day.
 - Most of a tree search goes on opening and reading files, not on matching. veingrep is ahead there
   mainly because it reads with fewer threads (see below). That number was tuned on this one Mac.
   Other computers are untested.
+- Case-insensitive searches and alternatives such as `TODO|FIXME` are not in this table. They
+  usually take about as long as plain text.
 - Startup is about 2 ms.
 - Searching large UTF-16 files has not been timed.
 
@@ -99,8 +101,12 @@ caveats.
 
 - `regex.blood` turns a pattern into a table of states, built only as the input needs it (a lazy
   DFA). It never backtracks, so patterns like `(a+)+b` cannot make it hang. When every match must
-  contain some fixed text, it looks for that text first. Otherwise it scans four parts of the data
-  in step, which keeps the processor busy while it waits for table lookups.
+  contain some fixed text, it looks for that text first. Otherwise, and if the filter below does not
+  help either, it scans four parts of the data in step, which keeps the processor busy while it
+  waits for table lookups.
+- `filter.blood` handles patterns without fixed text, such as `-i error`, `TODO|FIXME` or
+  `[a-z]{10,100}`. It works out which bytes can stand at the start of a match and tests 64 places at
+  a time.
 - `ignore.blood` reads and applies `.gitignore` rules.
 - `main.blood` handles options, files and output. Folders are listed and searched in parallel. On
   macOS at most five threads open files at once, because more of them slow each other down inside
@@ -113,6 +119,14 @@ caveats.
 export PATH="$HOME/.blood/bin:$PATH"
 blood check && blood test
 blood build veingrep.main -o ./veingrep-bin --opt=3 --lto=full
+```
+
+This uses the ordinary Blood library. [patches/](patches/README.md) has two small changes to that
+library that make folder searches about 1% faster. To build with them, give the path to a clone of
+Blood that has the `v0.0.28` tag (it is only read):
+
+```
+patches/build.sh /path/to/blood ./veingrep-bin
 ```
 
 Compare with ripgrep, using the path to your own copy:
