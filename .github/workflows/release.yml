@@ -208,7 +208,10 @@ jobs:
                 docker run --rm -e VG_VERSION -e VG_BASE_URL -v "$site:$site:ro" -v "$PWD:/src:ro" -w /src "$image" \
                   sh -c "command -v curl > /dev/null || apk add -q curl; $try"
               done ;;
-            *) sh -c "$try" ;;
+            *)
+              sh -c "$try"
+              if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends zsh fish; fi
+              python3 .github/test_alias.py ;;
           esac
       - name: Try install.ps1
         if: runner.os == 'Windows'
@@ -227,6 +230,21 @@ jobs:
           foreach ($shell in 'powershell', 'pwsh') {
             & $shell -NoProfile -Command "Get-Content -Raw install.ps1 | Invoke-Expression; if ((vg --version) -ne 'vg $env:VERSION') { throw 'wrong version' }"
             if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed in $shell" }
+            # Twice, to see that the profile gets the alias once.
+            $env:VG_ALIAS_GREP = 'yes'
+            $env:VG_ALIAS_VG = 'icons'
+            foreach ($i in 1, 2) { & $shell -NoProfile -Command 'Get-Content -Raw install.ps1 | Invoke-Expression' }
+            $env:VG_ALIAS_GREP = $env:VG_ALIAS_VG = ''
+            # A new window gets its variables from the registry.
+            $old = $env:PATH
+            $env:VG_CONFIG_PATH = [Environment]::GetEnvironmentVariable('VG_CONFIG_PATH', 'User')
+            $env:PATH = "$([Environment]::GetEnvironmentVariable('Path', 'Machine'));$([Environment]::GetEnvironmentVariable('Path', 'User'))"
+            & $shell -Command "if ((grep --version) -ne 'vg $env:VERSION') { throw 'grep is not vg' }; if (@(Get-Content `$PROFILE.CurrentUserAllHosts).Count -ne 1) { throw 'the profile should have one line' }"
+            if ($LASTEXITCODE -ne 0) { throw "the alias failed in $shell" }
+            & $shell -Command "if (((Get-Content `$env:VG_CONFIG_PATH) -join '|') -ne '--icons') { throw 'wrong settings' }; if ((vg -l ripgrep README.md) -ne 'README.md') { throw 'icons in a pipe' }; if ((vg -l --color=always ripgrep README.md) -eq (vg --no-config -l --color=always ripgrep README.md)) { throw 'no icons' }"
+            if ($LASTEXITCODE -ne 0) { throw "--icons failed in $shell" }
+            $env:VG_CONFIG_PATH = ''
+            $env:PATH = $old
           }
           Stop-Process $server
           $path = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'

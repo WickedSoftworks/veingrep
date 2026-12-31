@@ -4,7 +4,81 @@
 #   VG_VERSION      version to install, such as 0.1.0 (default: the newest full
 #                   release, or the newest prerelease if there is none)
 #   VG_INSTALL_DIR  folder to put vg.exe in (default: %LOCALAPPDATA%\Programs\vg)
+#   VG_ALIAS_GREP   yes or no: whether `grep` should run vg in this PowerShell
+#                   (default: ask, or no if there is nobody to ask)
+#   VG_ALIAS_VG     fancy, icons or no: which of vg's options for nicer output it
+#                   should use from now on (default: the same)
 #   VG_BASE_URL     where to download from; only for testing this script
+
+# Offers --fancy or --icons for the vg in $Dir. They go in a settings file next
+# to it: an alias cannot have options, and a function changes some arguments.
+function Add-VgLook($Dir) {
+    $ErrorActionPreference = 'Continue'
+    $look = "$env:VG_ALIAS_VG"
+    $file = Join-Path (Convert-Path -LiteralPath $Dir) 'vg.conf'
+    $now = if ($env:VG_CONFIG_PATH) { $env:VG_CONFIG_PATH } else { [Environment]::GetEnvironmentVariable('VG_CONFIG_PATH', 'User') }
+    # If an earlier vg.conf was deleted, vg would complain about it in every search.
+    if ($now -eq $file -and -not (Test-Path -LiteralPath $file)) {
+        [Environment]::SetEnvironmentVariable('VG_CONFIG_PATH', [NullString]::Value, 'User')
+        $env:VG_CONFIG_PATH = $now = ''
+    }
+    if ($look -eq 'no') { return }
+    # Older versions do not have them, or do not leave them out for other programs.
+    if ("$('x' | & "$Dir\vg.exe" --no-config --icons x 2>$null)" -ne '1:x') { return }
+    if ($look -notin 'fancy', 'icons') {
+        if ($now -or [Console]::IsInputRedirected) { return }
+        Write-Host "`nvg can print nicer output. With 'fancy', names are colored by file type and"
+        Write-Host "matches are counted. 'icons' also puts an icon before each name. That needs a"
+        Write-Host "Nerd Font: if this is not a small page, choose another: $([char]0xF15B)"
+        # Fails if nobody can answer, as with -NonInteractive.
+        try { $answer = Read-Host 'Should vg use fancy, icons or neither? [f/i/N]' -ErrorAction Stop } catch { return }
+        $look = switch -Regex ($answer) { '^\s*f' { 'fancy' } '^\s*i' { 'icons' } }
+        if (-not $look) { return }
+    }
+    if ($now -and $now -ne $file) {
+        Write-Host "vg reads its settings from $now. To use --$look, add it there on a line of its own."
+        return
+    }
+    $lines = @(Get-Content -LiteralPath $file -ErrorAction Ignore | Where-Object { $_.Trim() -notin '--fancy', '--icons' }) + "--$look"
+    # Not with Set-Content, which can add a mark that vg would read as text.
+    try { [IO.File]::WriteAllLines($file, [string[]]$lines) } catch { Write-Host "Cannot write to $file."; return }
+    [Environment]::SetEnvironmentVariable('VG_CONFIG_PATH', $file, 'User')
+    $env:VG_CONFIG_PATH = $file
+    Write-Host "vg now uses --$look in every terminal. To undo that, delete that line from $file"
+}
+
+# Offers `grep` as another name for vg, in this PowerShell's profile.
+function Add-VgAlias($File = $PROFILE.CurrentUserAllHosts) {
+    # The alias turns itself off if vg is deleted.
+    $line = "if (Get-Command vg.exe -ErrorAction Ignore) { Set-Alias grep vg.exe } # from vg's install.ps1"
+    $answer = "$env:VG_ALIAS_GREP"
+    $text = Get-Content -LiteralPath $File -Raw -ErrorAction SilentlyContinue
+    if ($answer -eq 'no' -or "$text".Contains($line)) { return }
+    if ($answer -ne 'yes') {
+        if ([Console]::IsInputRedirected) { return }
+        Write-Host "`nvg can also run when you type 'grep'. It takes ripgrep's options, not grep's:"
+        Write-Host 'it searches folders without -r, and -r means replace. Scripts that you run from'
+        Write-Host "PowerShell see this too, so type 'grep.exe' for another grep."
+        # Fails if nobody can answer, as with -NonInteractive.
+        try { $answer = Read-Host "Run vg when you type 'grep'? [y/N]" } catch { return }
+        if ($answer -notmatch '^\s*y') { return }
+    }
+    # Where scripts are not allowed, a profile only shows an error in each new window.
+    $policy = Get-ExecutionPolicy -List | Where-Object { $_.Scope -ne 'Process' -and $_.ExecutionPolicy -ne 'Undefined' } | Select-Object -First 1
+    if ("$($policy.ExecutionPolicy)" -notin 'RemoteSigned', 'Unrestricted', 'Bypass') {
+        Write-Host "'grep' was not set up, because this PowerShell is not allowed to read a profile. To allow"
+        Write-Host 'that, and scripts made on this computer, run this line and then the installer again:'
+        Write-Host '  Set-ExecutionPolicy RemoteSigned -Scope CurrentUser'
+        return
+    }
+    try {
+        New-Item -ItemType Directory -Force -Path (Split-Path $File) | Out-Null
+        $start = if ($text -and -not $text.EndsWith("`n")) { "`r`n" } else { '' }
+        Add-Content -LiteralPath $File "$start$line"
+        Set-Alias grep vg.exe -Scope Global
+        Write-Host "'grep' runs vg in PowerShell $($PSVersionTable.PSVersion.Major). To undo that, delete the last line of $File"
+    } catch { Write-Host "Cannot write to $File. The line to add is:`n  $line" }
+}
 
 # In a function, so its settings do not leak into the PowerShell window.
 function Install-Vg {
@@ -29,7 +103,10 @@ function Install-Vg {
         $api = "https://api.github.com/repos/$repo/releases"
         # "latest" is the newest full release, and an error if there is none.
         try { $tag = (Invoke-RestMethod -UseBasicParsing "$api/latest").tag_name }
-        catch { $tag = @(Invoke-RestMethod -UseBasicParsing "${api}?per_page=1")[0].tag_name }
+        catch {
+            # GitHub does not list them by date: dev.8 comes before dev.20.
+            $tag = ((Invoke-RestMethod -UseBasicParsing "${api}?per_page=100") | Sort-Object published_at | Select-Object -Last 1).tag_name
+        }
         $version = "$tag" -replace '^v', ''
     }
     if ($version -notmatch '^[0-9A-Za-z.-]+$') { throw 'Cannot tell which version to install; set VG_VERSION.' }
@@ -75,6 +152,8 @@ function Install-Vg {
         Write-Host 'Added that folder to your PATH. New terminal windows will find vg.'
     }
     if (($env:PATH -split ';') -notcontains $dir) { $env:PATH = "$dir;$env:PATH" }
+    Add-VgLook $dir
+    Add-VgAlias
 }
 
 Install-Vg

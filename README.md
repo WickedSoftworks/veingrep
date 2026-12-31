@@ -32,6 +32,15 @@ administrator rights, and put `vg` in `~/.local/bin` (`%LOCALAPPDATA%\Programs\v
 is added to your `PATH`). Set `VG_VERSION` or `VG_INSTALL_DIR` to choose another version or folder. To
 uninstall, delete that file.
 
+The scripts also ask whether `grep` should run `vg` in new terminals. That adds one line to the startup
+file of bash, zsh, fish or PowerShell. Scripts still get the real `grep`, except in PowerShell. `vg` takes
+ripgrep's options, not grep's: `-r` means replace, for example. Set `VG_ALIAS_GREP` to `yes` or `no` to
+not be asked.
+
+They also ask whether `vg` should always use `--fancy` or `--icons` ([below](#nicer-output)). In bash,
+zsh and fish that is an alias too. On Windows it is a settings file next to `vg.exe`, which
+`VG_CONFIG_PATH` then names; to uninstall, delete both of those too. Set `VG_ALIAS_VG` to `fancy`, `icons` or `no` to not be asked.
+
 ## Usage
 
 ```
@@ -98,6 +107,10 @@ $ vg --tree path_separator -g '*.blood'
 
 `--icons` is `--fancy` with an icon before each name, and also works with `--tree`. The terminal has
 to use a [Nerd Font](https://www.nerdfonts.com).
+
+Like colors, `--fancy` and `--icons` do nothing when the output goes to a file or another program, so
+that gets the same as without them. `--color=always` keeps them on, for example for `less -R`. A
+`--tree` stays a tree, without icons.
 
 To have it without typing it each time, make an alias, such as `alias vgf='vg --fancy'`. `--json`,
 `--vimgrep` and `-0` are for other programs, so `--fancy` leaves them as they are.
