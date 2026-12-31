@@ -757,6 +757,9 @@ priv fn part_end(re: Regex, data: [u8], at: u64) -> u64 {
     std.num.min(std.bytes.find_byte(data, at, data.len(), re.eol.to_u8()) + 1, data.len())
 }
 
+/// Whether no match has begun in this state.
+priv fn Dfa.is_idle(d: Dfa, row: u32) -> bool { d.states[row.to_u64() / ROW].len() == 2 && d.states[row.to_u64() / ROW][0] == RESTART }
+
 priv fn Dfa.key(d: Dfa, row: u32) -> Vec<u32> { d.states[row.to_u64() / ROW].clone() }
 
 /// Take one step at `at`, working out the table entry if it is missing.
@@ -866,9 +869,12 @@ pub struct Span {
 pub struct Spans {
     ahead: Dfa,
     back: Dfa,
+    /// Whether the last search was still going on at the end of the text, so
+    /// that more text might change the result.
+    pub open: bool,
 }
 
-pub fn Spans.new(re: Regex) -> Spans { Spans { ahead: Dfa.aim(re, .End), back: Dfa.aim(re, .Start) } }
+pub fn Spans.new(re: Regex) -> Spans { Spans { ahead: Dfa.aim(re, .End), back: Dfa.aim(re, .Start), open: false } }
 
 /// The state to start from, given the character already behind.
 priv fn first_row(mut d: Dfa, re: Regex, behind: u32) -> u32 {
@@ -898,14 +904,19 @@ priv fn entry(mut d: Dfa, re: Regex, row: u32, c: u32) -> u32 {
 }
 
 /// The first match in `hay` that starts at or after `from`.
+pub fn Spans.find(mut s: Spans, re: Regex, hay: [u8], from: u64) -> Option<Span> { s.find_before(re, hay, from, std.u64.MAX) }
+
+/// The same, for a match that starts before `limit`; it may still find a
+/// later one.
 @overflow(wrap)
-pub fn Spans.find(mut s: Spans, re: Regex, hay: [u8], from: u64) -> Option<Span> {
+pub fn Spans.find_before(mut s: Spans, re: Regex, hay: [u8], from: u64, limit: u64) -> Option<Span> {
     if re.literal {
         let hit: u64 = std.bytes.find(hay, from, hay.len(), re.needle)
         return if hit == hay.len() { .None } else { .Some(Span { start: hit, end: hit + re.needle.len() }) }
     }
     let at: u64 = from
     let found: Option<u64> = .None
+    s.open = false
     // In a whole file, skip to where a match may start.
     let jump: bool = re.multiline && re.filter.is_some()
     let row: u32 = 0
@@ -914,10 +925,12 @@ pub fn Spans.find(mut s: Spans, re: Regex, hay: [u8], from: u64) -> Option<Span>
         if jump { if re.filter is .Some(filter) {
             let (hit, _) = filter.next(hay, at)
             at = hit
+            if at >= limit { return .None }
         } }
         row = first_row(mut s.ahead, re, if at == 0 { END } else { decode_before(re, hay, at).0 })
         let idle: u32 = row
-        let steps: u64 = 0
+        // Once nothing has begun by here, jump again or give up.
+        let pause: u64 = if jump { at + 16 } else { limit }
         while at < hay.len() {
             let b: u8 = hay[at]
             let next: u32 = s.ahead.table[row.to_u64() + b.to_u64()]
@@ -936,13 +949,13 @@ pub fn Spans.find(mut s: Spans, re: Regex, hay: [u8], from: u64) -> Option<Span>
             }
             row = next
             at += width
-            steps += 1
-            // Nothing begun: jump again.
-            if jump && steps > 16 && row == idle && found.is_none() { break }
+            if at >= pause && found.is_none() && (row == idle || (!jump && s.ahead.is_idle(row))) { break }
         }
-        if dead || at >= hay.len() || !jump { break }
+        if dead || at >= hay.len() { break }
+        if !jump { return .None }
         if row != idle { break }
     }
+    s.open = !dead
     if !dead { if entry(mut s.ahead, re, row, END) & ENDS != 0 { found = .Some(hay.len()) } }
     let .Some(end) = found else { return .None }
     if re.width is .Some(w) { return .Some(Span { start: end - w, end }) }
@@ -956,13 +969,24 @@ priv fn Spans.start_of(mut s: Spans, re: Regex, hay: [u8], from: u64, end: u64) 
     let at: u64 = end
     let start: u64 = end
     while at > from {
-        let (c, width) = decode_before(re, hay, at)
-        // `from` is in the middle of this character.
-        if width > at - from { c = INVALID; width = 1 }
-        let next: u32 = entry(mut s.back, re, row, c)
-        if next & ENDS != 0 { start = at }
-        if next & DEAD != 0 { return start }
-        row = next & ~3u32
+        let b: u8 = hay[at - 1]
+        let next: u32 = s.back.table[row.to_u64() + b.to_u64()]
+        let width: u64 = 1
+        if next == UNKNOWN {
+            if b < 128 || re.bytes { next = entry(mut s.back, re, row, b.to_u32()) } else {
+                let (c, n) = decode_before(re, hay, at)
+                width = n
+                // `from` is in the middle of this character.
+                if n > at - from { c = INVALID; width = 1 }
+                next = entry(mut s.back, re, row, c)
+            }
+        }
+        if next & 3 != 0 {
+            if next & ENDS != 0 { start = at }
+            if next & DEAD != 0 { return start }
+            next &= ~3u32
+        }
+        row = next
         at -= width
     }
     if entry(mut s.back, re, row, if at == 0 { END } else { decode_before(re, hay, at).0 }) & ENDS != 0 { at } else { start }

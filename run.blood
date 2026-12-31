@@ -318,11 +318,38 @@ priv fn Job.search_whole(job: Job, data: [u8], path: str, mut all: Report) needs
         else if job.search_big(data[job.decoder.mark(data)..], path, mut all)? { return }
     }
     let t = Tools.new(job.m)
+    if job.decoder.reads_as_is(data) && !job.zip && job.max_bytes.is_none() { job.look_ahead(mut t, data[job.decoder.mark(data)..]) }
     let r = Report.new(0)
     job.search(mut t, path, data, true, mut r)
     for e in r.errors { job.complain(mut all, e) }
     all.add(r)
     job.print(mut all, r.out)?
+}
+
+/// For a pattern that spans lines, find every match in a large file in
+/// parallel.
+priv fn Job.look_ahead(job: Job, mut t: Tools, data: [u8]) needs { std.tasks.Tasks } {
+    let m: Matcher = job.m
+    let lists: bool = m.mode == .FilesWithMatches || m.mode == .FilesWithoutMatch
+    if !m.multiline || lists || m.invert || m.pcre.is_some() || m.print.max_count.is_some() || job.threads < 2 || data.len() < BIG_FILE || !worth_a_look(m, data) { return }
+    let pieces: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    while start < data.len() {
+        let end: u64 = std.num.min(std.bytes.find_byte(data, std.num.min(start + PIECE, data.len()), data.len(), NEWLINE_BYTE) + 1, data.len())
+        // An empty match may be behind the last byte.
+        pieces.push((start, if end == data.len() { end + 1 } else { end }))
+        start = end
+    }
+    let found: Vec<(Vec<Span>, bool)> = std.tasks.for_n_bounded(pieces.len(), job.threads, |i: u64| -> (Vec<Span>, bool) {
+        let own = Tools.new(m)
+        let list: Vec<Span> = []
+        // A match may reach into the next piece, but not without end.
+        let to: u64 = std.num.min(pieces[i].1 + PIECE, data.len())
+        let complete: bool = matches_in(m, mut own, data[..to], pieces[i].0, pieces[i].1, to == data.len(), mut list)
+        (list, complete)
+    })
+    t.known = join_matches(m, mut t, data, pieces, found)
+    t.known_size = data.len()
 }
 
 /// Whether pieces of a file can be searched on their own.

@@ -35,13 +35,17 @@ pub struct Tools {
     spans: Spans,
     pcre: Option<regex.PcreScratch>,
     pub gave_up: bool,
+    /// Every match in a large file of `known_size` bytes, if they were
+    /// looked for ahead of time.
+    pub known: Vec<Span>,
+    pub known_size: u64,
 }
 
 const NEWLINE_BYTE: u8 = 10
 const STDIN_NAME: str = "<stdin>"
 
 pub fn Tools.new(m: Matcher) -> Tools {
-    Tools { dfa: Dfa.new(m.re), spans: Spans.new(m.re), pcre: if m.pcre is .Some(p) { .Some(p.scratch()) } else { .None }, gave_up: false }
+    Tools { dfa: Dfa.new(m.re), spans: Spans.new(m.re), pcre: if m.pcre is .Some(p) { .Some(p.scratch()) } else { .None }, gave_up: false, known: [], known_size: 0 }
 }
 
 /// Offset of the first NUL in the first 64 KiB, or `None` for text.
@@ -190,6 +194,14 @@ priv fn pcre_at(m: Matcher, mut t: Tools, hay: [u8], from: u64) -> Option<Span> 
 pub fn all_spans(m: Matcher, mut t: Tools, hay: [u8], mut into: Vec<Span>) {
     let at: u64 = 0
     let last: Option<u64> = .None
+    if t.known_size == hay.len() && !hay.is_empty() {
+        for s in t.known {
+            if s.start == s.end && last == .Some(s.end) { continue }
+            last = .Some(s.end)
+            into.push(s)
+        }
+        return
+    }
     while at <= hay.len() {
         let .Some(s) = match_from(m, mut t, hay, at) else { return }
         if s.start == s.end {
@@ -205,14 +217,66 @@ pub fn all_spans(m: Matcher, mut t: Tools, hay: [u8], mut into: Vec<Span>) {
 
 /// The first match from `at` on, which may be in the middle of a character:
 /// an empty match is possible there, but the rest of it is no text.
-priv fn match_from(m: Matcher, mut t: Tools, hay: [u8], at: u64) -> Option<Span> {
+priv fn match_from(m: Matcher, mut t: Tools, hay: [u8], at: u64) -> Option<Span> { match_before(m, mut t, hay, at, std.u64.MAX) }
+
+/// The same, for a match that starts before `limit`.
+priv fn match_before(m: Matcher, mut t: Tools, hay: [u8], at: u64, limit: u64) -> Option<Span> {
     let next: u64 = at
     if at > 0 && !m.re.bytes { while next < hay.len() && next < at + 3 && hay[next] & 0xC0 == 0x80 { next += 1 } }
     if m.pcre.is_some() { return pcre_at(m, mut t, hay, next) }
-    let hit: Option<Span> = t.spans.find(m.re, hay, at)
+    let hit: Option<Span> = t.spans.find_before(m.re, hay, at, limit)
     if next == at { return hit }
     if hit is .Some(s) { if s.start < next { return hit } }
-    t.spans.find(m.re, hay, next)
+    t.spans.find_before(m.re, hay, next, limit)
+}
+
+/// Where to look for the match after `s`.
+priv fn after(s: Span) -> u64 { if s.start == s.end { s.end + 1 } else { s.end } }
+
+/// Add the matches that start in `at..to`, a piece of `hay`, to `into`. If
+/// one depends on what is behind `hay`, stop there; the answer is no.
+pub fn matches_in(m: Matcher, mut t: Tools, hay: [u8], at: u64, to: u64, whole: bool, mut into: Vec<Span>) -> bool {
+    let from: u64 = at
+    while from < to {
+        let hit: Option<Span> = match_before(m, mut t, hay, from, to)
+        if t.spans.open && !whole { return false }
+        let .Some(s) = hit else { break }
+        if s.start >= to { break }
+        into.push(s)
+        from = after(s)
+    }
+    true
+}
+
+/// Put together what `matches_in` found in each of `pieces`.
+pub fn join_matches(m: Matcher, mut t: Tools, hay: [u8], pieces: [(u64, u64)], found: [(Vec<Span>, bool)]) -> Vec<Span> {
+    let all: Vec<Span> = []
+    let at: u64 = 0
+    for i in 0..pieces.len() {
+        let (from, to) = pieces[i]
+        let own: [Span] = found[i].0
+        let complete: bool = found[i].1
+        let k: u64 = 0
+        // A match that began earlier reaches into this piece. Go on from its
+        // end, until that comes to a match the piece has as well.
+        while at > from && at < to {
+            while k < own.len() && own[k].start < at { k += 1 }
+            let next: Option<Span> = match_before(m, mut t, hay, at, to)
+            let .Some(s) = next else { k = own.len(); complete = true; break }
+            if s.start >= to { k = own.len(); complete = true; break }
+            if k < own.len() && own[k] == s { break }
+            all.push(s)
+            at = after(s)
+        }
+        if at >= to { continue }
+        for s in own[k..] { all.push(s) }
+        if !all.is_empty() { at = after(all[all.len() - 1]) }
+        if !complete {
+            let _ = matches_in(m, mut t, hay, std.num.max(at, from), to, true, mut all)
+            if !all.is_empty() { at = after(all[all.len() - 1]) }
+        }
+    }
+    all
 }
 
 /// What `s` is replaced with.
@@ -505,10 +569,14 @@ pub fn matched_lines(m: Matcher, mut t: Tools, data: [u8]) -> Vec<Lines> {
     let at: u64 = 0
     // Across lines, the limit is on matches.
     let left: u64 = if m.invert { std.u64.MAX } else { m.print.max_count ?? std.u64.MAX }
+    let ahead: bool = t.known_size == data.len()
+    let k: u64 = 0
     while at < data.len() && left > 0 {
-        let .Some(s) = match_from(m, mut t, data, at) else { break }
+        let next: Option<Span> = if !ahead { match_from(m, mut t, data, at) } else if k < t.known.len() { .Some(t.known[k]) } else { .None }
+        let .Some(s) = next else { break }
+        k += 1
         left -= 1
-        at = if s.start == s.end { s.end + 1 } else { s.end }
+        at = after(s)
         let start: u64 = line_start(data, 0, s.start, eol)
         // Nothing can be selected after the last newline.
         if start == data.len() { break }
@@ -522,7 +590,7 @@ pub fn matched_lines(m: Matcher, mut t: Tools, data: [u8]) -> Vec<Lines> {
 }
 
 /// Whether a match across lines is possible in this file at all.
-priv fn worth_a_look(m: Matcher, data: [u8]) -> bool {
+pub fn worth_a_look(m: Matcher, data: [u8]) -> bool {
     m.re.needle.is_empty() || std.bytes.find(data, 0, data.len(), m.re.needle) != data.len()
 }
 

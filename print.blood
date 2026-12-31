@@ -94,16 +94,18 @@ pub fn Print.shown(p: Print, path: str) -> str {
     text
 }
 
-/// Write `text` in a color; `codes` may be empty.
-priv fn painted(mut out: std.bytes.Bytes, p: Print, codes: str, text: [u8]) {
-    if p.color.is_none() { out.push_bytes(text); return }
-    out.push_str(RESET)
-    out.push_str(codes)
-    out.push_bytes(text)
-    out.push_str(RESET)
-}
+/// Start and end a part in a color.
+@inline
+priv fn paint(mut out: std.bytes.Bytes, codes: str) { out.push_str(RESET); out.push_str(codes) }
 
-priv fn path_codes(p: Print) -> str { if p.color is .Some(c) { c.path.clone() } else { "" } }
+/// The path as `Print.shown` has it.
+priv fn push_shown(mut out: std.bytes.Bytes, p: Print, path: str) {
+    if p.color is .Some(c) { paint(mut out, c.path) }
+    if p.path_separator.is_some() { out.push_str(p.shown(path)) }
+    else if p.strip && path.starts_with("./") { out.push_str(path[2..]) }
+    else { out.push_str(path) }
+    if p.color.is_some() { out.push_str(RESET) }
+}
 
 /// Start a hyperlink to `path`; `close_link` ends it.
 priv fn open_link(mut out: std.bytes.Bytes, p: Print, path: str, line: Option<u64>, column: Option<u64>) -> bool {
@@ -138,7 +140,7 @@ pub fn push_path_line(mut out: std.bytes.Bytes, p: Print, path: str) {
 
 pub fn push_path(mut out: std.bytes.Bytes, p: Print, path: str) {
     let linked: bool = open_link(mut out, p, path, .None, .None)
-    painted(mut out, p, path_codes(p), std.bytes.of_str(p.shown(path)))
+    push_shown(mut out, p, path)
     if linked { close_link(mut out) }
 }
 
@@ -152,28 +154,28 @@ priv fn push_fields(mut out: std.bytes.Bytes, p: Print, path: str, matched: bool
     // What goes before the next field.
     let any: bool = false
     if with_path {
-        painted(mut out, p, path_codes(p), std.bytes.of_str(p.shown(path)))
+        push_shown(mut out, p, path)
         if p.null { out.push_byte(0) } else { any = true }
     }
-    let digits = std.bytes.Bytes.new()
     if p.line_number {
         if any { out.push_bytes(sep) }
-        digits.push_u64(line)
-        painted(mut out, p, if p.color is .Some(c) { c.line.clone() } else { "" }, digits.view_of())
+        if p.color is .Some(c) { paint(mut out, c.line) }
+        out.push_u64(line)
+        if p.color.is_some() { out.push_str(RESET) }
         any = true
     }
     if p.column { if column is .Some(n) {
         if any { out.push_bytes(sep) }
-        digits.clear()
-        digits.push_u64(n)
-        painted(mut out, p, if p.color is .Some(c) { c.column.clone() } else { "" }, digits.view_of())
+        if p.color is .Some(c) { paint(mut out, c.column) }
+        out.push_u64(n)
+        if p.color.is_some() { out.push_str(RESET) }
         any = true
     } }
     if p.byte_offset {
         if any { out.push_bytes(sep) }
-        digits.clear()
-        digits.push_u64(offset)
-        painted(mut out, p, "", digits.view_of())
+        if p.color.is_some() { out.push_str(RESET) }
+        out.push_u64(offset)
+        if p.color.is_some() { out.push_str(RESET) }
         any = true
     }
     if linked { close_link(mut out) }
