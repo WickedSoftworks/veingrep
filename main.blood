@@ -327,19 +327,20 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
         if !out.is_empty() { all.found = true; if !opts.quiet { std.sys.Stdio.write_out(out)? } }
         return if all.failed { 2 } else if all.found { 0 } else { 1 }
     }
-    if opts.max_count != .Some(0) {
-        for t in tasks {
-            if all.found && job.one_is_enough { break }
-            if t.files.is_empty() { search_stdin(job, mut all)? } else if t.large is .Some(size) {
-                let r = try { search_named(job, t.files[0], size, mut all)? }
-                if r is .Err(e) { job.complain(mut all, "${t.files[0]}: ${why(e)}") }
-            } else { search_files(job, t.files, t.explicit, mut all)? }
-        }
-        if tasks.is_empty() && implicit {
-            job.complain(mut all, "No files were searched, which means vg probably applied a filter you didn't expect.\nRunning with --debug will show why files are being skipped.")
-        }
+    // Nothing can match, so there is not even a summary.
+    if opts.max_count == .Some(0) || (patterns.is_empty() && !opts.invert) { return if all.failed { 2 } else { 1 } }
+    for t in tasks {
+        if all.found && job.one_is_enough { break }
+        if t.files.is_empty() { search_stdin(job, mut all)? } else if t.large is .Some(size) {
+            let r = try { search_named(job, t.files[0], size, mut all)? }
+            if r is .Err(e) { job.complain(mut all, "${t.files[0]}: ${why(e)}") }
+        } else { search_files(job, t.files, t.explicit, mut all)? }
+    }
+    if tasks.is_empty() && implicit {
+        job.complain(mut all, "No files were searched, which means vg probably applied a filter you didn't expect.\nRunning with --debug will show why files are being skipped.")
     }
     if opts.stats || job.m.mode == .Json {
+        if opts.quiet { all.tally.printed = 0 }
         std.sys.Stdio.write_out(std.bytes.of_str(summary(all.tally, timer.elapsed_ns(), job.m.mode == .Json)))?
     }
     if all.found && job.one_is_enough { return 0 }

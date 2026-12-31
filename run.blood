@@ -355,15 +355,17 @@ priv fn Job.look_ahead(job: Job, mut t: Tools, data: [u8]) needs { std.tasks.Tas
 /// Whether pieces of a file can be searched on their own.
 priv fn Job.splits(job: Job) -> bool {
     let p: Print = job.m.print
-    !job.zip && !job.timed && job.threads > 1 && !job.m.multiline && job.m.mode != .Json && job.max_bytes.is_none() && p.max_count.is_none() && !p.stop_on_nonmatch && p.before == 0 && p.after == 0 && !p.passthru
+    !job.zip && job.threads > 1 && !job.m.multiline && job.m.mode != .Json && job.max_bytes.is_none() && p.max_count.is_none() && !p.stop_on_nonmatch && p.before == 0 && p.after == 0 && !p.passthru
 }
 
 /// Search one large file in parallel pieces that end at line ends. If it
 /// turns out to be binary, nothing is done and the answer is no.
-priv fn Job.search_big(job: Job, data: [u8], path: str, mut all: Report) -> bool needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn Job.search_big(job: Job, data: [u8], path: str, mut all: Report) -> bool needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let m: Matcher = job.m
     let wary: bool = m.binary != .Text && m.print.eol != 0
     if wary && binary_offset(data).is_some() { return false }
+    let timer: Option<std.time.Timer> = if job.timed { .Some(std.time.Timer.start()) } else { .None }
+    let sum = Tally { files: 1, searched: data.len() }
     let binary = std.sync.Atomic.new(false)
     let size: u64 = std.num.max(data.len() / 64, PIECE)
     let pieces: Vec<(u64, u64)> = []
@@ -377,21 +379,29 @@ priv fn Job.search_big(job: Job, data: [u8], path: str, mut all: Report) -> bool
     if m.mode != .Matches {
         let lists: bool = m.mode == .FilesWithMatches || m.mode == .FilesWithoutMatch
         let stop = std.sync.Atomic.new(false)
-        let counts: Vec<u64> = std.tasks.for_n_bounded(pieces.len(), job.threads, |i: u64| -> u64 {
-            if lists && stop.load(std.sync.Ordering.Relaxed) { return 0 }
+        let stats: bool = m.print.stats
+        let counts: Vec<(u64, Tally)> = std.tasks.for_n_bounded(pieces.len(), job.threads, |i: u64| -> (u64, Tally) {
+            let own = Tally {}
+            if lists && !stats && stop.load(std.sync.Ordering.Relaxed) { return (0, own) }
             let t = Tools.new(m)
             let part: [u8] = data[pieces[i].0..pieces[i].1]
             if !lists {
                 if wary && std.bytes.find_byte(part, 0, part.len(), 0) < part.len() { binary.store(true, std.sync.Ordering.Relaxed) }
-                return if binary.load(std.sync.Ordering.Relaxed) { 0 } else { total(m, mut t, part, .None) }
+                if binary.load(std.sync.Ordering.Relaxed) { return (0, own) }
+                if stats { tally_all(m, mut t, part, .None, mut own) }
+                return (if !stats { total(m, mut t, part, .None) } else if m.mode == .CountMatches { own.matches } else { own.lines }, own)
             }
-            if !any_line(m, mut t, part) { return 0 }
+            if stats { tally_all(m, mut t, part, .None, mut own); return (std.num.min(own.lines, 1), own) }
+            if !any_line(m, mut t, part) { return (0, own) }
             stop.store(true, std.sync.Ordering.Relaxed)
-            1
+            (1, own)
         })
         if binary.load(std.sync.Ordering.Relaxed) { return false }
         let n: u64 = 0
-        for c in counts { n += c }
+        for c in counts { n += c.0; sum.add(c.1) }
+        if n > 0 { sum.files_matched = 1 }
+        if timer is .Some(clock) { sum.nanos = clock.elapsed_ns() }
+        all.tally.add(sum)
         let out = std.bytes.Bytes.new()
         push_summary(m, path, n, mut out)
         if (n > 0) != (m.mode == .FilesWithoutMatch) { all.found = true }
@@ -410,26 +420,34 @@ priv fn Job.search_big(job: Job, data: [u8], path: str, mut all: Report) -> bool
     let line: u64 = 1
     for n in newlines { lines.push(line); line += n }
     let prefix: Vec<u8> = row_prefix(m, path)
-    let results: Vec<std.bytes.Bytes> = std.tasks.for_n_bounded(pieces.len(), job.threads, |i: u64| -> std.bytes.Bytes {
+    let results: Vec<(std.bytes.Bytes, Tally)> = std.tasks.for_n_bounded(pieces.len(), job.threads, |i: u64| -> (std.bytes.Bytes, Tally) {
+        let own = Tally {}
         let t = Tools.new(m)
         let out = std.bytes.Bytes.new()
         let part: [u8] = data[pieces[i].0..pieces[i].1]
         if m.plain { emit_lines(m, mut t, part, prefix, lines[i], mut out) } else {
             let g = Pager.within(lines[i], pieces[i].0)
             g.run(m, mut t, part, path, 0, true, mut out)
+            own.lines = g.tally.lines
+            own.matches = g.tally.matches
         }
-        out
+        (out, own)
     })
     let first = std.bytes.Bytes.new()
     if m.print.heading && m.print.path { push_path_line(mut first, m.print, path) }
-    for out in results {
+    for (out, own) in results {
         if out.is_empty() { continue }
+        if sum.files_matched == 0 { sum.files_matched = 1; sum.printed = printed_size(m.print, first) }
+        sum.printed += printed_size(m.print, out)
+        sum.add(own)
         if !all.found || !first.is_empty() { job.print(mut all, first)? }
         first.clear()
         all.found = true
         if !job.quiet { std.sys.Stdio.write_out(out)? }
         all.printed = true
     }
+    if timer is .Some(clock) { sum.nanos = clock.elapsed_ns() }
+    all.tally.add(sum)
     true
 }
 

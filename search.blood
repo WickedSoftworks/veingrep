@@ -649,6 +649,24 @@ pub fn total(m: Matcher, mut t: Tools, data: [u8], most: Option<u64>) -> u64 {
     std.num.min(n, most ?? n)
 }
 
+/// Count matching lines and matches, for `--stats`.
+pub fn tally_all(m: Matcher, mut t: Tools, data: [u8], most: Option<u64>, mut into: Tally) {
+    if m.invert {
+        into.lines += total(m, mut t, data, most)
+        into.matches = into.lines
+        return
+    }
+    into.matches += count_matches(m, mut t, data, most)
+    if m.multiline {
+        for b in matched_lines(m, mut t, data) { into.lines += line_count(data[b.start..b.end], m.print.eol) }
+    } else if most is .Some(limit) {
+        let f = Finder.new(0)
+        let n: u64 = 0
+        while n < limit && f.step(m, mut t, data) is .Some(_) { n += 1 }
+        into.lines += n
+    } else { into.lines += count_lines(m, mut t, data) }
+}
+
 // ---- one file --------------------------------------------------------
 
 priv fn row_prefix(m: Matcher, path: str) -> Vec<u8> {
@@ -693,23 +711,52 @@ pub struct Outcome {
     pub tally: Tally = Tally {},
 }
 
-/// How far a search with `--max-count` can get in `data`, and what may be
-/// read ahead of that.
-priv fn reach(m: Matcher, mut t: Tools, data: [u8]) -> u64 {
-    let .Some(most) = m.print.max_count else { return data.len() }
-    if data.len() < PIECE || m.print.multiline || m.invert || m.print.passthru { return data.len() }
-    let f = Finder.new(0)
+/// Where a search with `--max-count` is done in `data`, if it is before the
+/// end.
+priv fn last_needed(m: Matcher, mut t: Tools, data: [u8]) -> Option<u64> {
+    let .Some(most) = m.print.max_count else { return .None }
+    if m.print.passthru || (m.multiline && m.invert) { return .None }
+    let eol: u8 = m.print.eol
     let to: u64 = 0
-    for _ in 0..most { to = (f.step(m, mut t, data) ?? { return data.len() }).1 + 1 }
-    for _ in 0..m.print.after { to = std.bytes.find_byte(data, std.num.min(to, data.len()), data.len(), m.print.eol) + 1 }
-    std.num.min(std.bytes.find_byte(data, std.num.min(to + 131072, data.len()), data.len(), m.print.eol) + 1, data.len())
+    let f = Finder.new(0)
+    let at: u64 = 0
+    let left: u64 = most
+    while left > 0 {
+        if m.multiline {
+            let .Some(s) = match_from(m, mut t, data, at) else { return .None }
+            at = after(s)
+            to = std.bytes.find_byte(data, std.num.max(s.end, s.start + 1) - 1, data.len(), eol) + 1
+            left -= 1
+            continue
+        }
+        let hit: Option<(u64, u64)> = f.step(m, mut t, data)
+        if !m.invert {
+            to = (hit ?? { return .None }).1 + 1
+            left -= 1
+            continue
+        }
+        let (start, end) = hit ?? (data.len(), data.len())
+        while at < start && left > 0 {
+            at = std.bytes.find_byte(data, at, data.len(), eol) + 1
+            to = at
+            left -= 1
+        }
+        if hit.is_none() && left > 0 { return .None }
+        at = std.num.max(at, end + 1)
+    }
+    for _ in 0..m.print.after { to = std.bytes.find_byte(data, std.num.min(to, data.len()), data.len(), eol) + 1 }
+    if to < data.len() { .Some(to) } else { .None }
 }
 
 /// Search one file's bytes into `out`. `explicit` marks a file named by the
 /// user (or stdin), which is reported even when binary.
 pub fn search_text(m: Matcher, mut t: Tools, whole: [u8], path: str, explicit: bool, mut out: std.bytes.Bytes) -> Outcome {
     let o = Outcome {}
-    let data: [u8] = whole[..reach(m, mut t, whole)]
+    let data: [u8] = whole
+    // Only what is needed, and some more to see whether it is binary.
+    let counted: bool = m.print.stats || m.mode == .Json
+    let needed: Option<u64> = if counted || (whole.len() >= PIECE && !m.multiline && !m.invert) { last_needed(m, mut t, whole) } else { .None }
+    if needed is .Some(n) { if !m.print.multiline { data = whole[..std.num.min(std.bytes.find_byte(whole, std.num.min(n + 131072, whole.len()), whole.len(), m.print.eol) + 1, whole.len())] } }
     let nul: Option<u64> = .None
     if m.binary != .Text && m.print.eol != 0 {
         nul = binary_offset(data)
@@ -759,7 +806,7 @@ pub fn search_text(m: Matcher, mut t: Tools, whole: [u8], path: str, explicit: b
         } }
         o.tally.lines = g.tally.lines
         o.tally.matches = g.tally.matches
-        o.tally.printed = out.len() - before
+        o.tally.printed = printed_size(m.print, out.view_of()[before..])
         o.begun = m.mode == .Json && g.any
         o.found = g.blocks > 0
     } else if m.mode == .FilesWithMatches || m.mode == .FilesWithoutMatch {
@@ -768,22 +815,17 @@ pub fn search_text(m: Matcher, mut t: Tools, whole: [u8], path: str, explicit: b
         if skip && !any { return o }
         push_summary(m, path, if any { 1 } else { 0 }, mut out)
         o.found = any == (m.mode == .FilesWithMatches)
-        o.tally.matches = if any { 1 } else { 0 }
-        o.tally.lines = o.tally.matches
+        if any && m.print.stats { tally_all(m, mut t, if nul.is_some() { nul_as_newline(data) } else { data.to_vec() }, m.print.max_count, mut o.tally) }
     } else {
         // Nor has it a count, whatever was seen.
         if skip { return o }
         let n: u64 = if nul.is_some() && !m.print.multiline { total(m, mut t, nul_as_newline(data), m.print.max_count) } else { total(m, mut t, data, m.print.max_count) }
         push_summary(m, path, n, mut out)
-        o.tally.matches = if m.print.stats && !m.invert { count_matches(m, mut t, if nul.is_some() { nul_as_newline(data) } else { data.to_vec() }, m.print.max_count) } else { n }
-        o.tally.lines = n
-        if m.print.stats && m.multiline && !m.invert {
-            o.tally.lines = 0
-            for b in matched_lines(m, mut t, data) { o.tally.lines += line_count(data[b.start..b.end], m.print.eol) }
-        }
+        if m.print.stats { tally_all(m, mut t, if nul.is_some() { nul_as_newline(data) } else { data.to_vec() }, m.print.max_count, mut o.tally) }
         o.found = n > 0
     }
-    if o.found && m.mode != .FilesWithoutMatch { o.tally.files_matched = 1 }
+    if needed is .Some(n) { o.tally.searched = std.num.min(n, o.tally.searched) }
+    if if m.mode == .FilesWithoutMatch { o.tally.lines > 0 } else { o.found } { o.tally.files_matched = 1 }
     o
 }
 

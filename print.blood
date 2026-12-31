@@ -421,6 +421,21 @@ pub fn Tally.add(mut t: Tally, more: Tally) {
     t.nanos += more.nanos
 }
 
+/// How much of `out` counts as printed: like ripgrep, not what makes the
+/// colors and links.
+pub fn printed_size(p: Print, out: [u8]) -> u64 {
+    if p.color.is_none() { return out.len() }
+    let n: u64 = out.len()
+    let at: u64 = std.bytes.find_byte(out, 0, out.len(), 27)
+    while at + 1 < out.len() {
+        let end: u64 = at + 1
+        if out[at + 1] == '[' { end = std.num.min(std.bytes.find_byte(out, at, out.len(), 'm') + 1, out.len()); n -= end - at }
+        else if out[at + 1] == ']' { end = std.num.min(std.bytes.find(out, at, out.len(), b"\x1B\\") + 2, out.len()); n -= end - at }
+        at = std.bytes.find_byte(out, end, out.len(), 27)
+    }
+    n
+}
+
 /// Seconds with six decimals.
 priv fn seconds(nanos: u64) -> str {
     let micros: str = "${nanos / 1000 % 1000000}"
