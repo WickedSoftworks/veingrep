@@ -331,15 +331,15 @@ priv fn Pager.put(mut g: Pager, m: Matcher, mut t: Tools, data: [u8], path: str,
     let spans: Vec<Span> = []
     // Inverted, it is the lines of context that contain matches.
     if m.spans && matched != m.invert {
-        if m.multiline { for s in known { spans.push(Span { start: s.start - from, end: std.num.min(s.end, to) - from }) } } else {
-            let end: u64 = if block[block.len() - 1] == p.eol { block.len() - 1 } else { block.len() }
+        if m.multiline && !m.invert { for s in known { spans.push(Span { start: s.start - from, end: std.num.min(s.end, to) - from }) } } else {
+            let end: u64 = if block[block.len() - 1] == p.eol && !m.multiline { block.len() - 1 } else { block.len() }
             all_spans(m, mut t, trimmed(m, block[..end]), mut spans)
         }
         // A match right at the end of the file is on no line.
         if !spans.is_empty() && spans[spans.len() - 1].start >= block.len() { spans.truncate(spans.len() - 1) }
     }
     if matched {
-        g.tally.matches += if m.invert { 0 } else if spans.is_empty() { 1 } else { spans.len() }
+        g.tally.matches += if m.invert { 0 } else if m.spans { spans.len() } else { 1 }
         g.tally.lines += if m.multiline { line_count(block, p.eol) } else { 1 }
     }
     if hush { g.hushed = true; g.done = true; return }
@@ -450,7 +450,7 @@ pub fn Pager.run(mut g: Pager, m: Matcher, mut t: Tools, data: [u8], path: str, 
                 let next: u64 = std.num.min(std.bytes.find_byte(data, g.shown, data.len(), p.eol) + 1, data.len())
                 let start: u64 = g.shown
                 let line: [u8] = if m.multiline { without_eol(data[start..next], p.eol) } else { data[start..next] }
-                let hit: bool = any_line(m, mut t, line)
+                let hit: bool = if m.multiline { match_from(m, mut t, line, 0).is_some() } else { any_line(m, mut t, line) }
                 let spans: Vec<Span> = []
                 if hit && m.multiline && m.spans {
                     all_spans(m, mut t, line, mut spans)
@@ -687,6 +687,10 @@ pub fn search_text(m: Matcher, mut t: Tools, whole: [u8], path: str, explicit: b
         push_summary(m, path, n, mut out)
         o.tally.matches = if m.print.stats && !m.invert { count_matches(m, mut t, if nul.is_some() { nul_as_newline(data) } else { data.to_vec() }, m.print.max_count) } else { n }
         o.tally.lines = n
+        if m.print.stats && m.multiline && !m.invert {
+            o.tally.lines = 0
+            for b in matched_lines(m, mut t, data) { o.tally.lines += line_count(data[b.start..b.end], m.print.eol) }
+        }
         o.found = n > 0
     }
     if o.found && m.mode != .FilesWithoutMatch { o.tally.files_matched = 1 }

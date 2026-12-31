@@ -200,6 +200,8 @@ pub fn end_line(mut out: std.bytes.Bytes, p: Print) {
 pub fn push_block(mut out: std.bytes.Bytes, p: Print, path: str, bytes: [u8], spans: [Span], count: u64, matched: bool, first_line: u64, offset: u64) {
     let line: u64 = first_line
     let one_line: bool = line_ends(p, bytes, 0).0 == bytes.len()
+    // Across lines, no match on them means that there is nothing to show.
+    if spans.is_empty() && matched && p.multiline && (p.only_matching || p.each) { return }
     if !spans.is_empty() && p.only_matching && !p.multiline {
         for s in spans {
             push_fields(mut out, p, path, matched, line, .Some(s.start + 1), offset + s.start)
@@ -217,6 +219,8 @@ pub fn push_block(mut out: std.bytes.Bytes, p: Print, path: str, bytes: [u8], sp
             while true {
                 let (next, stop) = line_ends(p, bytes, from)
                 if next <= s.start && next < bytes.len() { from = next; row += 1; continue }
+                // Across lines, an empty match at the start of one is on none.
+                if p.multiline && s.end == from { break }
                 push_fields(mut out, p, path, matched, row, .Some(s.start - from + 1), offset + from)
                 let at: u64 = 0
                 push_text(mut out, p, bytes, from, stop, next, [s], count, matched, mut at)

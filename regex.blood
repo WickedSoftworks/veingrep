@@ -957,6 +957,8 @@ priv fn Spans.start_of(mut s: Spans, re: Regex, hay: [u8], from: u64, end: u64) 
     let start: u64 = end
     while at > from {
         let (c, width) = decode_before(re, hay, at)
+        // `from` is in the middle of this character.
+        if width > at - from { c = INVALID; width = 1 }
         let next: u32 = entry(mut s.back, re, row, c)
         if next & ENDS != 0 { start = at }
         if next & DEAD != 0 { return start }

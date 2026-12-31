@@ -47,11 +47,12 @@ priv fn compile_with(patterns: [str], opts: Options) -> (Regex, Option<regex.Pcr
             },
         }
     }
-    // What means the same in both is faster here.
+    // What means the same in both is faster here. What a group holds after
+    // a loop with an empty round is not the same.
     let same: Syntax = s
     same.dialect = .Pcre
     let quick: Result<Regex, BadPattern> = try { compile(patterns, same)? }
-    if quick is .Ok(re) { return (re.clone(), .None) }
+    if quick is .Ok(re) { if !s.captures || re.groups == 0 { return (re.clone(), .None) } }
     let text: str = ""
     for p in patterns {
         if !text.is_empty() { text.push("|") }
@@ -159,12 +160,12 @@ priv fn job_of(opts: Options, patterns: [str], place: Setting) -> Job fails { Us
             .None
         }))
     }
-    // Matches of `^` count as spanning lines too. Mostly, they can still be
-    // found line by line.
-    let edges: bool = opts.syntax.multiline && re.facts & NL != 0
-    let multiline: bool = opts.syntax.multiline && (re.multiline || pcre.is_some() || opts.syntax.null_data || (edges && (mode == .Json || opts.max_count.is_some())))
-    p.multiline = multiline || edges
     let tracked: bool = (if p.color is .Some(c) { !c.matched.is_empty() } else { false }) || p.column || p.replace.is_some() || p.each || p.only_matching || p.stats || mode == .Json
+    // Matches of `^` count as spanning lines too. If all that matters is
+    // which lines have one, they are still found line by line.
+    let edges: bool = opts.syntax.multiline && re.facts & NL != 0
+    let multiline: bool = opts.syntax.multiline && (re.multiline || pcre.is_some() || opts.engine == .Pcre || opts.syntax.null_data || (edges && (tracked || opts.max_count.is_some() || mode == .Count || mode == .CountMatches)))
+    p.multiline = multiline || edges
     let plain: bool = mode == .Matches && !tracked && p.color.is_none() && !p.heading && !p.byte_offset && !p.null && p.field_match == b":" && p.before == 0 && p.after == 0
         && !p.passthru && p.max_columns.is_none() && !p.trim && p.max_count.is_none() && !p.stop_on_nonmatch && p.eol == 10 && !multiline
     let between: Vec<u8> = []

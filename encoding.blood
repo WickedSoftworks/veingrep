@@ -4,7 +4,7 @@ namespace veingrep
 // https://encoding.spec.whatwg.org, like ripgrep's.
 
 /// Every name of each encoding, its own first.
-priv const LABELS: [str; 41] = [
+priv const LABELS: [str; 40] = [
     "utf-8 unicode-1-1-utf-8 unicode11utf8 unicode20utf8 utf8 x-unicode20utf8",
     "ibm866 866 cp866 csibm866",
     "iso-8859-2 csisolatin2 iso-ir-101 iso8859-2 iso88592 iso_8859-2 iso_8859-2:1987 l2 latin2",
@@ -41,7 +41,6 @@ priv const LABELS: [str; 41] = [
     "iso-2022-jp csiso2022jp",
     "shift_jis csshiftjis ms932 ms_kanji shift-jis sjis windows-31j x-sjis",
     "euc-kr cseuckr csksc56011987 iso-ir-149 korean ks_c_5601-1987 ks_c_5601-1989 ksc5601 ksc_5601 windows-949",
-    "replacement csiso2022kr hz-gb-2312 iso-2022-cn iso-2022-cn-ext iso-2022-kr",
     "utf-16be unicodefffe",
     "utf-16le csunicode iso-10646-ucs-2 ucs-2 unicode unicodefeff utf-16",
     "x-user-defined",
@@ -61,7 +60,7 @@ pub struct Decoder {
 }
 
 @derive(Copy, Eq)
-priv enum Kind { Raw, Single, Gb18030, Big5, EucJp, Iso2022Jp, ShiftJis, EucKr, Replacement, Utf16Be, Utf16Le, UserDefined }
+priv enum Kind { Raw, Utf8, Single, Gb18030, Big5, EucJp, Iso2022Jp, ShiftJis, EucKr, Utf16Be, Utf16Le, UserDefined }
 
 /// The encoding's own name, or `.None` if there is no such encoding.
 priv fn canonical(label: str) -> Option<str> {
@@ -79,7 +78,8 @@ pub fn Decoder.new(label: str) -> Decoder {
     let d = Decoder { marks: true, kind: .Raw, table: [], more: [] }
     let name: str = canonical(label) ?? "auto"
     match name {
-        "auto" | "utf-8" => {},
+        "auto" => {},
+        "utf-8" => d.kind = .Utf8,
         "none" => d.marks = false,
         "gbk" | "gb18030" => { d.kind = .Gb18030; fill(mut d.table, GB18030) },
         "big5" => { d.kind = .Big5; fill(mut d.table, BIG5) },
@@ -87,7 +87,6 @@ pub fn Decoder.new(label: str) -> Decoder {
         "iso-2022-jp" => { d.kind = .Iso2022Jp; fill(mut d.table, JIS0208) },
         "shift_jis" => { d.kind = .ShiftJis; fill(mut d.table, SHIFT_JIS) },
         "euc-kr" => { d.kind = .EucKr; fill(mut d.table, EUC_KR) },
-        "replacement" => d.kind = .Replacement,
         "utf-16be" => d.kind = .Utf16Be,
         "utf-16le" => d.kind = .Utf16Le,
         "x-user-defined" => d.kind = .UserDefined,
@@ -108,19 +107,22 @@ pub fn Decoder.decode(d: Decoder, data: [u8]) -> Option<std.bytes.Bytes> {
     if d.marks {
         if data.starts_with(b"\xFF\xFE") { return .Some(from_utf16(data[2..], true)) }
         if data.starts_with(b"\xFE\xFF") { return .Some(from_utf16(data[2..], false)) }
-        if data.starts_with(b"\xEF\xBB\xBF") { return .None }
+        if data.starts_with(b"\xEF\xBB\xBF") && d.kind != .Raw {
+            let rest = Decoder { marks: false, kind: d.kind, table: d.table.clone(), more: d.more.clone() }
+            return rest.decode(data[3..])
+        }
     }
     match d.kind {
         .Raw => return .None,
+        .Utf8 => {
+            if std.bytes.is_valid_utf8(data) { return .None }
+            return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(std.text.from_utf8_lossy(data))))
+        },
         .Utf16Le => return .Some(from_utf16(data, true)),
         .Utf16Be => return .Some(from_utf16(data, false)),
         _ => {},
     }
     let out = std.bytes.Bytes.with_capacity(data.len() + data.len() / 2)
-    if d.kind == .Replacement {
-        if !data.is_empty() { out.push_str("\u{FFFD}") }
-        return .Some(out)
-    }
     if d.kind == .Iso2022Jp { d.from_iso2022(data, mut out); return .Some(out) }
     let at: u64 = 0
     while at < data.len() {
@@ -259,8 +261,7 @@ priv fn Decoder.from_iso2022(d: Decoder, data: [u8], mut out: std.bytes.Bytes) {
         written = false
         let c: u32 = BAD_CHAR
         at += 1
-        if a == 0x0A { c = 10 }
-        else if a == 0x0E || a == 0x0F || a == 0x1B || a >= 128 {}
+        if a == 0x0E || a == 0x0F || a == 0x1B || a >= 128 {}
         else if set < 2 { c = if set == 1 && a == 0x5C { 0xA5 } else if set == 1 && a == 0x7E { 0x203E } else { a.to_u32() } }
         else if set == 2 { if a >= 0x21 && a <= 0x5F { c = 0xFF61 - 0x21 + a.to_u32() } }
         else if a >= 0x21 && a <= 0x7E && at < data.len() && data[at] != 0x1B {
