@@ -20,6 +20,13 @@ put("t/nonl.txt", "last foo line")
 put("t/empty.txt", "")
 put("t/badutf8.txt", b"caf\xe9 foo bad\nfoo ok \x80\x81\nplain\n")
 put("t/bin.dat", b"foo before\n\x00foo after\n")
+# byte-order marks; e/fffe.txt is the case from Muse's diff_test.py
+enc = "foo one\r\ncafé foo 😀\n\nbar end foo"
+put("e/le.txt", b"\xff\xfe" + enc.encode("utf-16-le")); put("e/be.txt", b"\xfe\xff" + enc.encode("utf-16-be"))
+put("e/odd.txt", b"\xff\xfe" + enc.encode("utf-16-le") + b"\x41"); put("e/nomark.txt", enc.encode("utf-16-le"))
+put("e/lone.txt", b"\xff\xfe\x00\xd8f\0o\0o\0\n\0\x00\xdcx\0"); put("e/nul.txt", b"\xff\xfe" + "foo\0x\n".encode("utf-16-le"))
+put("e/utf8.txt", b"\xef\xbb\xbffoo\nbar\n"); put("e/only16.txt", b"\xff\xfe"); put("e/only8.txt", b"\xef\xbb\xbf")
+put("e/fffe.txt", b"\xff\xfe foo bad() {}\nfoo ok() {}\x80\x81\nplain line\n")
 # nested ignore files at every depth
 put("g/.git/HEAD", "x"); put("g/.gitignore", "*.log\n/build/\ndeepout/\ndd/**\n/p/sub/seen.txt\n")
 put("g/p/.gitignore", "local.txt\nsub/anch.txt\n!keep.log\n")
@@ -31,6 +38,7 @@ put("g/.git/info/exclude", "excluded.txt\n"); put("g/p/excluded.txt", "foo\n"); 
 put("g/br/.gitignore", "[!a]1\n"); put("g/br/a1", "foo\n"); put("g/br/b1", "foo\n")
 big = "".join(f"line {i} foo{i%7} bar\n" for i in range(400000))
 put("big.txt", big + "tail bar")
+put("big16.txt", b"\xff\xfe" + (big + "tail bar").encode("utf-16-le")); put("big8.txt", b"\xef\xbb\xbf" + (big + "tail bar").encode())
 
 def run(argv):
     try:
@@ -72,6 +80,9 @@ cases = [
  ("count", ["-c", "foo"], "t"), ("list", ["-l", "foo"], "t"), ("fixed", ["-F", "a.b"], "t"),
  ("big file literal", ["foo3 bar"], "big.txt"), ("big file alternation", ["foo3 bar$|^tail"], "big.txt"),
  ("big file count", ["-c", "foo[1-3]"], "big.txt"), ("big file no match", ["zzz"], "big.txt"),
+ *[(f"marks {a}", a, "e") for a in (["foo"], ["^foo"], ["-v", "foo"], ["-c", "foo"], ["-l", "foo"], ["é foo ."], ["foo$"], ["-v", "zzz"], ["-vc", "zzz"], ["-c", ""])],
+ *[(f"named {f}", ["foo"], f"e/{f}.txt") for f in ("le", "be", "odd", "nomark", "lone", "nul", "utf8", "only16", "only8", "fffe")],
+ ("big UTF-16 file", ["foo3 bar"], "big16.txt"), ("big UTF-16 anchors", ["^line 0 |^tail"], "big16.txt"), ("big UTF-8 mark", ["-c", "^line 0 "], "big8.txt"),
 ]
 fails = 0
 for c in cases:
