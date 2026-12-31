@@ -14,6 +14,8 @@ pub struct Matcher {
     pub plain: bool = true,
     /// Where each match is matters, not just the line.
     pub spans: bool = false,
+    /// How to write rows, if they are that simple.
+    pub rail: Option<Rail> = .None,
     pub binary: Binary = .Skip,
     pub crlf: bool = false,
     pub multiline: bool = false,
@@ -42,13 +44,15 @@ pub struct Tools {
     /// In the data at hand, there is no needle from the first offset up to
     /// the second, where there is one. Not known yet if they are swapped.
     ahead: (u64, u64),
+    /// Room to use again for the rows of a file.
+    pub rows: std.bytes.Bytes,
 }
 
 const NEWLINE_BYTE: u8 = 10
 const STDIN_NAME: str = "<stdin>"
 
 pub fn Tools.new(m: Matcher) -> Tools {
-    Tools { dfa: Dfa.new(m.re), spans: Spans.new(m.re), pcre: if m.pcre is .Some(p) { .Some(p.scratch()) } else { .None }, gave_up: false, known: [], known_size: 0, ahead: UNSEEN }
+    Tools { dfa: Dfa.new(m.re), spans: Spans.new(m.re), pcre: if m.pcre is .Some(p) { .Some(p.scratch()) } else { .None }, gave_up: false, known: [], known_size: 0, ahead: UNSEEN, rows: std.bytes.Bytes.new() }
 }
 
 const UNSEEN: (u64, u64) = (1u64, 0u64)
@@ -94,6 +98,8 @@ pub fn binary_offset(data: [u8]) -> Option<u64> {
 
 /// Bytes scanned at a time when there is nothing to jump to.
 const PIECE: u64 = 1048576
+/// How many lines to remember between finding and printing them.
+const MOST_KEPT: u64 = 8388608
 
 /// Steps through the lines of `data` that match, as `(start, end)`
 /// without the newline.
@@ -236,6 +242,169 @@ pub fn emit_json(m: Matcher, mut t: Tools, data: [u8], heads: Heads, first_line:
         tally.matches += marks.len()
         line += 1
         done = next
+    }
+    at
+}
+
+/// The matches on the line `data[start..end]`.
+@inline
+priv fn row_marks(m: Matcher, mut t: Tools, data: [u8], start: u64, end: u64, mut marks: Vec<Span>) {
+    marks.clear()
+    line_spans(m, mut t, data, start, end, mut marks)
+    // A match right at the end of the file is on no line.
+    if !marks.is_empty() && marks[marks.len() - 1].start >= std.num.min(end + 1, data.len()) - start { marks.truncate(marks.len() - 1) }
+}
+
+/// How many matches are on the line `data[start..end]`.
+@inline
+@overflow(wrap)
+priv fn count_row(m: Matcher, mut t: Tools, data: [u8], rail: Rail, start: u64, end: u64, mut marks: Vec<Span>) -> u64 {
+    let n: u64 = 0
+    if m.re.literal {
+        let at: u64 = next_needle(m.re, mut t, data, start)
+        while at < end { n += 1; at = next_needle(m.re, mut t, data, at + m.re.needle.len()) }
+        return n
+    }
+    if rail.ends {
+        let row: [u8] = data[start..end]
+        let at: u64 = 0
+        while true {
+            // In the middle of a character, a match may go on from before.
+            if at > 0 && at < row.len() && row[at] & 0xC0u8 == 0x80u8 && !m.re.bytes { break }
+            let .Some(stop) = t.spans.end_before(m.re, row, at, std.u64.MAX) else { return n }
+            n += 1
+            at = stop
+        }
+    }
+    row_marks(m, mut t, data, start, end, mut marks)
+    marks.len()
+}
+
+/// The matching lines in a piece of a file and how many matches they have.
+/// `lines` has them only if it is `whole`: there may be too many.
+pub struct FoundRows { pub lines: Vec<(u64, u64)> = [], pub matches: u64 = 0, pub count: u64 = 0, pub whole: bool = false }
+
+/// Find what `emit_rows` writes. `room` is for how many lines may still be
+/// remembered.
+pub fn find_rows(m: Matcher, mut t: Tools, data: [u8], rail: Rail, room: std.sync.Atomic<u64>) -> FoundRows {
+    // A literal is found again sooner than its lines are remembered.
+    if m.re.literal && m.pcre.is_none() {
+        let n: u64 = count_matches(m, mut t, data, .None)
+        return FoundRows { matches: n, count: n }
+    }
+    let r = FoundRows { whole: true }
+    let marks: Vec<Span> = []
+    let f = Finder.new(mut t, 0)
+    // If there is something to jump to, counting shows whether the line it is
+    // on matches.
+    let quick: bool = rail.ends && can_jump(m.re)
+    let at: u64 = 0
+    while true {
+        let (start, end): (u64, u64) = if quick {
+            let hit: u64 = if at >= data.len() { data.len() } else if m.re.filter is .Some(filter) { filter.next(data, at).0 } else { next_needle(m.re, mut t, data, at) }
+            if hit == data.len() { break }
+            (line_start(data, at, hit, NEWLINE_BYTE), std.bytes.find_byte(data, hit, data.len(), NEWLINE_BYTE))
+        } else { f.step(m, mut t, data) ?? { break } }
+        at = end + 1
+        let n: u64 = count_row(m, mut t, data, rail, start, end, mut marks)
+        if n == 0 && quick { continue }
+        r.matches += n
+        r.count += 1
+        if r.whole { r.lines.push((start, end)) }
+        if r.count % 1024 == 0 && r.whole && room.fetch_add(1024, std.sync.Ordering.Relaxed) >= MOST_KEPT { r.whole = false; r.lines = [] }
+    }
+    r
+}
+
+/// Write a row for every matching line to `out`, whose length is only the
+/// room there is, and return where it ends. `gutter` is the room for line
+/// numbers, or 0 if that is still to be found out. `found` is what
+/// `find_rows` found, if it was asked.
+@overflow(wrap)
+pub fn emit_rows(m: Matcher, mut t: Tools, data: [u8], rail: Rail, path: str, found: FoundRows, width: u64, first_line: u64, mut out: std.bytes.Bytes, mut tally: Tally) -> u64 {
+    let p: Print = m.print
+    let gutter: u64 = width
+    let line: u64 = first_line
+    let done: u64 = 0
+    let at: u64 = 0
+    let marks: Vec<Span> = []
+    // How many digits line numbers have, up to `limit`.
+    let wide: u64 = 1
+    let limit: u64 = 10
+    let nice: bool = rail.nice.is_some()
+    let ends: ((Vec<u8>, u64), (Vec<u8>, u64)) = (([], 0u64), ([], 0u64))
+    let same: u64 = 0
+    let each: u64 = rail.on.1 + rail.off.1
+    // Where the matches are only matters to color them, to cut around them or
+    // for the column.
+    let marked: bool = rail.on.1 > 0 || p.max_columns.is_some() || p.column
+    let counts: bool = nice || p.stats
+    let f = Finder.new(mut t, 0)
+    let i: u64 = 0
+    while true {
+        let (start, end) = if !found.whole { f.step(m, mut t, data) ?? { break } } else if i < found.lines.len() { found.lines[i] } else { break }
+        i += 1
+        if p.line_number && start > done { line += std.bytes.count_byte(data[done..start], NEWLINE_BYTE) }
+        if marked { row_marks(m, mut t, data, start, end, mut marks) }
+        if same == 0 {
+            ends = row_ends(p, rail, path)
+            same = ends.0.1 + ends.1.1 + rail.column.1 + 2 * rail.cut.1 + 160
+        }
+        if found.count == 0 {
+            tally.lines += 1
+            tally.matches += if marked { marks.len() } else if !counts { 0 } else { count_row(m, mut t, data, rail, start, end, mut marks) }
+        }
+        if gutter == 0 && nice { gutter = gutter_of(p, data[start..], line) }
+        let left: u64 = start
+        let right: u64 = end
+        if p.max_columns is .Some(most) {
+            let (a, b) = row_part(data[start..end], 0, end - start, marks, most)
+            left = start + a
+            right = start + b
+        }
+        let most: u64 = same + (right - left) + each * marks.len()
+        make_room(mut out, at, most)
+        let row: [u8] = out.slice_mut(at, at + most)
+        let k: u64 = 0
+        if nice {
+            let _ = lay(mut row, 0, BLANK)
+            k = INDENT
+            if p.line_number {
+                while line >= limit { wide += 1; limit *= 10 }
+                k += gutter - std.num.min(wide, gutter)
+            }
+        }
+        k = lay_part(mut row, k, ends.0)
+        if p.line_number { k = std.text.write_decimal(mut row, k, line) }
+        if p.column && !marks.is_empty() {
+            k = lay_part(mut row, k, rail.column)
+            k = std.text.write_decimal(mut row, k, marks[0].start + 1)
+        }
+        k = lay_part(mut row, k, ends.1)
+        if left > start { k = lay_part(mut row, k, rail.cut) }
+        if rail.on.1 == 0 { k = lay_bytes(mut row, k, data, left, right) } else {
+            let from: u64 = left
+            let lit: bool = false
+            for s in marks {
+                let first: u64 = std.num.max(start + s.start, from)
+                let last: u64 = std.num.min(start + s.end, right)
+                if first >= last { continue }
+                if first > from {
+                    if lit { k = lay_part(mut row, k, rail.off); lit = false }
+                    k = lay_bytes(mut row, k, data, from, first)
+                }
+                if !lit { k = lay_part(mut row, k, rail.on); lit = true }
+                k = lay_bytes(mut row, k, data, first, last)
+                from = last
+            }
+            if lit { k = lay_part(mut row, k, rail.off) }
+            k = lay_bytes(mut row, k, data, from, right)
+        }
+        if right < end { k = lay_part(mut row, k, rail.cut) }
+        row[k] = NEWLINE_BYTE
+        at += k + 1
+        line += 1
+        done = std.num.min(end + 1, data.len())
     }
     at
 }
@@ -415,10 +584,12 @@ pub struct Pager {
     room: std.bytes.Bytes,
     /// The matches on the line at hand.
     marks: Vec<Span>,
+    /// Room for line numbers with `--fancy`, once something was printed.
+    pub gutter: u64,
 }
 
 pub fn Pager.new(line: u64, base: u64) -> Pager {
-    Pager { base, line, counted: 0, shown: 0, owed: 0, any: false, gap: false, done: false, last: .None, blocks: 0, tally: Tally {}, hush: std.u64.MAX, hushed: false, wary: false, quits: false, nul: .None, heads: .None, room: std.bytes.Bytes.new(), marks: [] }
+    Pager { base, line, counted: 0, shown: 0, owed: 0, any: false, gap: false, done: false, last: .None, blocks: 0, tally: Tally {}, hush: std.u64.MAX, hushed: false, wary: false, quits: false, nul: .None, heads: .None, room: std.bytes.Bytes.new(), marks: [], gutter: 0 }
 }
 
 /// For a piece of a file that follows others.
@@ -475,6 +646,7 @@ priv fn Pager.put(mut g: Pager, m: Matcher, mut t: Tools, data: [u8], path: str,
     }
     if !g.any && !hush {
         g.any = true
+        if p.fancy.is_some() { g.gutter = gutter_of(p, data[g.counted..], g.line) }
         if m.mode == .Json { push_begin(mut out, p, path) }
         else if p.heading && p.path { push_path_line(mut out, p, path) }
     }
@@ -524,10 +696,10 @@ priv fn Pager.put(mut g: Pager, m: Matcher, mut t: Tools, data: [u8], path: str,
             at = s.end
         }
         for b in block[at..] { changed.push(b) }
-        push_block(mut out, p, path, changed, moved, spans.len(), matched, g.line, g.base + from)
+        push_block(mut out, p, path, g.gutter, changed, moved, spans.len(), matched, g.line, g.base + from)
         return
     } }
-    push_block(mut out, p, path, block, spans, spans.len(), matched, g.line, g.base + from)
+    push_block(mut out, p, path, g.gutter, block, spans, spans.len(), matched, g.line, g.base + from)
 }
 
 priv fn without_eol(line: [u8], eol: u8) -> [u8] { if !line.is_empty() && line[line.len() - 1] == eol { line[..line.len() - 1] } else { line } }
@@ -557,7 +729,7 @@ priv fn Pager.select(mut g: Pager, m: Matcher, mut t: Tools, data: [u8], path: s
             if start <= g.shown { break }
             start = line_start(data, g.shown, start - 1, p.eol)
         }
-        if (start > g.shown || g.gap) && g.any && m.mode != .Json { if p.context_separator is .Some(sep) { out.push_bytes(sep); end_line(mut out, p) } }
+        if (start > g.shown || g.gap) && g.any && m.mode != .Json { if p.context_separator is .Some(sep) { if g.gutter > 0 { push_gap(mut out, p, g.gutter) } else { out.push_bytes(sep); end_line(mut out, p) } } }
         g.shown = start
         let _ = g.context(m, mut t, data, path, from, std.u64.MAX, mut out)
     }
@@ -685,10 +857,44 @@ pub fn worth_a_look(m: Matcher, data: [u8]) -> bool {
     m.re.needle.is_empty() || std.bytes.find(data, 0, data.len(), m.re.needle) != data.len()
 }
 
+/// How often `needle` is in `data`, one after another.
+@overflow(wrap)
+priv fn count_needles(data: [u8], needle: [u8]) -> u64 {
+    if needle.len() == 1 { return std.bytes.count_byte(data, needle[0]) }
+    let last: u64 = needle.len() - 1
+    let first: simd<u8, 64> = std.simd.u8x64.splat(needle[0])
+    let end: simd<u8, 64> = std.simd.u8x64.splat(needle[last])
+    let n: u64 = 0
+    let at: u64 = 0
+    // Where the next one may start.
+    let free: u64 = 0
+    while at + last + 64 <= data.len() {
+        let maybe: u64 = ((std.simd.u8x64.load_slice(data, at) == first) & (std.simd.u8x64.load_slice(data, at + last) == end)).bitmask()
+        while maybe != 0 {
+            let hit: u64 = at + maybe.trailing_zeros()
+            maybe &= maybe - 1
+            if hit < free { continue }
+            let i: u64 = 1
+            while i < last && data[hit + i] == needle[i] { i += 1 }
+            if i >= last { n += 1; free = hit + last + 1 }
+        }
+        at += 64
+    }
+    at = std.num.max(at, free)
+    while at < data.len() {
+        at = std.bytes.find(data, at, data.len(), needle)
+        if at < data.len() { n += 1; at += last + 1 }
+    }
+    n
+}
+
 /// How many matches there are, on `most` lines at most.
-priv fn count_matches(m: Matcher, mut t: Tools, data: [u8], most: Option<u64>) -> u64 {
+pub fn count_matches(m: Matcher, mut t: Tools, data: [u8], most: Option<u64>) -> u64 {
     let n: u64 = 0
     let spans: Vec<Span> = []
+    if m.re.literal && m.pcre.is_none() && !m.multiline && !m.crlf && most.is_none() {
+        return count_needles(data, m.re.needle)
+    }
     if m.multiline {
         all_spans(m, mut t, data, mut spans)
         // As above, one at the end of the file is on no line.
@@ -772,6 +978,7 @@ pub fn push_summary(m: Matcher, path: str, n: u64, mut out: std.bytes.Bytes) {
         return
     }
     if n == 0 && !p.include_zero { return }
+    if p.fancy.is_some() { push_count(mut out, p, path, n); return }
     if p.path {
         push_path(mut out, p, path)
         if p.null { out.push_byte(0) } else { out.push_bytes(p.field_match) }
@@ -799,6 +1006,8 @@ pub struct Outcome {
     /// The JSON message that ends a file is due.
     pub begun: bool = false,
     pub binary: Option<u64> = .None,
+    /// The line above the rows is there.
+    pub titled: bool = false,
     pub tally: Tally = Tally {},
 }
 
@@ -868,6 +1077,22 @@ pub fn search_text(m: Matcher, mut t: Tools, whole: [u8], path: str, explicit: b
     o.tally.searched = data.len()
     if m.mode == .Matches || m.mode == .Json {
         let before: u64 = out.len()
+        if nul.is_none() && m.rail is .Some(rail) {
+            let rows: std.bytes.Bytes = std.mem.replace(mut t.rows, std.bytes.Bytes.new())
+            let size: u64 = emit_rows(m, mut t, data, rail, path, FoundRows {}, 0, 1, mut rows, mut o.tally)
+            if size > 0 {
+                o.found = true
+                o.titled = m.print.path && m.print.fancy.is_some()
+                o.tally.files_matched = 1
+                if o.titled { push_title(mut out, m.print, path, o.tally, false) }
+                else if m.print.heading && m.print.path { push_path_line(mut out, m.print, path) }
+                out.push_bytes(rows.view_range(0, size))
+                // Like ripgrep, count headings but not what `--fancy` adds.
+                if m.print.stats { o.tally.printed = printed_size(m.print, if o.titled { rows.view_range(0, size) } else { out.view_of()[before..] }) }
+            }
+            t.rows = move rows
+            return o
+        }
         if nul.is_none() && m.plain {
             emit_lines(m, mut t, data, row_prefix(m, path), 1, mut out)
             o.found = out.len() > before
@@ -928,11 +1153,26 @@ pub fn nul_as_newline(data: [u8]) -> Vec<u8> {
 }
 
 pub fn push_binary(mut out: std.bytes.Bytes, p: Print, path: str, at: u64, skipped: bool) {
-    if p.path { push_path(mut out, p, path); out.push_str(": ") }
+    if p.fancy.is_some() { out.push_str("  ") } else if p.path { push_path(mut out, p, path); out.push_str(": ") }
     out.push_str(if skipped { "WARNING: stopped searching binary file after match" } else { "binary file matches" })
     out.push_str(" (found \"\\0\" byte around offset ")
     out.push_u64(at)
     out.push_str(")\n")
+}
+
+test "counting needles" {
+    let hay: Vec<u8> = []
+    for i in 0u64..200 { for b in b"aaa_ab_" { hay.push(b) } }
+    assert count_needles(hay, b"a") == 800 && count_needles(hay, b"aa") == 200 && count_needles(hay, b"ab") == 200
+    assert count_needles(hay, b"_ab_aaa") == 199 && count_needles(hay, b"ba") == 0 && count_needles([], b"ab") == 0
+    // In every place, also at the end.
+    for n in 0u64..150 {
+        let v: Vec<u8> = Vec.filled<u8>(n, 'x')
+        for b in b"needle" { v.push(b) }
+        assert count_needles(v, b"needle") == 1 && count_needles(v[..v.len() - 1], b"needle") == 0
+        for b in b"needle" { v.push(b) }
+        assert count_needles(v, b"needle") == 2
+    }
 }
 
 test "needles near and far" {
