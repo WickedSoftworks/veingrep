@@ -5,319 +5,152 @@ namespace veingrep
 // state at a time as the input needs it. Every input byte costs one
 // table step whatever the pattern, so nothing can backtrack.
 //
-// A match never crosses a newline, so the only question is which lines
-// match. That lets one scan run over a whole file.
+// There are two questions. "Which lines match?" does not care where on
+// the line, and one scan can run over a whole file (`Dfa.scan`,
+// `Dfa.matching_lines`). "Where exactly?" takes a scan forward to the end
+// of the match and one backward to its start (`Spans`).
 
-/// Error raised when a pattern cannot be compiled.
-@derive(Copy, Eq)
-pub enum RegexError {
-    BadPattern,
-    TooBig,
-}
-
-/// Inclusive range of Unicode scalars.
-@derive(Copy)
-pub struct Range {
-    pub lo: u32,
-    pub hi: u32,
-}
-
-/// `\d`, `\w` and `\s`. Upper-case escapes set `negated`.
-@derive(Copy, Eq)
-pub enum Kind {
-    Digit,
-    Word,
-    Space,
-}
-
-@derive(Copy)
-pub struct KindItem {
-    pub kind: Kind,
-    pub negated: bool,
-}
-
-pub struct CharSet {
-    pub ranges: Vec<Range>,
-    pub kinds: Vec<KindItem>,
-    pub negated: bool,
-}
-
-/// Zero-width conditions. `WordStart`/`WordEnd` are the two one-sided
-/// checks that `-w` needs.
-@derive(Copy, Eq)
-pub enum Look {
-    LineStart,
-    LineEnd,
-    Boundary,
-    NotBoundary,
-    WordStart,
-    WordEnd,
-}
-
-/// Parsed pattern.
-pub enum Node {
-    Char(u32),
-    Any,
-    Set(CharSet),
-    At(Look),
-    Concat(Vec<Node>),
-    Alt(Vec<Node>),
-    Repeat(Node, u64, Option<u64>),
-}
+/// Up to 0x10FFFF this is a scalar, then come the end of the input and a
+/// byte that is not valid UTF-8, which no instruction matches.
+const INVALID: u32 = 0x110001
+/// `Regex.eol` when lines mean nothing to the pattern.
+const NO_EOL: u32 = 0x110002
+const MAX_INSTS: u64 = 1000000
 
 @derive(Copy)
 pub enum Inst {
     Match,
     Char(u32, u32),
-    Any(u32),
     Set(u32, u32),
-    At(Look, u32),
+    /// The mask says which of the facts below makes a word character.
+    At(Look, u32, u32),
+    /// The first way is preferred.
     Split(u32, u32),
+    /// Note the position in this slot.
+    Save(u32, u32),
+}
+
+pub struct CharSet {
+    /// The part below 128 as a bitmap.
+    pub ascii: [u64; 2],
+    pub ranges: Vec<Range>,
 }
 
 /// A compiled pattern. Read-only, so parallel workers share one.
 pub struct Regex {
     pub insts: Vec<Inst>,
-    pub sets: Vec<CharSet>,
     pub start: u32,
-    pub ignore_case: bool,
+    /// The same pattern read from right to left.
+    pub back: Vec<Inst>,
+    pub back_start: u32,
+    pub sets: Vec<CharSet>,
+    /// The character that ends a line, which no match contains.
+    pub eol: u32,
+    /// Matches may span lines.
+    pub multiline: bool,
+    /// The input is read byte by byte, not as UTF-8.
+    pub bytes: bool,
+    /// The facts about neighbouring characters that `At` asks for.
+    pub facts: u32,
+    /// Word characters above ASCII, if `facts` needs them.
+    pub words: Vec<Range>,
     /// Bytes that every matching line contains (empty when unknown).
     pub needle: Vec<u8>,
     /// The pattern is exactly `needle`: finding it is the whole match.
     pub literal: bool,
+    /// The length of every match in bytes, if they are all the same.
+    pub width: Option<u64>,
     /// Finds where a match may start when there is no needle.
     pub filter: Option<Filter>,
+    pub groups: u32,
+    pub names: Vec<(str, u32)>,
 }
 
-@derive(Copy)
-pub struct Syntax {
-    pub fixed: bool = false,
-    pub ignore_case: bool = false,
-    pub word: bool = false,
-}
-
-const MAX_INSTS: u64 = 50000
-const MAX_DEPTH: u64 = 200
-const NEWLINE: u32 = 10
-/// Stands for the end of input.
-const END: u32 = 0x110000
-/// Stands for a byte that is not valid UTF-8: no atom matches it.
-const INVALID: u32 = 0x110001
-
-/// Compile `pattern`.
-pub fn compile(pattern: str, syntax: Syntax) -> Regex fails { RegexError } {
-    let root: Node = if syntax.fixed { .Concat(literal_nodes(pattern)) } else {
-        let p = Parser { chars: scalars(pattern), at: 0, depth: 0 }
-        let node: Node = parse_alt(mut p)?
-        if p.at != p.chars.len() { fail .BadPattern }
-        node
+/// Compile `patterns`; a match of any of them counts, earlier ones first.
+pub fn compile(patterns: [str], s: Syntax) -> Regex fails { BadPattern } {
+    let icase: bool = s.ignore_case
+    let (root, parser) = parse_all(patterns, s, icase)?
+    if s.smart_case && !icase && parser.literal && !parser.upper {
+        let (again, second) = parse_all(patterns, s, true)?
+        root = again.clone()
+        parser = second
+    }
+    // Without `-U`, or if no match could span lines anyway, lines can be
+    // searched on their own, which is much faster.
+    let eol: u32 = if s.null_data { 0 } else { 10 }
+    let multiline: bool = s.multiline && (may_contain(root, eol) || looks_at_text(root))
+    if !s.multiline {
+        root = keep_off(root, eol)?
+        if s.crlf && !s.null_data { root = keep_off(root, 13)? }
     }
     let needle: Vec<u8> = []
-    let whole: bool = false
-    if !syntax.ignore_case {
-        whole = required_literal(root, mut needle) && !needle.is_empty() && !syntax.word
+    let whole: bool = required_literal(root, mut needle) && !needle.is_empty() && !s.word && !s.line && !s.captures
+    if s.word { root = .Concat([.At(.HalfStart, !s.unicode), root, .At(.HalfEnd, !s.unicode)]) }
+    if s.line { root = .Concat([.At(if s.crlf { .CrlfStart } else { .LineStart }, false), root, .At(if s.crlf { .CrlfEnd } else { .LineEnd }, false)]) }
+    let re = Regex {
+        insts: [.Match], start: 0, back: [.Match], back_start: 0, sets: [], eol: if multiline { NO_EOL } else { eol }, multiline,
+        bytes: has_bytes(root), facts: 0, words: [], needle, literal: whole, width: fixed_width(root), filter: .None,
+        groups: parser.groups, names: parser.names.clone(),
     }
-    if syntax.word { root = .Concat([.At(.WordStart), root, .At(.WordEnd)]) }
-    let re = Regex { insts: [.Match], sets: [], start: 0, ignore_case: syntax.ignore_case, needle, literal: whole, filter: .None }
-    re.start = emit(mut re, root, 0)?
-    if re.needle.is_empty() { re.filter = Filter.of(re) }
+    let code = Code { insts: [.Match], sets: [], bytes: re.bytes, back: false, captures: s.captures }
+    re.start = emit(mut code, root, 0)?
+    let back = Code { insts: [.Match], sets: code.sets.clone(), bytes: re.bytes, back: true, captures: false }
+    re.back_start = emit(mut back, root, 0)?
+    re.insts = code.insts.clone()
+    re.back = back.insts.clone()
+    for ranges in back.sets { re.sets.push(CharSet.of(ranges)) }
+    for i in re.insts { if i is .At(look, mask, _) { re.facts |= facts_for(look, mask) } }
+    if re.facts & WORD != 0 { re.words = word_ranges(s.dialect) }
+    if (re.needle.is_empty() || multiline) && !s.null_data { re.filter = Filter.of(re) }
     re
 }
 
-priv fn scalars(s: str) -> Vec<u32> {
-    let out: Vec<u32> = []
-    for c in s.chars() {
-        let v: u32 = c
-        out.push(v)
+priv fn parse_all(patterns: [str], s: Syntax, icase: bool) -> (Node, Parser) fails { BadPattern } {
+    let parser: Parser = Parser.new(if patterns.is_empty() { "" } else { patterns[0] }, s, icase)
+    let roots: Vec<Node> = [parser.parse(s.fixed)?]
+    for i in 1..std.num.max(patterns.len(), 1) {
+        parser.restart(patterns[i], s, icase)
+        roots.push(parser.parse(s.fixed)?)
     }
-    out
+    // No pattern at all matches nothing.
+    if patterns.is_empty() { return (.Set([]), parser) }
+    (if roots.len() == 1 { roots[0].clone() } else { .Alt(roots) }, parser)
 }
 
-priv fn literal_nodes(s: str) -> Vec<Node> {
-    let out: Vec<Node> = []
-    for c in scalars(s) { out.push(.Char(c)) }
-    out
-}
-
-// ---- parser ----------------------------------------------------------
-
-priv struct Parser {
-    chars: Vec<u32>,
-    at: u64,
-    depth: u64,
-}
-
-priv fn peek(p: Parser) -> u32 { if p.at < p.chars.len() { p.chars[p.at] } else { END } }
-
-priv fn eat(mut p: Parser, c: u32) -> bool {
-    if peek(p) != c { return false }
-    p.at += 1
-    true
-}
-
-/// alt := concat ('|' concat)*
-priv fn parse_alt(mut p: Parser) -> Node fails { RegexError } {
-    p.depth += 1
-    if p.depth > MAX_DEPTH { fail .TooBig }
-    let branches: Vec<Node> = []
-    branches.push(parse_concat(mut p)?)
-    while eat(mut p, '|') { branches.push(parse_concat(mut p)?) }
-    p.depth -= 1
-    if branches.len() == 1 { branches[0].clone() } else { .Alt(branches) }
-}
-
-/// concat := repeat*, up to '|', ')' or the end
-priv fn parse_concat(mut p: Parser) -> Node fails { RegexError } {
-    let items: Vec<Node> = []
-    while true {
-        let c: u32 = peek(p)
-        if c == END || c == '|' || c == ')' { break }
-        items.push(parse_repeat(mut p)?)
+/// What a match of `node` could be made of is not always UTF-8.
+priv fn has_bytes(node: Node) -> bool {
+    match node {
+        .Bytes(_) => true,
+        .Concat(items) => { for item in items { if has_bytes(item) { return true } }; false },
+        .Alt(items) => { for item in items { if has_bytes(item) { return true } }; false },
+        .Repeat(inner, _, _, _) => has_bytes(inner),
+        .Group(inner, _) => has_bytes(inner),
+        _ => false,
     }
-    .Concat(items)
 }
 
-/// repeat := atom ('*' | '+' | '?' | '{n}' | '{n,}' | '{n,m}')*
-/// A lazy `?` suffix parses as one more optional repeat, which is the
-/// same thing when only "does it match" matters.
-priv fn parse_repeat(mut p: Parser) -> Node fails { RegexError } {
-    let node: Node = parse_atom(mut p)?
-    while true {
-        if eat(mut p, '*') { node = .Repeat(node, 0, .None) }
-        else if eat(mut p, '+') { node = .Repeat(node, 1, .None) }
-        else if eat(mut p, '?') { node = .Repeat(node, 0, .Some(1)) }
-        else if eat(mut p, '{') {
-            let lo: u64 = parse_number(mut p)?
-            let hi: Option<u64> = .Some(lo)
-            if eat(mut p, ',') { hi = if peek(p) == '}' { .None } else { .Some(parse_number(mut p)?) }  }
-            if !eat(mut p, '}') { fail .BadPattern }
-            if hi is .Some(h) { if h < lo { fail .BadPattern } }
-            node = .Repeat(node, lo, hi)
-        } else { break }
+priv fn fixed_width(node: Node) -> Option<u64> {
+    match node {
+        .Char(c) => .Some(utf8_len(c)),
+        .Set(set) => if !set.is_empty() && utf8_len(set[0].lo) == utf8_len(set[set.len() - 1].hi) { .Some(utf8_len(set[0].lo)) } else { .None },
+        .Bytes(_) => .Some(1),
+        .At(_, _) => .Some(0),
+        .Concat(items) => {
+            let n: u64 = 0
+            for item in items { if fixed_width(item) is .Some(w) { n += w } else { return .None } }
+            .Some(n)
+        },
+        .Alt(items) => {
+            let first: Option<u64> = fixed_width(items[0])
+            for item in items { if fixed_width(item) != first { return .None } }
+            first
+        },
+        .Repeat(inner, least, most, _) => if most == .Some(least) { if fixed_width(inner) is .Some(w) { .Some(w * least) } else { .None } } else { .None },
+        .Group(inner, _) => fixed_width(inner),
     }
-    node
 }
 
-priv fn parse_number(mut p: Parser) -> u64 fails { RegexError } {
-    let from: u64 = p.at
-    let n: u64 = 0
-    while peek(p) >= '0' && peek(p) <= '9' {
-        n = n * 10 + (peek(p) - '0').to_u64()
-        if n > MAX_INSTS { fail .TooBig }
-        p.at += 1
-    }
-    if p.at == from { fail .BadPattern }
-    n
-}
-
-priv fn parse_atom(mut p: Parser) -> Node fails { RegexError } {
-    let c: u32 = peek(p)
-    p.at += 1
-    if c == '(' {
-        if eat(mut p, '?') { if !eat(mut p, ':') { fail .BadPattern } }
-        let inner: Node = parse_alt(mut p)?
-        if !eat(mut p, ')') { fail .BadPattern }
-        return inner
-    }
-    if c == '[' { return .Set(parse_set(mut p)?) }
-    if c == '.' { return .Any }
-    if c == '^' { return .At(.LineStart) }
-    if c == '$' { return .At(.LineEnd) }
-    if c == '*' || c == '+' || c == '?' || c == '{' { fail .BadPattern }
-    if c != '\\' { return .Char(c) }
-    if peek(p) == 'b' { p.at += 1; return .At(.Boundary) }
-    if peek(p) == 'B' { p.at += 1; return .At(.NotBoundary) }
-    if parse_kind(mut p) is .Some(k) { return .Set(CharSet { ranges: [], kinds: [k], negated: false }) }
-    .Char(parse_escape(mut p)?)
-}
-
-/// `\d \w \s \D \W \S`, with the backslash already consumed.
-priv fn parse_kind(mut p: Parser) -> Option<KindItem> {
-    let c: u32 = peek(p)
-    let item: KindItem =
-        if c == 'd' { KindItem { kind: .Digit, negated: false } }
-        else if c == 'w' { KindItem { kind: .Word, negated: false } }
-        else if c == 's' { KindItem { kind: .Space, negated: false } }
-        else if c == 'D' { KindItem { kind: .Digit, negated: true } }
-        else if c == 'W' { KindItem { kind: .Word, negated: true } }
-        else if c == 'S' { KindItem { kind: .Space, negated: true } }
-        else { return .None }
-    p.at += 1
-    .Some(item)
-}
-
-/// A single-character escape, with the backslash already consumed.
-/// Unknown letters and digits are errors rather than guesses.
-priv fn parse_escape(mut p: Parser) -> u32 fails { RegexError } {
-    let c: u32 = peek(p)
-    if c == END { fail .BadPattern }
-    p.at += 1
-    if c == 'n' { return 10 }
-    if c == 't' { return 9 }
-    if c == 'r' { return 13 }
-    if c == 'f' { return 12 }
-    if c == 'v' { return 11 }
-    if c == 'a' { return 7 }
-    if c == 'x' {
-        let braced: bool = eat(mut p, '{')
-        let v: u32 = 0
-        let n: u64 = 0
-        while n < (if braced { 6 } else { 2 }) {
-            let d: u32 = hex_value(peek(p))
-            if d > 15 { break }
-            v = v * 16 + d
-            p.at += 1
-            n += 1
-        }
-        if n == 0 || (!braced && n != 2) { fail .BadPattern }
-        if braced && !eat(mut p, '}') { fail .BadPattern }
-        return v
-    }
-    if c < 128 && std.text.is_ascii_alpha(c.to_u8()) { fail .BadPattern }
-    if c >= '0' && c <= '9' { fail .BadPattern }
-    c
-}
-
-priv fn hex_value(c: u32) -> u32 {
-    if c >= '0' && c <= '9' { c - '0' }
-    else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
-    else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
-    else { 99 }
-}
-
-/// '[' '^'? item+ ']', with the '[' already consumed.
-priv fn parse_set(mut p: Parser) -> CharSet fails { RegexError } {
-    let set = CharSet { ranges: [], kinds: [], negated: eat(mut p, '^') }
-    let first: bool = true
-    while first || peek(p) != ']' {
-        first = false
-        if peek(p) == END { fail .BadPattern }
-        // Nested sets, `[:alpha:]` and `&&` are not supported.
-        if peek(p) == '[' || (peek(p) == '&' && p.at + 1 < p.chars.len() && p.chars[p.at + 1] == '&') { fail .BadPattern }
-        if eat(mut p, '\\') {
-            if parse_kind(mut p) is .Some(k) { set.kinds.push(k); continue }
-            p.at -= 1
-        }
-        let lo: u32 = parse_set_char(mut p)?
-        let hi: u32 = lo
-        if peek(p) == '-' && p.at + 1 < p.chars.len() && p.chars[p.at + 1] != ']' {
-            p.at += 1
-            hi = parse_set_char(mut p)?
-            if hi < lo { fail .BadPattern }
-        }
-        set.ranges.push(Range { lo, hi })
-    }
-    p.at += 1
-    set
-}
-
-priv fn parse_set_char(mut p: Parser) -> u32 fails { RegexError } {
-    if eat(mut p, '\\') { return parse_escape(mut p)? }
-    let c: u32 = peek(p)
-    if c == END { fail .BadPattern }
-    p.at += 1
-    c
-}
+priv fn utf8_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
 
 // ---- required literal ------------------------------------------------
 
@@ -333,7 +166,6 @@ priv fn required_literal(node: Node, mut best: Vec<u8>) -> bool {
 priv fn literal_runs(node: Node, mut run: Vec<u8>, mut best: Vec<u8>) -> bool {
     match node {
         .Char(c) => {
-            if c == NEWLINE { return false }
             push_utf8(mut run, c)
             true
         },
@@ -344,18 +176,19 @@ priv fn literal_runs(node: Node, mut run: Vec<u8>, mut best: Vec<u8>) -> bool {
             }
             plain
         },
-        .Repeat(inner, min, _) => {
-            // One pass through the body is required when min > 0, but what
+        .Group(inner, _) => literal_runs(inner, mut run, mut best),
+        .Repeat(inner, least, _, _) => {
+            // One pass through the body is required when least > 0, but what
             // follows need not touch it.
             keep_longer(mut best, run)
             run.clear()
-            if min > 0 {
+            if least > 0 {
                 let _ = required_literal(inner, mut best)
             }
             false
         },
         // Zero-width: the characters on either side still touch.
-        .At(_) => false,
+        .At(_, _) => false,
         _ => {
             keep_longer(mut best, run)
             run.clear()
@@ -376,26 +209,43 @@ priv fn push_utf8(mut out: Vec<u8>, c: u32) {
 
 // ---- compiler --------------------------------------------------------
 
+priv struct Code {
+    insts: Vec<Inst>,
+    sets: Vec<Vec<Range>>,
+    bytes: bool,
+    /// Write the pattern from right to left.
+    back: bool,
+    captures: bool,
+}
+
+priv fn push_inst(mut re: Code, inst: Inst) -> u32 fails { BadPattern } {
+    if re.insts.len() >= MAX_INSTS { fail BadPattern { why: "the pattern is too large" } }
+    re.insts.push(inst)
+    (re.insts.len() - 1).to_u32()
+}
+
+priv fn push_set(mut re: Code, set: Vec<Range>, next: u32) -> u32 fails { BadPattern } {
+    if set.len() == 1 && set[0].lo == set[0].hi { return push_inst(mut re, .Char(set[0].lo, next))? }
+    let i: u64 = 0
+    while i < re.sets.len() && re.sets[i] != set { i += 1 }
+    if i == re.sets.len() { re.sets.push(set.clone()) }
+    push_inst(mut re, .Set(i.to_u32(), next))?
+}
+
 /// Add `node` so that it continues at `next`; returns its entry point.
-priv fn emit(mut re: Regex, node: Node, next: u32) -> u32 fails { RegexError } {
+priv fn emit(mut re: Code, node: Node, next: u32) -> u32 fails { BadPattern } {
     match node {
-        .Char(c) => push_inst(mut re, .Char(if re.ignore_case { fold(c) } else { c }, next))?,
-        .Any => push_inst(mut re, .Any(next))?,
-        .Set(set) => {
-            re.sets.push(set.clone())
-            push_inst(mut re, .Set((re.sets.len() - 1).to_u32(), next))?
-        },
-        .At(look) => push_inst(mut re, .At(look, next))?,
+        .Char(c) => if re.bytes && c >= 128 { emit_utf8(mut re, [Range { lo: c, hi: c }], next)? } else { push_inst(mut re, .Char(c, next))? },
+        .Set(set) => if re.bytes && !set.is_empty() && set[set.len() - 1].hi >= 128 { emit_utf8(mut re, set, next)? } else { push_set(mut re, set, next)? },
+        .Bytes(set) => push_set(mut re, set, next)?,
+        .At(look, ascii) => push_inst(mut re, .At(look, if ascii || re.bytes { ASCII_WORD } else { WORD }, next))?,
         .Concat(items) => {
             let at: u32 = next
-            let i: u64 = items.len()
-            while i > 0 {
-                i -= 1
-                at = emit(mut re, items[i], at)?
-            }
+            for i in 0..items.len() { at = emit(mut re, items[if re.back { i } else { items.len() - 1 - i }], at)? }
             at
         },
         .Alt(branches) => {
+            if Trie.of(branches) is .Some(trie) { return emit_trie(mut re, trie, 0, next)? }
             let i: u64 = branches.len() - 1
             let at: u32 = emit(mut re, branches[i], next)?
             while i > 0 {
@@ -405,20 +255,32 @@ priv fn emit(mut re: Regex, node: Node, next: u32) -> u32 fails { RegexError } {
             }
             at
         },
-        .Repeat(inner, min, max) => {
+        .Group(inner, i) => {
+            if !re.captures { return emit(mut re, inner, next)? }
+            let close: u32 = push_inst(mut re, .Save(i * 2 + 1, next))?
+            let body: u32 = emit(mut re, inner, close)?
+            push_inst(mut re, .Save(i * 2, body))?
+        },
+        .Repeat(inner, least, most, lazy) => {
             let at: u32 = next
-            if max is .Some(m) {
-                for _ in min..m {
+            let copies: u64 = least
+            if most is .Some(m) {
+                for _ in least..m {
+                    let size: u64 = re.insts.len()
                     let body: u32 = emit(mut re, inner, at)?
-                    at = push_inst(mut re, .Split(body, next))?
+                    if re.insts.len() == size { break }
+                    at = push_inst(mut re, fork(body, next, lazy))?
                 }
             } else {
+                // `x+`: the body, then a choice between more and going on.
                 let again: u32 = push_inst(mut re, .Split(next, next))?
                 let body: u32 = emit(mut re, inner, again)?
-                re.insts[again.to_u64()] = .Split(body, next)
-                at = again
+                re.insts[again.to_u64()] = fork(body, next, lazy)
+                // `x*` is `(x+)?`, which only differs from a plain loop
+                // when `x` can be empty.
+                at = if least > 0 { copies -= 1; body } else if may_be_empty(inner) { push_inst(mut re, fork(body, next, lazy))? } else { again }
             }
-            for _ in 0..min {
+            for _ in 0..copies {
                 let size: u64 = re.insts.len()
                 at = emit(mut re, inner, at)?
                 // An empty body adds nothing, so stop repeating it.
@@ -429,60 +291,204 @@ priv fn emit(mut re: Regex, node: Node, next: u32) -> u32 fails { RegexError } {
     }
 }
 
-priv fn push_inst(mut re: Regex, inst: Inst) -> u32 fails { RegexError } {
-    if re.insts.len() >= MAX_INSTS { fail .TooBig }
-    re.insts.push(inst)
-    (re.insts.len() - 1).to_u32()
+priv fn fork(body: u32, next: u32, lazy: bool) -> Inst { if lazy { .Split(next, body) } else { .Split(body, next) } }
+
+priv fn may_be_empty(node: Node) -> bool {
+    match node {
+        .Char(_) | .Set(_) | .Bytes(_) => false,
+        .At(_, _) => true,
+        .Concat(items) => { for item in items { if !may_be_empty(item) { return false } }; true },
+        .Alt(items) => { for item in items { if may_be_empty(item) { return true } }; false },
+        .Repeat(inner, least, _, _) => least == 0 || may_be_empty(inner),
+        .Group(inner, _) => may_be_empty(inner),
+    }
+}
+
+/// Characters as their UTF-8 bytes, for input that is read byte by byte.
+priv fn emit_utf8(mut re: Code, set: [Range], next: u32) -> u32 fails { BadPattern } {
+    let runs: Vec<Vec<Range>> = []
+    for r in set { utf8_runs(r.lo, r.hi, mut runs) }
+    let at: Option<u32> = .None
+    for run in runs {
+        let entry: u32 = next
+        for i in 0..run.len() { entry = push_set(mut re, [run[if re.back { i } else { run.len() - 1 - i }]], entry)? }
+        at = .Some(if at is .Some(other) { push_inst(mut re, .Split(entry, other))? } else { entry })
+    }
+    if at is .Some(entry) { entry } else { push_set(mut re, [], next)? }
+}
+
+/// Split `lo..=hi` into pieces whose UTF-8 forms are one byte range after
+/// another.
+priv fn utf8_runs(lo: u32, hi: u32, mut out: Vec<Vec<Range>>) {
+    if lo > hi { return }
+    // Surrogates have no UTF-8 form.
+    if lo < 0xE000 && hi > 0xD7FF {
+        if lo < 0xD800 { utf8_runs(lo, 0xD7FF, mut out) }
+        utf8_runs(std.num.max(lo, 0xE000), hi, mut out)
+        return
+    }
+    for edge in [0x7Fu32, 0x7FF, 0xFFFF] {
+        if lo <= edge && edge < hi {
+            utf8_runs(lo, edge, mut out)
+            utf8_runs(edge + 1, hi, mut out)
+            return
+        }
+    }
+    for i: u32 in 1..4 {
+        let low: u32 = (1u32 << (6 * i)) - 1
+        if hi < 0x80 || lo & ~low == hi & ~low { continue }
+        if lo & low != 0 {
+            utf8_runs(lo, lo | low, mut out)
+            utf8_runs((lo | low) + 1, hi, mut out)
+            return
+        }
+        if hi & low != low {
+            utf8_runs(lo, (hi & ~low) - 1, mut out)
+            utf8_runs(hi & ~low, hi, mut out)
+            return
+        }
+    }
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    push_utf8(mut a, lo)
+    push_utf8(mut b, hi)
+    let run: Vec<Range> = []
+    for i in 0..a.len() { run.push(Range { lo: a[i].to_u32(), hi: b[i].to_u32() }) }
+    out.push(run)
+}
+
+/// Many plain words as a tree of their first letters, so that the start of
+/// a match has a few ways to go on and not thousands. The order of the
+/// words still says which one is preferred.
+priv struct Trie { nodes: Vec<TrieNode> }
+
+priv struct TrieNode {
+    /// What leads here.
+    atom: Node,
+    /// Later nodes, or `.None` for a word that ends here.
+    next: Vec<Option<u64>>,
+}
+
+priv fn Trie.of(branches: [Node]) -> Option<Trie> {
+    if branches.len() < 8 { return .None }
+    let t = Trie { nodes: [TrieNode { atom: .Concat([]), next: [] }] }
+    for b in branches {
+        let .Concat(items) = b else { return .None }
+        let at: u64 = 0
+        for item in items {
+            if !(item is .Char(_) | .Set(_)) { return .None }
+            let found: Option<u64> = .None
+            for n in t.nodes[at].next { if n is .Some(i) { if same(t.nodes[i].atom, item) { found = .Some(i) } } }
+            if found.is_none() {
+                t.nodes.push(TrieNode { atom: item.clone(), next: [] })
+                found = .Some(t.nodes.len() - 1)
+                t.nodes[at].next.push(found)
+            }
+            at = found ?? 0
+        }
+        t.nodes[at].next.push(.None)
+    }
+    .Some(t)
+}
+
+priv fn same(a: Node, b: Node) -> bool {
+    match (a, b) {
+        (.Char(x), .Char(y)) => x == y,
+        (.Set(x), .Set(y)) => x == y,
+        _ => false,
+    }
+}
+
+priv fn emit_trie(mut re: Code, t: Trie, node: u64, next: u32) -> u32 fails { BadPattern } {
+    // From right to left the words start with their ends.
+    let ways: Vec<Option<u64>> = t.nodes[node].next
+    let at: Option<u32> = .None
+    let i: u64 = ways.len()
+    while i > 0 {
+        i -= 1
+        let entry: u32 = if ways[i] is .Some(child) {
+            if re.back { emit_trie_back(mut re, t, child, next)? } else {
+                let rest: u32 = emit_trie(mut re, t, child, next)?
+                emit(mut re, t.nodes[child].atom, rest)?
+            }
+        } else { next }
+        at = .Some(if at is .Some(other) { push_inst(mut re, .Split(entry, other))? } else { entry })
+    }
+    at ?? next
+}
+
+/// Everything below `node`, read from the ends of the words up to it. The
+/// way on from its own letter is shared.
+priv fn emit_trie_back(mut re: Code, t: Trie, node: u64, next: u32) -> u32 fails { BadPattern } {
+    let own: u32 = emit(mut re, t.nodes[node].atom, next)?
+    emit_trie(mut re, t, node, own)?
 }
 
 // ---- character tests -------------------------------------------------
 
-priv fn is_word(c: u32) -> bool {
-    if c < 128 { return c == '_' || std.text.is_ascii_alpha(c.to_u8()) || (c >= '0' && c <= '9') }
-    if c >= END { return false }
-    if c >= 0x300 && c <= 0x36F { return true }
-    if std.text.Char.check(c) is .Some(ch) { std.text.is_alphanumeric(ch) } else { false }
+priv fn CharSet.of(ranges: Vec<Range>) -> CharSet {
+    let set = CharSet { ascii: [0, 0], ranges: ranges.clone() }
+    for c: u32 in 0..128 { if has(ranges, c) { set.ascii[(c / 64).to_u64()] |= 1u64 << (c % 64).to_u64() } }
+    set
 }
 
-priv fn kind_matches(kind: Kind, c: u32) -> bool {
-    match kind {
-        .Digit => c >= '0' && c <= '9',
-        .Word => is_word(c),
-        .Space => {
-            if c < 128 { return c == 32 || (c >= 9 && c <= 13) }
-            if std.text.Char.check(c) is .Some(ch) { std.text.is_whitespace(ch) } else { false }
-        },
-    }
-}
-
-priv fn fold(c: u32) -> u32 {
-    if c < 128 { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
-    if std.text.Char.check(c) is .Some(ch) { std.text.fold_char(ch) } else { c }
-}
-
-priv fn upper(c: u32) -> u32 {
-    if c < 128 { return if c >= 'a' && c <= 'z' { c - 32 } else { c } }
-    if std.text.Char.check(c) is .Some(ch) { std.text.upper_char(ch) } else { c }
-}
-
-priv fn set_has(set: CharSet, c: u32) -> bool {
-    for r in set.ranges { if c >= r.lo && c <= r.hi { return true } }
-    for k in set.kinds { if kind_matches(k.kind, c) != k.negated { return true } }
-    false
-}
-
-priv fn set_matches(set: CharSet, c: u32, ignore_case: bool) -> bool {
-    let hit: bool = set_has(set, c) || (ignore_case && (set_has(set, fold(c)) || set_has(set, upper(c))))
-    hit != set.negated
+pub fn CharSet.has(set: CharSet, c: u32) -> bool {
+    if c < 128 { (set.ascii[(c / 64).to_u64()] >> (c % 64).to_u64()) & 1 == 1 } else { has(set.ranges, c) }
 }
 
 /// Whether the instruction reads character `c`.
 priv fn accepts(re: Regex, pc: u32, c: u32) -> bool {
     match re.insts[pc.to_u64()] {
-        .Char(want, _) => want == (if re.ignore_case { fold(c) } else { c }),
-        .Any(_) => true,
-        .Set(set, _) => set_matches(re.sets[set.to_u64()], c, re.ignore_case),
+        .Char(want, _) => want == c,
+        .Set(set, _) => re.sets[set.to_u64()].has(c),
         _ => false,
+    }
+}
+
+/// Facts about the character on one side of a position. `EDGE` is the
+/// start or end of the text, or of the line where lines stand alone.
+const EDGE: u32 = 1
+const NL: u32 = 2
+const CR: u32 = 4
+const WORD: u32 = 8
+const ASCII_WORD: u32 = 16
+
+priv fn facts_for(look: Look, mask: u32) -> u32 {
+    match look {
+        .LineStart | .LineEnd => EDGE | NL,
+        .CrlfStart | .CrlfEnd => EDGE | NL | CR,
+        .TextStart | .TextEnd => EDGE,
+        _ => mask,
+    }
+}
+
+priv fn facts_of(re: Regex, c: u32) -> u32 {
+    if re.facts == 0 { return 0 }
+    if c == END { return EDGE }
+    if c == 10 { return if re.eol == 10 { NL | EDGE } else { NL } }
+    if c == 13 { return CR }
+    if c == re.eol { return EDGE }
+    if c < 128 { return if c == '_' || std.text.is_ascii_alpha(c.to_u8()) || (c >= '0' && c <= '9') { WORD | ASCII_WORD } else { 0 } }
+    if re.facts & WORD != 0 && c < END && has(re.words, c) { WORD } else { 0 }
+}
+
+priv fn holds(look: Look, mask: u32, left: u32, right: u32) -> bool {
+    let before: bool = left & mask != 0
+    let after: bool = right & mask != 0
+    match look {
+        .LineStart => left & (EDGE | NL) != 0,
+        .LineEnd => right & (EDGE | NL) != 0,
+        // Never between `\r` and `\n`.
+        .CrlfStart => left & (EDGE | NL) != 0 || (left & CR != 0 && right & NL == 0),
+        .CrlfEnd => right & CR != 0 || (right & (EDGE | NL) != 0 && !(left & CR != 0 && right & NL != 0)),
+        .TextStart => left & EDGE != 0,
+        .TextEnd => right & EDGE != 0,
+        .Boundary => before != after,
+        .NotBoundary => before == after,
+        .WordStart => !before && after,
+        .WordEnd => before && !after,
+        .HalfStart => !before,
+        .HalfEnd => !after,
     }
 }
 
@@ -491,32 +497,51 @@ priv fn accepts(re: Regex, pc: u32, c: u32) -> bool {
 /// Table entries below this are not states.
 const UNKNOWN: u32 = 0
 const MATCHED: u32 = 1
+/// Bits of an entry when positions matter: a match ends before this
+/// character, and nothing more can match.
+const ENDS: u32 = 1
+const DEAD: u32 = 2
 /// One table row per state, one entry per byte value.
 const ROW: u64 = 256
 const MAX_STATES: u64 = 4096
-/// Flags stored as the last element of a state's key.
-const AT_LINE_START: u32 = 1
-const AFTER_WORD: u32 = 2
+/// Stands in a state for "a match may also begin here".
+const RESTART: u32 = 0xFFFFFFFF
+
+@derive(Copy, Eq)
+pub enum Goal {
+    /// Which lines match.
+    Lines,
+    /// Where the first match ends, preferring what the pattern prefers.
+    End,
+    /// Where it starts, reading backward: as far as possible.
+    Start,
+}
 
 /// The table for one worker. State `s` is the row at `s * ROW`; row 0 is
 /// unused so that a zero entry can mean "not worked out yet".
 pub struct Dfa {
+    goal: Goal,
     table: Vec<u32>,
     states: Vec<Vec<u32>>,
     ids: Map<Vec<u32>, u32>,
     /// Steps on characters above ASCII, keyed by row and scalar.
     wide: Map<u64, u32>,
     first: u32,
+    /// For `End` and `Start`: the first state for each set of facts about
+    /// what is already behind.
+    firsts: [u32; 32],
     // Scratch space for `step`.
     mark: Vec<u32>,
     round: u32,
     stack: Vec<u32>,
 }
 
-pub fn Dfa.new(re: Regex) -> Dfa {
+pub fn Dfa.new(re: Regex) -> Dfa { Dfa.aim(re, .Lines) }
+
+priv fn Dfa.aim(re: Regex, goal: Goal) -> Dfa {
     let d = Dfa {
-        table: [], states: [], ids: Map.new(), wide: Map.new(), first: 0,
-        mark: Vec.filled<u32>(re.insts.len(), 0), round: 0, stack: [],
+        goal, table: [], states: [], ids: Map.new(), wide: Map.new(), first: 0, firsts: [0u32; 32],
+        mark: Vec.filled<u32>(std.num.max(re.insts.len(), re.back.len()) * 2, 0), round: 0, stack: [],
     }
     reset(mut d, re)
     d
@@ -527,9 +552,10 @@ priv fn reset(mut d: Dfa, re: Regex) {
     d.states.clear()
     d.ids.clear()
     d.wide.clear()
+    d.firsts = [0u32; 32]
     for _ in 0..ROW { d.table.push(UNKNOWN) }
     d.states.push([])
-    d.first = state_id(mut d, [re.start, AT_LINE_START])
+    if d.goal == .Lines { d.first = state_id(mut d, [re.start, EDGE & re.facts]) }
 }
 
 priv fn state_id(mut d: Dfa, move key: Vec<u32>) -> u32 {
@@ -541,53 +567,67 @@ priv fn state_id(mut d: Dfa, move key: Vec<u32>) -> u32 {
     row
 }
 
-/// Work out where state `row` goes on character `c`: `MATCHED`, or the
-/// row of the next state. The state holds the instructions waiting to
-/// run; zero-width checks are settled here, where both sides are known.
+/// Work out where state `row` goes on character `c`. A state holds the
+/// instructions waiting to run, the preferred ones first, then the facts
+/// about the last character; zero-width checks are settled here, where
+/// both sides are known. For `Lines` the answer is `MATCHED` or the row of
+/// the next state, otherwise that row with `ENDS` and `DEAD` added.
 priv fn step(mut d: Dfa, re: Regex, row: u32, c: u32) -> u32 {
     let key: Vec<u32> = d.states[row.to_u64() / ROW].clone()
-    let flags: u32 = key[key.len() - 1]
-    let line_start: bool = flags & AT_LINE_START != 0
-    let before: bool = flags & AFTER_WORD != 0
-    let line_end: bool = c == NEWLINE || c == END
-    let after: bool = is_word(c)
-    let folded: u32 = if re.ignore_case { fold(c) } else { c }
+    let behind: u32 = key[key.len() - 1]
+    let ahead: u32 = facts_of(re, c)
+    let lines: bool = d.goal == .Lines
+    let backward: bool = d.goal == .Start
+    let (left, right) = if backward { (ahead, behind) } else { (behind, ahead) }
+    let stop: bool = c == END || (lines && c == re.eol)
+    let size: u64 = d.mark.len() / 2
+    let ends: u32 = 0
+    let restart: bool = false
     d.round += 1
     let next: Vec<u32> = []
     d.stack.clear()
-    for pc in key.view_of()[..key.len() - 1] { d.stack.push(pc) }
-    while !d.stack.is_empty() {
-        let pc: u32 = d.stack[d.stack.len() - 1]
-        d.stack.truncate(d.stack.len() - 1)
-        if d.mark[pc.to_u64()] == d.round { continue }
-        d.mark[pc.to_u64()] = d.round
-        match re.insts[pc.to_u64()] {
-            .Match => return MATCHED,
-            .Split(a, b) => { d.stack.push(b); d.stack.push(a) },
-            .At(look, to) => {
-                let ok: bool = match look {
-                    .LineStart => line_start,
-                    .LineEnd => line_end,
-                    .Boundary => before != after,
-                    .NotBoundary => before == after,
-                    .WordStart => !before,
-                    .WordEnd => !after,
+    for waiting in key.view_of()[..key.len() - 1] {
+        if waiting == RESTART { restart = true; d.stack.push(re.start) } else { d.stack.push(waiting) }
+        while !d.stack.is_empty() {
+            let pc: u32 = d.stack[d.stack.len() - 1]
+            d.stack.truncate(d.stack.len() - 1)
+            if d.mark[pc.to_u64()] == d.round { continue }
+            d.mark[pc.to_u64()] = d.round
+            let go: Option<u32> = match if backward { re.back[pc.to_u64()] } else { re.insts[pc.to_u64()] } {
+                .Match => {
+                    if lines { return MATCHED }
+                    ends = ENDS
+                    .None
+                },
+                .Split(a, b) => { d.stack.push(b); d.stack.push(a); .None },
+                .Save(_, to) => { d.stack.push(to); .None },
+                .At(look, mask, to) => { if holds(look, mask, left, right) { d.stack.push(to) }; .None },
+                .Char(want, to) => if !stop && c == want { .Some(to) } else { .None },
+                .Set(set, to) => if !stop && c < END && re.sets[set.to_u64()].has(c) { .Some(to) } else { .None },
+            }
+            if go is .Some(to) {
+                if d.mark[size + to.to_u64()] != d.round {
+                    d.mark[size + to.to_u64()] = d.round
+                    next.push(to)
                 }
-                if ok { d.stack.push(to) }
-            },
-            .Char(want, to) => if !line_end && folded == want { next.push(to) },
-            .Any(to) => if !line_end && c != INVALID { next.push(to) },
-            .Set(set, to) => if !line_end && c != INVALID && set_matches(re.sets[set.to_u64()], c, re.ignore_case) { next.push(to) },
+            }
+            // Whatever comes after a complete match is less preferred.
+            if ends != 0 && !backward { d.stack.clear(); restart = false; break }
         }
+        if ends != 0 && !backward { break }
     }
-    if line_end { return d.first }
-    // A match may also begin at the next character.
-    next.push(re.start)
-    next.sort()
-    let uniq: Vec<u32> = []
-    for pc in next { if uniq.is_empty() || uniq[uniq.len() - 1] != pc { uniq.push(pc) } }
-    uniq.push(if after { AFTER_WORD } else { 0 })
-    state_id(mut d, uniq)
+    if lines {
+        if stop { return d.first }
+        // A match may also begin at the next character.
+        if d.mark[size + re.start.to_u64()] != d.round { next.push(re.start) }
+        next.sort()
+    } else {
+        if stop { return ends | DEAD }
+        if restart { next.push(RESTART) }
+        if next.is_empty() { return ends | DEAD }
+    }
+    next.push(ahead & re.facts)
+    state_id(mut d, next) | ends
 }
 
 /// Scan `data[from..to]`, which starts at a line start and ends at a line
@@ -617,7 +657,7 @@ pub fn Dfa.scan(mut d: Dfa, re: Regex, data: [u8], from: u64, to: u64) -> Option
             if next == MATCHED { return .Some(at) }
             at += 1
         } else {
-            let (c, width) = decode(data, at, to)
+            let (c, width) = decode(re, data, at, to)
             next = wide_step(mut d, re, row, c)
             if next == MATCHED { return .Some(at) }
             at += width
@@ -625,7 +665,7 @@ pub fn Dfa.scan(mut d: Dfa, re: Regex, data: [u8], from: u64, to: u64) -> Option
         row = next
     }
     // The last line may have no newline.
-    if to > from && data[to - 1] == 10u8 { return .None }
+    if to > from && data[to - 1] == re.eol.to_u8() { return .None }
     if step(mut d, re, row, END) == MATCHED { .Some(to) } else { .None }
 }
 
@@ -635,9 +675,9 @@ pub fn Dfa.scan(mut d: Dfa, re: Regex, data: [u8], from: u64, to: u64) -> Option
 /// this way a core has four lookups under way instead of one.
 @overflow(wrap)
 pub fn Dfa.matching_lines(mut d: Dfa, re: Regex, data: [u8]) -> Vec<(u64, u64)> {
-    let e0: u64 = part_end(data, data.len() / 4)
-    let e1: u64 = part_end(data, std.num.max(e0, data.len() / 2))
-    let e2: u64 = part_end(data, std.num.max(e1, data.len() / 4 * 3))
+    let e0: u64 = part_end(re, data, data.len() / 4)
+    let e1: u64 = part_end(re, data, std.num.max(e0, data.len() / 2))
+    let e2: u64 = part_end(re, data, std.num.max(e1, data.len() / 4 * 3))
     let e3: u64 = data.len()
     let a0: u64 = 0
     let a1: u64 = e0
@@ -706,9 +746,9 @@ pub fn Dfa.matching_lines(mut d: Dfa, re: Regex, data: [u8]) -> Vec<(u64, u64)> 
     hits
 }
 
-/// Just past the first newline at or after `at`.
-priv fn part_end(data: [u8], at: u64) -> u64 {
-    std.num.min(std.bytes.find_byte(data, at, data.len(), 10u8) + 1, data.len())
+/// Just past the first line end at or after `at`.
+priv fn part_end(re: Regex, data: [u8], at: u64) -> u64 {
+    std.num.min(std.bytes.find_byte(data, at, data.len(), re.eol.to_u8()) + 1, data.len())
 }
 
 priv fn Dfa.key(d: Dfa, row: u32) -> Vec<u32> { d.states[row.to_u64() / ROW].clone() }
@@ -724,15 +764,15 @@ priv fn Dfa.advance(mut d: Dfa, re: Regex, data: [u8], floor: u64, at: u64, to: 
             next = step(mut d, re, row, b.to_u32())
             d.table[row.to_u64() + b.to_u64()] = next
         } else {
-            let (c, n) = decode(data, at, to)
+            let (c, n) = decode(re, data, at, to)
             width = n
             next = wide_step(mut d, re, row, c)
         }
     }
     if next != MATCHED { return (at + width, next) }
     let start: u64 = at
-    while start > floor && data[start - 1] != 10u8 { start -= 1 }
-    let end: u64 = std.bytes.find_byte(data, at, to, 10u8)
+    while start > floor && data[start - 1] != re.eol.to_u8() { start -= 1 }
+    let end: u64 = std.bytes.find_byte(data, at, to, re.eol.to_u8())
     hits.push((start, end))
     (std.num.min(end + 1, to), d.first)
 }
@@ -759,11 +799,11 @@ priv fn Dfa.finish(mut d: Dfa, re: Regex, data: [u8], floor: u64, from: u64, to:
     }
     // Only the last line of the data can lack a newline. If it matched
     // above, it is already recorded.
-    if to == floor || data[to - 1] == 10u8 { return }
+    if to == floor || data[to - 1] == re.eol.to_u8() { return }
     if !hits.is_empty() && hits[hits.len() - 1].1 == to { return }
     if step(mut d, re, row, END) == MATCHED {
         let start: u64 = to
-        while start > floor && data[start - 1] != 10u8 { start -= 1 }
+        while start > floor && data[start - 1] != re.eol.to_u8() { start -= 1 }
         hits.push((start, to))
     }
 }
@@ -779,8 +819,9 @@ priv fn wide_step(mut d: Dfa, re: Regex, row: u32, c: u32) -> u32 {
 }
 
 /// Decode one scalar; a malformed byte comes back as `INVALID`, width 1.
-priv fn decode(data: [u8], at: u64, to: u64) -> (u32, u64) {
+priv fn decode(re: Regex, data: [u8], at: u64, to: u64) -> (u32, u64) {
     let b0: u32 = data[at].to_u32()
+    if b0 < 128 || re.bytes { return (b0, 1) }
     let width: u64 = if b0 >= 0xF0 { 4 } else if b0 >= 0xE0 { 3 } else { 2 }
     if b0 < 0xC2 || b0 > 0xF4 || at + width > to { return (INVALID, 1) }
     let c: u32 = b0 & (if width == 2 { 0x1F } else if width == 3 { 0x0F } else { 0x07 })
@@ -793,11 +834,176 @@ priv fn decode(data: [u8], at: u64, to: u64) -> (u32, u64) {
     (c, width)
 }
 
+/// Decode the scalar that ends before `at`.
+priv fn decode_before(re: Regex, data: [u8], at: u64) -> (u32, u64) {
+    let b: u32 = data[at - 1].to_u32()
+    if b < 128 || re.bytes { return (b, 1) }
+    let start: u64 = at - 1
+    while start > 0 && at - start < 4 && data[start] & 0xC0 == 0x80 { start -= 1 }
+    let (c, width) = decode(re, data, start, at)
+    if start + width == at { (c, width) } else { (INVALID, 1) }
+}
+
+// ---- where the matches are -------------------------------------------
+
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Finds the exact place of matches. One per worker.
+pub struct Spans {
+    ahead: Dfa,
+    back: Dfa,
+}
+
+pub fn Spans.new(re: Regex) -> Spans { Spans { ahead: Dfa.aim(re, .End), back: Dfa.aim(re, .Start) } }
+
+/// The state to start from, given the character already behind.
+priv fn first_row(mut d: Dfa, re: Regex, behind: u32) -> u32 {
+    let facts: u32 = facts_of(re, behind) & re.facts
+    let known: u32 = d.firsts[facts.to_u64()]
+    if known != 0 { return known }
+    let row: u32 = state_id(mut d, [if d.goal == .End { RESTART } else { re.back_start }, facts])
+    d.firsts[facts.to_u64()] = row
+    row
+}
+
+/// The entry for one character, worked out if it is missing. The table may
+/// start again, so the row to go on from is part of the answer.
+priv fn entry(mut d: Dfa, re: Regex, row: u32, c: u32) -> u32 {
+    let from: u32 = row
+    if d.states.len() > MAX_STATES {
+        let key: Vec<u32> = d.key(row)
+        reset(mut d, re)
+        from = state_id(mut d, key)
+    }
+    if c >= 128 && !re.bytes || c >= 256 { return wide_step(mut d, re, from, c) }
+    let known: u32 = d.table[from.to_u64() + c.to_u64()]
+    if known != UNKNOWN { return known }
+    let next: u32 = step(mut d, re, from, c)
+    d.table[from.to_u64() + c.to_u64()] = next
+    next
+}
+
+/// The first match in `hay` that starts at or after `from`.
+@overflow(wrap)
+pub fn Spans.find(mut s: Spans, re: Regex, hay: [u8], from: u64) -> Option<Span> {
+    if re.literal {
+        let hit: u64 = std.bytes.find(hay, from, hay.len(), re.needle)
+        return if hit == hay.len() { .None } else { .Some(Span { start: hit, end: hit + re.needle.len() }) }
+    }
+    let at: u64 = from
+    let found: Option<u64> = .None
+    // In a whole file, skip to where a match may start.
+    let jump: bool = re.multiline && re.filter.is_some()
+    let row: u32 = 0
+    let dead: bool = false
+    while true {
+        if jump { if re.filter is .Some(filter) {
+            let (hit, _) = filter.next(hay, at)
+            at = hit
+        } }
+        row = first_row(mut s.ahead, re, if at == 0 { END } else { decode_before(re, hay, at).0 })
+        let idle: u32 = row
+        let steps: u64 = 0
+        while at < hay.len() {
+            let b: u8 = hay[at]
+            let next: u32 = s.ahead.table[row.to_u64() + b.to_u64()]
+            let width: u64 = 1
+            if next == UNKNOWN {
+                if b < 128 || re.bytes { next = entry(mut s.ahead, re, row, b.to_u32()) } else {
+                    let (c, n) = decode(re, hay, at, hay.len())
+                    width = n
+                    next = entry(mut s.ahead, re, row, c)
+                }
+            }
+            if next & 3 != 0 {
+                if next & ENDS != 0 { found = .Some(at) }
+                if next & DEAD != 0 { dead = true; break }
+                next &= ~3u32
+            }
+            row = next
+            at += width
+            steps += 1
+            // Nothing begun: jump again.
+            if jump && steps > 16 && row == idle && found.is_none() { break }
+        }
+        if dead || at >= hay.len() || !jump { break }
+        if row != idle { break }
+    }
+    if !dead { if entry(mut s.ahead, re, row, END) & ENDS != 0 { found = .Some(hay.len()) } }
+    let .Some(end) = found else { return .None }
+    if re.width is .Some(w) { return .Some(Span { start: end - w, end }) }
+    .Some(Span { start: s.start_of(re, hay, from, end), end })
+}
+
+/// The leftmost start, not before `from`, of a match that ends at `end`.
+@overflow(wrap)
+priv fn Spans.start_of(mut s: Spans, re: Regex, hay: [u8], from: u64, end: u64) -> u64 {
+    let row: u32 = first_row(mut s.back, re, if end == hay.len() { END } else { decode(re, hay, end, hay.len()).0 })
+    let at: u64 = end
+    let start: u64 = end
+    while at > from {
+        let (c, width) = decode_before(re, hay, at)
+        let next: u32 = entry(mut s.back, re, row, c)
+        if next & ENDS != 0 { start = at }
+        if next & DEAD != 0 { return start }
+        row = next & ~3u32
+        at -= width
+    }
+    if entry(mut s.back, re, row, if at == 0 { END } else { decode_before(re, hay, at).0 }) & ENDS != 0 { at } else { start }
+}
+
+/// The start and end of each group in the match `m`, two per group with
+/// the whole match first. `.None` for a group that took no part.
+pub fn captures(re: Regex, hay: [u8], m: Span) -> Vec<Option<u64>> {
+    let empty: Vec<Option<u64>> = Vec.filled<Option<u64>>((re.groups.to_u64() + 1) * 2, .None)
+    let best: Vec<Option<u64>> = empty.clone()
+    // The ways still open, the preferred ones first, each with its slots.
+    let now: Vec<(u32, Vec<Option<u64>>)> = [(re.start, empty)]
+    let mark: Vec<u64> = Vec.filled<u64>(re.insts.len(), 0)
+    let round: u64 = 0
+    let at: u64 = m.start
+    let left: u32 = facts_of(re, if at == 0 { END } else { decode_before(re, hay, at).0 })
+    while !now.is_empty() && at <= m.end {
+        let (c, width) = if at < hay.len() { decode(re, hay, at, hay.len()) } else { (END, 1u64) }
+        let right: u32 = facts_of(re, c)
+        round += 1
+        let next: Vec<(u32, Vec<Option<u64>>)> = []
+        let done: bool = false
+        for way in now {
+            let stack: Vec<(u32, Vec<Option<u64>>)> = [(way.0, way.1.clone())]
+            while !stack.is_empty() && !done {
+                let (pc, slots) = stack.pop() ?? (0u32, [])
+                if mark[pc.to_u64()] == round { continue }
+                mark[pc.to_u64()] = round
+                match re.insts[pc.to_u64()] {
+                    .Match => { best = slots.clone(); done = true },
+                    .Split(a, b) => { stack.push((b, slots.clone())); stack.push((a, slots.clone())) },
+                    .Save(i, to) => { let kept: Vec<Option<u64>> = slots.clone(); kept[i.to_u64()] = .Some(at); stack.push((to, kept)) },
+                    .At(look, mask, to) => if holds(look, mask, left, right) { stack.push((to, slots.clone())) },
+                    .Char(want, to) => if c == want { next.push((to, slots.clone())) },
+                    .Set(set, to) => if c < END && re.sets[set.to_u64()].has(c) { next.push((to, slots.clone())) },
+                }
+            }
+            if done { break }
+        }
+        now = next
+        left = right
+        at += width
+    }
+    best[0] = .Some(m.start)
+    best[1] = .Some(m.end)
+    best
+}
+
 // ---- tests -----------------------------------------------------------
 
 /// Whether `pattern` matches the single line `line`.
-priv fn matches(pattern: str, line: str, syntax: Syntax) -> bool fails { RegexError } {
-    let re: Regex = compile(pattern, syntax)?
+priv fn matches(pattern: str, line: str, syntax: Syntax) -> bool fails { BadPattern } {
+    let re: Regex = compile([pattern.clone()], syntax)?
     let d = Dfa.new(re)
     let data: Vec<u8> = std.bytes.of_str(line)
     if data.is_empty() { return step(mut d, re, d.first, END) == MATCHED }
@@ -857,7 +1063,7 @@ test "ignore case" {
 
 test "all matching lines, however the data is cut" {
     for p in ["b", "^a|c$", "^$", "é|b", "x*", "zz", "(a|b)*a(a|b){11}"] {
-        let re: Regex = compile(p, Syntax { })?
+        let re: Regex = compile([p.clone()], Syntax { })?
         let data = std.bytes.Bytes.new()
         for i in 0..60 {
             data.push_str(["ab", "", "é", "ca", "abc", "aabbabaabbabab", "zc"][i * i % 7])
@@ -885,17 +1091,17 @@ test "nested repeats stay fast" {
 
 test "required literals" {
     let s = Syntax {}
-    assert compile("foo", s)?.literal
-    assert compile(r"a\.b", s)?.literal
-    assert !compile("^foo", s)?.literal
-    assert compile("[ab]+hello x*", s)?.needle == std.bytes.of_str("hello ")
-    assert compile("foo|bar", s)?.needle.is_empty()
-    assert compile("(abc)?d", s)?.needle == std.bytes.of_str("d")
+    assert compile(["foo"], s)?.literal
+    assert compile([r"a\.b"], s)?.literal
+    assert !compile(["^foo"], s)?.literal
+    assert compile(["[ab]+hello x*"], s)?.needle == std.bytes.of_str("hello ")
+    assert compile(["foo|bar"], s)?.needle.is_empty()
+    assert compile(["(abc)?d"], s)?.needle == std.bytes.of_str("d")
 }
 
 test "bad patterns fail" {
     for p in ["(unclosed", "a{2,1}", "[unclosed", "*dangling", "a)", r"\q", "(((a{1000}){1000}){1000})"] {
-        let r = try { compile(p, Syntax {})? }
+        let r = try { compile([p.clone()], Syntax {})? }
         assert r.is_err()
     }
 }

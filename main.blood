@@ -578,12 +578,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdi
             if opts.help { std.sys.Stdio.write_out(std.bytes.of_str(USAGE))?; return 0 }
             if opts.version { std.sys.Stdio.write_out(std.bytes.of_str("vg $VERSION\n"))?; return 0 }
             if opts.pattern.is_none() && opts.mode != .ListFiles { fail UsageError { message: "a PATTERN is required" } }
-            let re: Regex = compile(opts.pattern ?? "", opts.syntax)?
+            let re: Regex = compile([(opts.pattern ?? "").clone()], opts.syntax)?
             run(opts, Matcher { re, mode: opts.mode, invert: opts.invert })?
         } catch {
             UsageError { message } => { std.sys.Stdio.eprintln("vg: $message (see --help)"); 2 },
-            RegexError.BadPattern => { std.sys.Stdio.eprintln("vg: invalid or unsupported pattern"); 2 },
-            RegexError.TooBig => { std.sys.Stdio.eprintln("vg: pattern is too large"); 2 },
+            BadPattern { why } => { std.sys.Stdio.eprintln("vg: $why"); 2 },
             std.sys.IoError { .. } => 2,
         }
     }
@@ -591,8 +590,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdi
 
 // ---- tests -----------------------------------------------------------
 
-priv fn matcher(pattern: str, mode: Mode, invert: bool) -> Matcher fails { RegexError } {
-    Matcher { re: compile(pattern, Syntax {})?, mode, invert }
+priv fn matcher(pattern: str, mode: Mode, invert: bool) -> Matcher fails { BadPattern } {
+    Matcher { re: compile([pattern.clone()], Syntax {})?, mode, invert }
 }
 
 /// Output of searching `text` as the file `f`.
