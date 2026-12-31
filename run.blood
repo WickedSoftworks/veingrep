@@ -109,7 +109,7 @@ priv fn Job.unpack(job: Job, path: str, raw: [u8]) -> Option<Vec<u8>> needs { st
         // The command also gets the file as its standard input.
         let words: str = "\"${job.pre}\" \"$path\""
         let run: std.sys.BytesOutput = try {
-            if std.os.windows() { std.sys.run_bytes(tool(job.pre, [path.clone()]), std.u64.MAX)? }
+            if std.os.windows() { std.sys.run_bytes(if std.sys.win_is_batch_extension(job.pre) { batch(job.pre, path) } else { tool(job.pre, [path.clone()]) }, std.u64.MAX)? }
             else { std.sys.run_bytes(tool("/bin/sh", ["-c", "command -v \"$$0\" >/dev/null || exit 127; exec \"$$0\" \"$$1\" <\"$$1\"", job.pre.clone(), path.clone()]), std.u64.MAX)? }
         } catch { std.sys.IoError { kind, .. } => fail UsageError { message: "$path: preprocessor command could not start: '$words': ${reason(kind)}" } }
         if run.status == .Code(127) && run.stderr.is_empty() { fail UsageError { message: "$path: preprocessor command could not start: '$words': ${reason(.NotFound)}" } }
@@ -147,6 +147,17 @@ priv fn tool(program: str, args: [str]) -> std.sys.Command {
     for a in args { c.args.push(a.clone()) }
     c
 }
+
+/// Run a batch file, which only `cmd.exe` can do.
+pub fn batch(script: str, path: str) -> std.sys.Command {
+    let c: std.sys.Command = std.sys.Command.win_shell("cmd.exe", "")
+    c.raw_win_args = .Some("/d /e:ON /v:OFF /s /c \"${batch_word(script)} ${batch_word(path)}\"")
+    c
+}
+
+/// `path` for `cmd.exe`. In quotes only `%` still means something there, so an
+/// empty piece of a variable goes behind each. No path has a quote in it.
+priv fn batch_word(path: str) -> str { "\"${std.text.replace(std.text.replace(path, "/", "\\"), "%", "%%cd:~,%")}\"" }
 
 priv fn Job.uses_pre(job: Job, path: str) -> bool {
     if job.pre.is_empty() { return false }
@@ -250,8 +261,8 @@ pub fn search_files(job: Job, files: [str], explicit: bool, mut all: Report) nee
             sum.add(r)
             let mine: Vec<Report> = desk.with { mut d => d.ready[batch] = .Some(move r); d.take() }
             while !mine.is_empty() {
-                let ok: bool = try { job.write_all(mut sum, mine)?; true } catch { std.sys.IoError { .. } => false }
-                if !ok { sum.failed = true; stop.store(true, std.sync.Ordering.Relaxed); break }
+                let ok: bool = try { job.write_all(mut sum, mine)?; true } catch { std.sys.IoError { kind, .. } => { if kind != .BrokenPipe { sum.failed = true }; false } }
+                if !ok { stop.store(true, std.sync.Ordering.Relaxed); break }
                 mine = desk.with { mut d => d.busy = false; d.take() }
             }
         }
