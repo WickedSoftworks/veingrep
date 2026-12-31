@@ -1,3 +1,4 @@
+import { inject } from "@vercel/analytics";
 import { decode, textOf } from "./decode.js";
 import { files, filters, kept, outputs, patterns } from "./recorded.js";
 import sourceUrl from "./source.txt?url";
@@ -416,3 +417,4 @@ follow();
 
 setTheme(root.dataset.theme);
 startField();
+inject();

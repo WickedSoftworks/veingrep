@@ -2,7 +2,8 @@
 
 This branch holds only the website. `vg` itself is on `main`. The two share no history, so don't merge them.
 
-One page, built with Vite. No framework. Visitors load one package, Lenis, which smooths the scrolling.
+One page, built with Vite. No framework. Visitors load two packages: Lenis, which smooths the
+scrolling, and Vercel Analytics, which counts visits without cookies.
 
 ```sh
 bun install
@@ -26,11 +27,13 @@ bun run preview   # look at dist/
 On Vercel, import the repository and set the production branch to `site`. `vercel.json` has the rest,
 including the redirects that make `/install.sh` and `/install.ps1` work. So that pushes to other
 branches don't start a build, set the Ignored Build Step to `[ "$VERCEL_GIT_COMMIT_REF" != "site" ]`.
-Then add the domain `veingrep.wickedsoft.works`.
+Then add the domain `veingrep.wickedsoft.works`. Visits are counted once Analytics is turned on in
+the project's dashboard and the site has been deployed again.
 
 To move to another domain, replace `veingrep.wickedsoft.works` in `index.html`,
 `public/robots.txt` and `public/sitemap.xml`. The install commands follow the canonical link in
 `index.html`.
 
 The fonts are Funnel Display, Funnel Sans and Martian Mono, under the SIL Open Font License
-(`public/fonts`). Lenis is under the MIT License (`public/lenis-license.txt`).
+(`public/fonts`). Lenis and Vercel Analytics are under the MIT License
+(`public/lenis-license.txt`, `public/vercel-analytics-license.txt`).
