@@ -119,6 +119,7 @@ jobs:
           exe=
           if [ "$EXT" = zip ]; then exe=.exe; fi
           "$(command -v python3 || command -v python)" bench/parity.py "$t/vg-$VERSION-$PLATFORM/vg$exe" "$t/$RG/rg$exe" 1 500
+          if [ -z "$exe" ]; then python3 bench/options.py "$t/vg-$VERSION-$PLATFORM/vg" "$t/$RG/rg"; fi
       - name: Try install.sh
         if: runner.os != 'Windows'
         run: |

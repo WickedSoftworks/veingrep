@@ -400,13 +400,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdi
 
 // ---- tests -----------------------------------------------------------
 
-/// Output of searching `text` as the file `f` with some arguments.
-priv fn output(args: str, text: str) -> str fails { UsageError, std.Malformed } {
+/// What to search for with some arguments, on one thread.
+priv fn test_job(args: str) -> Job fails { UsageError } {
     let words: Vec<str> = args.split(" ")
     let opts: Options = parse_args(words, Options {})?
     let patterns: Vec<str> = opts.patterns.clone()
     if patterns.is_empty() { patterns.push(opts.paths[0].clone()) }
-    let job: Job = job_of(opts, patterns, Setting { tty: false, colors: false, link: .None, one_file: false, only_stdin: false, threads: 1 })?
+    job_of(opts, patterns, Setting { tty: false, colors: false, link: .None, one_file: false, only_stdin: false, threads: 1 })?
+}
+
+/// Output of searching `text` as the file `f` with some arguments.
+priv fn output(args: str, text: str) -> str fails { UsageError, std.Malformed } {
+    let job: Job = test_job(args)?
     let t = Tools.new(job.m)
     let out = std.bytes.Bytes.new()
     let _ = search_text(job.m, mut t, std.bytes.of_str(text), "f", false, mut out)
@@ -457,4 +462,49 @@ test "matches across lines" {
     assert output("-U a\\nb", "a\nb\na\n")? == "f:1:a\nf:2:b\n"
     assert output("-Uo a\\nb", "xa\nby\n")? == "f:1:a\nf:2:b\n"
     assert output("-P (a)\\1", "aa\na\n")? == "f:1:aa\n"
+}
+
+/// The matches, matching lines and bytes searched that `--stats` reports.
+priv fn totals(args: str, text: str) -> str fails { UsageError } {
+    let job: Job = test_job(args)?
+    let t = Tools.new(job.m)
+    let out = std.bytes.Bytes.new()
+    let o: Outcome = search_text(job.m, mut t, std.bytes.of_str(text), "f", false, mut out)
+    "${o.tally.matches} ${o.tally.lines} ${o.tally.searched}"
+}
+
+test "totals count every match and line" {
+    for mode in ["", "-l ", "-c ", "--count-matches ", "--files-without-match "] {
+        assert totals("--stats ${mode}b", "bb\nx\nb\ny\n")? == "3 2 9"
+        assert totals("--stats -m1 ${mode}b", "x\nbb\nb\ny\n")? == "2 1 5"
+    }
+    assert totals("--stats -v b", "bb\nx\nb\ny\n")?.ends_with(" 2 9")
+}
+
+test "matches across lines are the same when the text is cut" {
+    let text: str = "ab\n\nb a\na\nbb\n\n\naab\na b\n"
+    let data: [u8] = std.bytes.of_str(text)
+    for pattern in ["a\\n+b", "\\s+", "(a|b|\\n)+", "\\n\\n", "b*", "[^b]+b", "a[^z]*"] {
+        let m: Matcher = test_job("-Uo $pattern")?.m
+        let t = Tools.new(m)
+        let whole: Vec<Span> = []
+        assert matches_in(m, mut t, data, 0, data.len() + 1, true, mut whole)
+        for size in 1..9 {
+            let pieces: Vec<(u64, u64)> = []
+            let found: Vec<(Vec<Span>, bool)> = []
+            let at: u64 = 0
+            while at < data.len() {
+                let next: u64 = std.num.min(at + size, data.len())
+                let end: u64 = if next == data.len() { next + 1 } else { next }
+                // Each piece sees only two more bytes than its own.
+                let seen: u64 = std.num.min(next + 2, data.len())
+                let list: Vec<Span> = []
+                let complete: bool = matches_in(m, mut t, data[..seen], at, end, seen == data.len(), mut list)
+                pieces.push((at, end))
+                found.push((list, complete))
+                at = next
+            }
+            assert join_matches(m, mut t, data, pieces, found) == whole
+        }
+    }
 }
