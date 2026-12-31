@@ -95,6 +95,23 @@ priv fn set_flag(mut opts: Options, c: u8) -> bool {
 
 // ---- searching bytes -------------------------------------------------
 
+/// UTF-16 text as UTF-8, or `None` unless `data` starts with a UTF-16
+/// byte-order mark. Broken characters become U+FFFD, like ripgrep.
+priv fn decode_utf16(data: [u8]) -> Option<std.bytes.Bytes> {
+    let little: bool = data.starts_with(b"\xFF\xFE")
+    if !little && !data.starts_with(b"\xFE\xFF") { return .None }
+    let units: Vec<u16> = Vec.with_capacity<u16>(data.len() / 2)
+    let at: u64 = 2
+    while at + 1 < data.len() {
+        units.push(if little { std.bytes.load_u16_le(data, at) } else { std.bytes.load_u16_be(data, at) })
+        at += 2
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(std.utf16.utf16_to_utf8_lossy(units))
+    if at < data.len() { out.push_str("\u{FFFD}") }
+    .Some(out)
+}
+
 /// Offset of the first NUL in the first 64 KiB, or `None` for text.
 pub fn binary_offset(data: [u8]) -> Option<u64> {
     let probe: u64 = std.num.min(data.len(), 65536)
