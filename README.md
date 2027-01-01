@@ -32,7 +32,16 @@ administrator rights, and put `vg` in `~/.local/bin` (`%LOCALAPPDATA%\Programs\v
 is added to your `PATH`). Set `VG_VERSION` or `VG_INSTALL_DIR` to choose another version or folder. To
 uninstall, delete that file.
 
-`vg --update` installs the newest version over the one you have. `vg` never looks for one by itself.
+`vg --update` installs the newest release over the version you have. `vg` never looks for one by itself.
+To try things earlier, name a channel; `VG_CHANNEL` does the same for the install scripts, and for every
+`vg --update` if you keep it set.
+
+| Command | Installs the newest |
+|---|---|
+| `vg --update` | release, unless what you have is newer |
+| `vg --update rc` | release or release candidate |
+| `vg --update dev` | build of any kind; every change to `main` makes one |
+| `vg --update stable` | release, even if what you have is newer |
 
 The scripts also ask whether `grep` should run `vg` in new terminals. That adds one line to the startup
 file of bash, zsh, fish or PowerShell. Scripts still get the real `grep`, except in PowerShell. `vg` takes

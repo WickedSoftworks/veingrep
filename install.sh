@@ -2,8 +2,9 @@
 # Install vg on macOS or Linux:
 #   curl -fsSL https://raw.githubusercontent.com/WickedSoftworks/veingrep/main/install.sh | sh
 # Optional settings, as environment variables:
-#   VG_VERSION      version to install, such as 0.1.0 (default: the newest full
-#                   release, or the newest prerelease if there is none)
+#   VG_VERSION      version to install, such as 0.1.0 (default: the newest one)
+#   VG_CHANNEL      where to look for the newest one: stable for full releases
+#                   (default), rc for release candidates too, dev for all builds
 #   VG_INSTALL_DIR  folder to put vg in (default: ~/.local/bin)
 #   VG_ALIAS_GREP   yes or no: whether `grep` should run vg in new terminals
 #                   (default: ask, or no if there is nobody to ask)
@@ -129,19 +130,26 @@ main() {
     version=${VG_VERSION:-}
     version=${version#v}
     if [ -z "$version" ]; then
-        # This address leads to the newest full release, if there is one.
-        latest=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest") || die "cannot reach GitHub"
-        case $latest in
-            */tag/v*) version=${latest##*/tag/v} ;;
+        case ${VG_CHANNEL:-stable} in
+            # This address leads to the newest full release.
+            stable) version=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest") || die "cannot reach GitHub"
+                    version=${version##*/tag/} ;;
             # GitHub does not list them by date: dev.8 comes before dev.20.
-            *) version=$(curl -fsSL "https://api.github.com/repos/$repo/releases?per_page=100" | tr , '\n' |
-                   awk -F '"' '$2 == "tag_name" { tag = $4 } $2 == "published_at" && $4 > date { date = $4; newest = tag } END { print newest }')
-               version=${version#v} ;;
+            rc | dev) version=$(curl -fsSL "${VG_BASE_URL:-https://api.github.com/repos/$repo}/releases?per_page=100" | tr , '\n' |
+                          awk -F '"' -v channel="$VG_CHANNEL" '$2 == "tag_name" { tag = $4 }
+                              $2 == "published_at" && $4 > date && (channel == "dev" || tag !~ /-dev/) { date = $4; newest = tag }
+                              END { print newest }') ;;
+            *) die "VG_CHANNEL should be stable, rc or dev, not $VG_CHANNEL" ;;
         esac
-        # Do not go back from a build that is newer than the newest full release.
+        version=${version#v}
+        # Without a channel, do not go back from a build that is newer than the newest release.
         have=${VG_UPDATE:-0}
         have=${have%%-*}
-        if [ "$have" != "$version" ] && [ "$(printf '%s\n' "$have" "$version" | sort -V | tail -n 1)" = "$have" ]; then version=$VG_UPDATE; fi
+        if [ -z "${VG_CHANNEL:-}" ] && [ "$have" != "$version" ] && [ "$(printf '%s\n' "$have" "$version" | sort -V | tail -n 1)" = "$have" ]; then
+            echo "vg $VG_UPDATE is newer than the newest release, $version"
+            echo "For newer builds, use 'vg --update dev'. To go back, use 'vg --update stable'."
+            return
+        fi
     fi
     case $version in
         '' | *[!0-9A-Za-z.-]*) die "cannot tell which version to install; set VG_VERSION" ;;

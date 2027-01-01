@@ -1,8 +1,9 @@
 # Install vg on Windows, in PowerShell:
 #   irm https://raw.githubusercontent.com/WickedSoftworks/veingrep/main/install.ps1 | iex
 # Optional settings, as environment variables:
-#   VG_VERSION      version to install, such as 0.1.0 (default: the newest full
-#                   release, or the newest prerelease if there is none)
+#   VG_VERSION      version to install, such as 0.1.0 (default: the newest one)
+#   VG_CHANNEL      where to look for the newest one: stable for full releases
+#                   (default), rc for release candidates too, dev for all builds
 #   VG_INSTALL_DIR  folder to put vg.exe in (default: %LOCALAPPDATA%\Programs\vg)
 #   VG_ALIAS_GREP   yes or no: whether `grep` should run vg in this PowerShell
 #                   (default: ask, or no if there is nobody to ask)
@@ -101,16 +102,23 @@ function Install-Vg {
 
     $version = "$env:VG_VERSION" -replace '^v', ''
     if (-not $version) {
-        $api = "https://api.github.com/repos/$repo/releases"
-        # "latest" is the newest full release, and an error if there is none.
-        try { $tag = (Invoke-RestMethod -UseBasicParsing "$api/latest").tag_name }
-        catch {
+        $api = if ($env:VG_BASE_URL) { "$env:VG_BASE_URL/releases" } else { "https://api.github.com/repos/$repo/releases" }
+        $channel = if ($env:VG_CHANNEL) { $env:VG_CHANNEL } else { 'stable' }
+        if ($channel -notin 'stable', 'rc', 'dev') { throw "VG_CHANNEL should be stable, rc or dev, not $channel." }
+        # "latest" is the newest full release.
+        if ($channel -eq 'stable') { $tag = (Invoke-RestMethod -UseBasicParsing "$api/latest").tag_name }
+        else {
             # GitHub does not list them by date: dev.8 comes before dev.20.
-            $tag = ((Invoke-RestMethod -UseBasicParsing "${api}?per_page=100") | Sort-Object published_at | Select-Object -Last 1).tag_name
+            $tag = ((Invoke-RestMethod -UseBasicParsing "${api}?per_page=100") | Where-Object { $channel -eq 'dev' -or $_.tag_name -notlike '*-dev*' } |
+                Sort-Object published_at | Select-Object -Last 1).tag_name
         }
         $version = "$tag" -replace '^v', ''
-        # Do not go back from a build that is newer than the newest full release.
-        if ($env:VG_UPDATE -and [version]($env:VG_UPDATE -replace '-.*') -gt [version]($version -replace '-.*')) { $version = $env:VG_UPDATE }
+        # Without a channel, do not go back from a build that is newer than the newest release.
+        if ($env:VG_UPDATE -and -not $env:VG_CHANNEL -and [version]($env:VG_UPDATE -replace '-.*') -gt [version]($version -replace '-.*')) {
+            Write-Host "vg $env:VG_UPDATE is newer than the newest release, $version"
+            Write-Host "For newer builds, use 'vg --update dev'. To go back, use 'vg --update stable'."
+            return
+        }
     }
     if ($version -notmatch '^[0-9A-Za-z.-]+$') { throw 'Cannot tell which version to install; set VG_VERSION.' }
 

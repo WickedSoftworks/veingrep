@@ -2,7 +2,7 @@ namespace veingrep
 
 /// The release build replaces this with the full version, such as
 /// "0.1.0-rc.1" (.github/build.sh). Keep it the same as package.blood.
-const VERSION: str = "0.1.0"
+const VERSION: str = "0.1.1"
 
 // ---- the pattern -----------------------------------------------------
 
@@ -430,8 +430,12 @@ priv fn config_args() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
 }
 
 /// Install the newest version over this program, by running the script that
-/// installed it. `VG_UPDATE` tells the script which version it is for.
-priv fn update() -> u8 needs { std.sys.Env, std.sys.Process, std.os.Libc } fails { UsageError, std.sys.IoError } {
+/// installed it. `VG_UPDATE` tells the script which version it is for, and
+/// `VG_CHANNEL` which kind of version to look for.
+priv fn update(channel: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.os.Libc } fails { UsageError, std.sys.IoError } {
+    if channel.len() > 1 || (channel.len() == 1 && !(channel[0] is "stable" | "rc" | "dev")) {
+        fail UsageError { message: "--update takes 'stable', 'rc' or 'dev', not '${std.text.join(channel.to_vec(), " ")}'" }
+    }
     let from: str = std.sys.Env.var_non_empty("VG_BASE_URL") ?? "https://raw.githubusercontent.com/WickedSoftworks/veingrep/main"
     let words: Vec<str> = if std.os.windows() {
         ["powershell", "-NoProfile", "-Command", "$$ErrorActionPreference = 'Stop'; Invoke-RestMethod -UseBasicParsing '$from/install.ps1' | Invoke-Expression"]
@@ -441,6 +445,7 @@ priv fn update() -> u8 needs { std.sys.Env, std.sys.Process, std.os.Libc } fails
     try {
         // PowerShell 7 leaves its own modules there, which Windows PowerShell cannot load.
         let env: std.sys.EnvMap = std.sys.Env.snapshot().unset("PSModulePath")
+        if channel.len() == 1 { env = env.set("VG_CHANNEL", channel[0])? }
         run.env = .Some(env.set("VG_UPDATE", VERSION)?.set("VG_INSTALL_DIR", std.path.parent(std.os.self_path()?)?)?)
     } catch { _ => fail UsageError { message: "cannot tell where this program is" } }
     let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
@@ -468,7 +473,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdi
                     out
                 },
                 .Generate => generated(opts.generate),
-                .Update => return update()?,
+                .Update => return update(opts.paths)?,
                 _ => return run(move opts, timer)?,
             }
             std.sys.Stdio.write_out(std.bytes.of_str(text))?

@@ -264,7 +264,7 @@ pub fn flags() -> Vec<Flag> {
         flag("", "no-config", "", "", .Other, "Do not read the file named by VG_CONFIG_PATH."),
         flag("", "pcre2-version", "", "", .Other, "Say which PCRE2 syntax engine is built in."),
         flag("", "type-list", "", "", .Other, "List the known file types and their globs."),
-        flag("", "update", "", "", .Other, "Install the newest version of vg over this one. It never looks for one by itself."),
+        flag("", "update", "", "", .Other, "Install the newest release of vg over this one. 'rc' after it includes release candidates, and 'dev' a build of every change; 'stable' goes back to the newest release. vg never looks for a new version by itself."),
         flag("V", "version", "", "", .Other, "Print the version."),
     ]
 }
@@ -289,7 +289,11 @@ pub fn parse_args(argv: [str], move start: Options) -> Options fails { UsageErro
             let f: Flag = known[index]
             let value: str = ""
             if f.value.is_empty() || off {
-                if equals < a.len() { fail UsageError { message: "flag --$name takes no value" } }
+                if equals < a.len() {
+                    if name != "update" { fail UsageError { message: "flag --$name takes no value" } }
+                    // `--update=dev` is `--update dev`.
+                    words.push(a[equals + 1..].clone())
+                }
             } else if equals < a.len() { value = a[equals + 1..].clone() } else {
                 if i >= argv.len() { fail UsageError { message: "missing value for flag --$name" } }
                 value = argv[i].clone()
@@ -748,6 +752,7 @@ test "arguments" {
     assert parse_args(["-e", "-x", "a"], Options {})?.patterns == ["-x"]
     assert parse_args(["--", "-x"], Options {})?.paths == ["-x"]
     assert parse_args(["-V"], Options {})?.mode == .Version && parse_args(["--version"], Options {})?.mode == .Version
+    assert parse_args(["--update=dev"], Options {})?.paths == ["dev"] && parse_args(["--update"], Options {})?.mode == .Update
     assert parse_args(["-A2"], Options {})?.after == .Some(2) && parse_args(["-A=2"], Options {})?.after == .Some(2)
     assert parse_args(["--max-filesize", "2K"], Options {})?.max_filesize == .Some(2048)
     assert parse_args(["--files", "-c"], Options {})?.mode == .ListFiles
