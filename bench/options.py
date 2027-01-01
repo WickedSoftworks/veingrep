@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare vg's options with ripgrep's, byte for byte. Usage: options.py VG RG [seed] [random_count]
 
-Takes about a minute. RG must be ripgrep 15.2.0 with PCRE2. Needs a system with symbolic links."""
+Takes about a minute; ONLY="random patterns" runs that part alone. RG must be ripgrep 16.0.0 with PCRE2. Needs a system with symbolic links."""
 import concurrent.futures as cf, gzip, hashlib, os, random, re, shlex, shutil, subprocess, sys, tempfile, time
 VG, RG = (os.path.abspath(p) for p in sys.argv[1:3])
 SEED = int(sys.argv[3]) if len(sys.argv) > 3 else 1
@@ -32,6 +32,7 @@ put("n/early.bin", b"x\nfoo\nbar\n" + lines(0, 12000) + b"a\0b\n" + lines(12000,
 put("n/late.bin", lines(0, 12000) + b"a\0b\n" + lines(12000, 16000) + b"foo\nlast\n")
 put("n/both.bin", b"x\nfoo\nbar\n" + lines(0, 12000) + b"a\0b foo\n" + lines(12000, 16000) + b"foo\nlast\n")
 put("n/huge.bin", b"x\nfoo\nbar\n" + lines(0, 300000) + b"a\0b foo\n" + lines(300000, 600000) + b"foo\nlast\n")
+for i, d in enumerate([b"x\na\0foo\nfoo\n", b"foo\na\0b\nfoo\n", b"\nfoo\0\nfoo\n", b"fo\nfoo\nfoo\n\0foo\n", b"1234567\nfoo\n\0\n", b"\n\nfoo\0"]): put(f"n/start/{i}", d)
 os.makedirs(ROOT + "/home")
 
 # ---- running ---------------------------------------------------------
@@ -41,15 +42,23 @@ EXPECTED = ("--crlf -C1", "--sort none", "a/b .hid", "--null-data '^\\w+$' b.bin
 # ripgrep's own Linux build cannot tell when a file was created.
 if sys.platform == "linux": EXPECTED += ("--sort created",)
 
+class open_file:
+    """Standard input that is a file, and not a pipe."""
+    def __init__(self, name): self.name = name
+    def __repr__(self): return "<" + self.name
+
 def run(exe, folder, args, stdin=None):
     env = {"PATH": os.environ["PATH"], "HOME": ROOT + "/home", "TERM": "xterm"}
-    kw = dict(input=stdin.encode()) if stdin is not None else dict(stdin=subprocess.DEVNULL)
+    if isinstance(stdin, open_file): kw = dict(stdin=open(os.path.join(ROOT, folder, stdin.name), "rb"))
+    else: kw = dict(input=stdin.encode()) if stdin is not None else dict(stdin=subprocess.DEVNULL)
     try: p = subprocess.run([exe, *args], cwd=os.path.join(ROOT, folder), env=env, capture_output=True, timeout=60, **kw)
     except subprocess.TimeoutExpired: return "timeout", b"", b""
     out = p.stdout
-    if b"elapsed" in out[-900:] or b" seconds" in out[-200:]:
-        out = re.sub(rb'"elapsed(_total)?":\{[^}]*\}', b"", out); out = re.sub(rb"[\d.]+ seconds", b"", out)
-        out = re.sub(rb'"?bytes_(printed|searched)"?:\d+|\d+ bytes (printed|searched)', b"", out)
+    # Without an order of its own, a folder's files come as they are done.
+    folder = args[-1] in ("dir", "texts")
+    if b'"elapsed' in out[-900:]: out = re.sub(rb'"elapsed(_total)?":\{[^}]*\}|"bytes_(printed|searched)":\d+', b"", out)
+    elif b" seconds" in out[-200:]: out = out[:-900] + re.sub(rb"[\d.]+ seconds|\d+ bytes (printed|searched)", b"", out[-900:])
+    if folder: out = b"\n".join(sorted(re.split(rb"[\n\0]", out)))
     if len(out) > 100000: out = hashlib.sha256(out).digest()
     return p.returncode, out, p.stderr
 
@@ -57,6 +66,7 @@ failed = 0
 def compare(name, cases, jobs):
     """Each case: folder, arguments, standard input, arguments that come first."""
     global failed
+    if os.environ.get("ONLY", name) != name: return
     # On Linux ripgrep maps named files into memory, and then counts the lines
     # of a binary file in another way than it does without, or on macOS.
     def one(c): return c, run(RG, c[0], ["--no-mmap", *c[3], *(a for a in c[1] if a != "--mmap")], c[2]), run(VG, c[0], c[3] + c[1], c[2])
@@ -65,7 +75,7 @@ def compare(name, cases, jobs):
         for c, a, b in pool.map(one, cases):
             if a[:2] == b[:2]: continue
             bad += 1
-            if bad <= 12: print("DIFFERS", c[0], shlex.join(c[1]), repr(c[2])[:60], f"\n  rg {a[0]} {a[1][:200]} {a[2][:80]}\n  vg {b[0]} {b[1][:200]} {b[2][:80]}")
+            if bad <= int(os.environ.get("SHOW", 12)): print("DIFFERS", c[0], shlex.join(c[1]), repr(c[2])[:60], f"\n  rg {a[0]} {a[1][:200]} {a[2][:80]}\n  vg {b[0]} {b[1][:200]} {b[2][:80]}")
     failed += bad
     print(f"{name}: {len(cases) - bad} of {len(cases)} match ripgrep", flush=True)
 
@@ -105,6 +115,13 @@ for o in ["", "-c", "--count-matches", "-l", "-C1", "-m1", "-m1 -A1", "-m1 -A900
     for p in ["foo", "'foo\\n'", "'^foo$'", "'line 7\\d*$'"]:
         if "\\n" in p and "-U" not in o: continue
         for d in ["early.bin", "late.bin", "both.bin", "huge.bin", "--sort path ."]: cases.append(("n", f"{o} {p} {d}", None))
+
+for o in ["", "-c", "-vc", "-l", "-v", "-C1", "-z", "-z -v", "-E none", "-E latin1", "-U", "--json", "--passthru", "-m1", "--stop-on-nonmatch", "-a", "--stats", "-o"]:
+    for p in ["foo", "'^'", "o", "'^$'", "zzz"]:
+        cases.append(("n", f"--sort path {o} {p} start", None))
+        for i in range(6):
+            cases.append(("n", f"{o} {p} start/{i}", None))
+            if o != "--stats": cases.append(("n", f"{o} {p}", open_file(f"start/{i}")))
 
 def split(c):
     # One thread, so that the order of the files is fixed.
@@ -160,6 +177,39 @@ add(["log", "words"], ["", "-c", "-l", "-o", "--count-matches", "--column", "-C2
 add(["odd"], ["--json", "--json -v", "--json -w", "--json -i", "--json -N", "--json -r '\"$0'", "--json -C1", "--json -m9", "--json -P", "--json -j3"], ["foo", '"', "a", r"[^a]oo|\u00e9", r"fo+$"], 3)
 compare("large files", large, 4)
 
+# Files that are searched in pieces by several threads.
+log = open(ROOT + "/big/log", "rb").read()
+for i, n in enumerate([2500000, 1100000, 1048576, 1048575, 4000000, 9]): put(f"big/dir/{i}", log[i * 1000:][:n]); put(f"big/texts/{i}", log[i * 1000:][:n])
+put("big/late", log[:3000000] + b"foo\na\0foo\nERROR\n" + log[:1000])
+put("big/dir/sub/nul", log[:1500000] + b"a\0ERROR b\n" + log[:1500000])
+put("big/nul", b"".join(big.choice([b"foo", b"\0", b"\n", b"ab 12", b" ", b"x" * 90, b"\n\n"]) for _ in range(150000)))
+put("big/latin", "".join(big.choices(["caf\u00e9", " ", "\n", "na\u00efve", "abc", "\u00df", "12"], k=900000)).encode("latin-1"))
+put("big/many", "\n".join(sorted({"".join(big.choices("abcdeorst", k=big.randrange(4, 9))) for _ in range(900)} | {"worker_3", "ERROR", "batch 77", "a b a", "b1\u00e9"})) + "\n")
+large = []
+CONTEXT = ["-A3", "-B3", "-C2", "-C70", "-A2 -B5", "-C2 -v", "-C1 -N", "-C1 --heading", "-C2 --context-separator XX", "-C2 --no-context-separator", "-C1 --color always", "-C1 --column -b", "-C1 -o", "-C2 -r '<$0>'", "-C1 -M 60", "-C1 --trim", "-C2 --json", "-C2 --stats --sort path", "-C2 --vimgrep", "-C3 -w", "-C2 -i", "-C2 -0", "-C2 -m3000", "-A1 --stop-on-nonmatch"]
+# How much of a binary file is context also depends on ripgrep's buffer.
+add(["log", "words", "nul", "texts"], CONTEXT, ["ERROR", r"batch \d*7777", r"bytes=\d{1,2}$", "zzzznope", r"^$", "1"], 5)
+add(["nul", "dir"], ["", "-c", "-vc", "-v", "-a", "-a -c", "-l", "--files-without-match", "--count-matches", "-o", "-a -o", "--binary", "--binary -c", "--binary -C1", "-m2", "--stats -c", "--json", "-q", "--null-data -c", "--null-data -a"], ["foo", "ERROR", r"^a", r"\d+", "zzzznope"], 2)
+add(["latin", "words"], [f"-E {e} {o}".strip() for e in ("latin1", "x-user-defined", "koi8-r", "utf-16le") for o in ("", "-c", "-v", "-vc", "-o", "--count-matches", "-C1", "-b", "--json", "--stats", "-l", "-U", "-r X", "--column")], ["\u00e9", "caf.", "abc 12", r"^\W+$", "zzzznope"], 6)
+add(["log", "words", "texts"], ["-f many " + o for o in ("", "-c", "-v", "-vc", "-o", "-l", "-C1", "--count-matches", "-i", "-w", "-x", "-F", "-F -c", "--color always", "--json", "-r X", "-U", "-m5", "--column", "--crlf")], ["zzzznope", "timeout"], 2)
+add(["log", "words"], ["", "-o", "--count-matches", "-r '$2$1'", "--color always", "-o -b", "--column", "--json", "-o -w", "-U -o", "-o -i"], [r"worker_(\d) (\w+)", r"a(b+)|ab( )", r"ab\w*", r"(a)(b)?", r"ERROR here bytes=\d+", r"\bbatch \d+1\b", r"t[a-z]*", r"\u00e9.?"], 3)
+LIMITS = [f"-m{n} {o}".strip() for n in (1, 3000, 15000, 900000) for o in ("", "-c", "-v", "-l", "-o", "--count-matches", "--color always", "--column", "-N", "--heading", "--stats", "--json", "-A2", "--passthru", "-r X", "-E latin1", "-a")]
+add(["log", "words", "texts"], LIMITS, ["ERROR", r"batch \d*7777", "zzzznope", r"\d"], 3)
+add(["nul", "late"], LIMITS, ["ERROR", "foo", "zzzznope"], 3)
+add(["log", "words", "texts"], ["--passthru " + o for o in ("", "-v", "-N", "-c", "-o", "-b", "--json", "--stats", "--color always", "--heading", "-i", "-r X", "--column", "-q", "--null", "-a")], ["ERROR", r"batch \d*7777", "zzzznope"], 1)
+for i, o in enumerate(["", "-c", "-v", "-vc", "-o", "-C2", "-l", "-b", "--column", "--json", "--stats", "-m7", "-q", "-r X", "--color always", "-U", "-E latin1", "-a", "--passthru -m2"]):
+    for j, p in enumerate(["ERROR", r"\d{4}$", "zzzznope", r"[a-z]{5}x", "foo"]):
+        for k, f in enumerate(["log", "words", "nul", "latin", "dir/2", "dir/3"]):
+            if (i + j + k) % 4 == 0: large.append(("big", [*shlex.split(o), "-e", p], open_file(f), ["-nH"]))
+compare("files in pieces", large, 6)
+
+# The title that `--fancy` prints first has the count of them all.
+for o in ["", "-C1", "-v -C1", "--passthru", "-m9000 -C1", "-m9000", "-o", "-i -C1"]:
+    for p in ["ERROR", r"batch \d*77", "zzzznope"] if os.environ.get("ONLY") in (None, "files in pieces") else []:
+        count, title = (subprocess.run([exe, *more, *shlex.split(o.replace("-C1", "")), p, "log"], cwd=ROOT + "/big", stdin=subprocess.DEVNULL, capture_output=True).stdout.split(b"\n")[0] for exe, more in [(RG, ["-c" if o != "-o" else "--count-matches"]), (VG, ["--fancy", "--color=always", *["-C1"] * ("-C1" in o)])])
+        count = int(count or 0); shown = re.search(rb"([\d,]+) (?:match|line)", title)
+        if (int(shown[1].replace(b",", b"")) if shown else 0) != count: failed += 1; print("DIFFERS --fancy", o, p, count, title)
+
 # ---- random patterns -------------------------------------------------
 
 def text(): return "".join(rnd.choice(["a", "b", "ab", "A", "é", "_", "1", " ", "\n", "\n", "c", "ß", "aa", "-"]) for _ in range(rnd.randrange(5, 160)))
@@ -181,6 +231,27 @@ for i in range(RANDOM_COUNT):
 before = failed
 compare("random patterns", cases, 8)
 # ripgrep itself loses sight of what is before a match in a few of these.
+if failed - before <= RANDOM_COUNT // 100: failed = before
+
+# ---- random backreferences -------------------------------------------
+
+def back():
+    one = lambda: rnd.choice([r"(\w)", "(a)", "([ab1])", "(.)", "([^a])", r"(\S)", "(é|a)", "([a-zé])", r"(\w+)", "(a|ab)", "(?i:(b))", r"((?i)[ab])", "(ß)"])
+    p = ""
+    for g in range(1, rnd.randrange(2, 4)):
+        p += rnd.choice(["", "a", r"\b", "^", "(?:", ".*", r"\s*"])
+        loop = p.endswith("(?:")
+        p += one() + rnd.choice(["", "", "b", ".*?", r"\w*", "[^b]", " ?"]) + "\\%d" % g + rnd.choice(["", "", "+", "?", "{2}", "*"])
+        if rnd.random() < .3: p += r"\1"
+        if loop: p += ")" + rnd.choice(["", "+", "*", "{1,2}"])
+    return p + rnd.choice(["", "", "$", r"\b", "b"])
+cases = []
+for i in range(RANDOM_COUNT):
+    o = shlex.split(rnd.choice(["", "-o", "-c", "-v", "-i", "-i -o", "-w", "-x", "-U", "-U -o", "--no-unicode", "--count-matches", "-S", "-C1", "--crlf", "-l"]))
+    cases.append(("rnd", ["-P", *o, "-e", back(), str(rnd.randrange(RANDOM_COUNT))], None, ["-nH"]))
+before = failed
+compare("random backreferences", cases, 8)
+# ripgrep steps through empty matches by the byte, and with --crlf lets [^b] match a newline.
 if failed - before <= RANDOM_COUNT // 100: failed = before
 
 if os.environ.get("KEEP"): print(ROOT)

@@ -11,12 +11,13 @@ const VERSION: str = "0.1.2"
 /// Every pattern of `-e` and `-f`.
 priv fn all_patterns(opts: Options) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { UsageError } {
     let out: Vec<str> = opts.patterns.clone()
-    for f in opts.pattern_files { for line in read_list(f, 10)? { out.push(line.clone()) } }
+    for f in opts.pattern_files { for line in read_list(f, 10, true)? { out.push(line.clone()) } }
     out
 }
 
-/// The entries of a file, or of standard input for `-`.
-priv fn read_list(path: str, end: u8) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { UsageError } {
+/// The entries of a file, or of standard input for `-`. Patterns have to be
+/// UTF-8.
+priv fn read_list(path: str, end: u8, patterns: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { UsageError } {
     let data: Vec<u8> = try { if path == "-" { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.view_of().to_vec() } else { std.sys.Fs.read(path)? } } catch {
         e => fail UsageError { message: "$path: ${why(e)}" },
     }
@@ -26,10 +27,31 @@ priv fn read_list(path: str, end: u8) -> Vec<str> needs { std.sys.Fs, std.sys.St
         let stop: u64 = std.bytes.find_byte(data, at, data.len(), end)
         let line: [u8] = data[at..stop]
         if end == 10 && !line.is_empty() && line[line.len() - 1] == 13 { line = line[..line.len() - 1] }
+        if patterns { if broken_at(line) is .Some(i) { fail UsageError { message: "$path:${out.len() + 1}: found invalid UTF-8 in pattern at byte offset $i (use hex escapes like '\\xFF' and turn Unicode off to match any byte, such as '(?-u)\\xFF')" } } }
         out.push(std.text.from_utf8_lossy(line))
         at = stop + 1
     }
     out
+}
+
+/// Only paths may be something other than UTF-8. `std.os.args` reads what is
+/// not as `\u{FFFD}`.
+priv fn check_text(value: str, what: str) needs { std.sys.Env } fails { UsageError } {
+    if !value.contains("\u{FFFD}") { return }
+    for raw in std.os.args_bytes() {
+        if broken_at(raw).is_some() && std.text.from_utf8_lossy(raw).ends_with(value) { fail UsageError { message: "$what is not valid UTF-8" } }
+    }
+}
+
+/// Where `data` stops being UTF-8.
+priv fn broken_at(data: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while at < data.len() {
+        let (c, width) = decode_utf8(data, at, data.len())
+        if c == INVALID { return .Some(at) }
+        at += width
+    }
+    .None
 }
 
 /// Compile `patterns` with the engine that was asked for. The second value
@@ -63,9 +85,10 @@ priv fn compile_with(patterns: [str], opts: Options) -> (Regex, Option<regex.Pcr
     if s.word { text = "(?<!\\w)(?:$text)(?!\\w)" }
     if s.line { text = "^(?:$text)$$" }
     let icase: bool = s.ignore_case || (s.smart_case && !has_upper(patterns, s.fixed))
-    let pcre: regex.PcreMatcher = try {
-        regex.compile_pcre_with(text, regex.PcreOptions { case_insensitive: icase, multi_line: true, dot_all: s.dotall, crlf: s.crlf, need_captures: s.captures })?
-    } catch { regex.Refused { .. } => fail UsageError { message: "PCRE: cannot use the pattern '${patterns[0]}'" } }
+    let how: regex.PcreOptions = regex.PcreOptions { case_insensitive: icase, multi_line: true, dot_all: s.dotall, crlf: s.crlf, need_captures: s.captures }
+    // Without Unicode, the engine refuses a class with a wide character in it.
+    let bytes: Option<regex.PcreMatcher> = if s.unicode { .None } else { try { .Some(regex.compile_pcre_with("(?-u:$text)", how)?) } catch { regex.Refused { .. } => .None } }
+    let pcre: regex.PcreMatcher = if bytes is .Some(p) { p } else { try { regex.compile_pcre_with(text, how)? } catch { regex.Refused { .. } => fail UsageError { message: "PCRE: cannot use the pattern '${patterns[0]}'" } } }
     let loose: Syntax = s
     loose.dialect = .Loose
     loose.ignore_case = icase
@@ -164,7 +187,7 @@ priv fn job_of(opts: Options, patterns: [str], place: Setting) -> Job fails { Us
     let quiet: bool = opts.quiet && !opts.stats
     if mode == .Count && opts.only_matching { mode = .CountMatches }
     if mode == .CountMatches && opts.invert { mode = .Count }
-    if quiet && mode != .FilesWithoutMatch && mode != .Json { mode = .FilesWithMatches }
+    if opts.quiet && mode != .FilesWithoutMatch && mode != .Json { mode = .FilesWithMatches }
     let wanted: Options = opts.clone()
     wanted.syntax.captures = opts.replace.is_some()
     let (re, pcre) = compile_with(patterns, wanted)?
@@ -182,9 +205,14 @@ priv fn job_of(opts: Options, patterns: [str], place: Setting) -> Job fails { Us
     let multiline: bool = opts.syntax.multiline && (re.multiline || pcre.is_some() || opts.engine == .Pcre || opts.syntax.null_data || (edges && (tracked || opts.max_count.is_some() || mode == .Count || mode == .CountMatches)))
     p.multiline = multiline || edges
     let plain: bool = mode == .Matches && !tracked && p.color.is_none() && !p.heading && p.fancy.is_none() && !p.byte_offset && !p.null && p.field_match == b":" && p.before == 0 && p.after == 0
-        && !p.passthru && p.max_columns.is_none() && !p.trim && p.max_count.is_none() && !p.stop_on_nonmatch && p.eol == 10 && !multiline
+        && !p.passthru && p.max_columns.is_none() && !p.trim && !p.stop_on_nonmatch && p.eol == 10 && !multiline
     let between: Vec<u8> = []
-    if rows && (p.heading || p.fancy.is_some()) { between.push(p.eol) } else if rows && p.shows_context() { if p.context_separator is .Some(sep) { between = sep.clone(); between.push(p.eol) } }
+    if rows && (p.heading || p.fancy.is_some() || (p.shows_context() && p.context_separator.is_some())) {
+        let line = std.bytes.Bytes.new()
+        if !p.heading && p.fancy.is_none() { line.push_bytes(p.context_separator ?? []) }
+        end_line(mut line, p)
+        between = line.into_vec()
+    }
     // For a tree, paths and numbers are only collected at first.
     let look: Option<Print> = .None
     if tree {
@@ -204,45 +232,44 @@ priv fn job_of(opts: Options, patterns: [str], place: Setting) -> Job fails { Us
     }
     m.rail = rail_of(m)
     Job {
-        m, decoder: Decoder.new(opts.encoding), zip: opts.zip, pre: opts.pre.clone(), pre_globs, max_bytes: opts.max_bytes, mmap: opts.mmap, between,
+        m, decoder: Decoder.new(opts.encoding), zip: opts.zip, pre: opts.pre.clone(), starting: std.sync.Semaphore.new(most_starts()), pre_globs, max_bytes: opts.max_bytes, mmap: opts.mmap, between,
         quiet: opts.quiet, one_is_enough: quiet && mode != .Json, timed: opts.stats || mode == .Json, messages: !opts.no_messages, threads: place.threads, tree: look,
     }
 }
 
 priv fn add_glob(mut rules: Vec<IgnoreRule>, g: Glob, fold: bool) fails { UsageError } {
-    if bad_glob(std.bytes.of_str(g.text)) is .Some(e) { fail UsageError { message: "error parsing glob '${g.text}': $e" } }
-    add_rule(mut rules, std.bytes.of_str(g.text), fold || g.ignore_case)
+    if add_rule(mut rules, std.bytes.of_str(g.text), fold || g.ignore_case, false) is .Some(e) { fail UsageError { message: "error parsing glob '${g.text}': $e" } }
 }
 
-priv fn walk_of(opts: Options, cwd: str, threads: u64, mut warnings: Vec<str>) -> Walk needs { std.sys.Fs, std.sys.Env } fails { UsageError } {
+priv fn walk_of(opts: Options, cwd: str, threads: u64, mut warnings: Vec<str>, mut notes: Vec<str>) -> Walk needs { std.sys.Fs, std.sys.Env } fails { UsageError } {
     let w = Walk {
         types: TypeFilter.of(opts.types)?, kinds: [!opts.no_dot, !opts.no_dot, !opts.no_vcs, !opts.no_vcs && !opts.no_exclude],
-        parents: !opts.no_parent, needs_git: !opts.no_require_git, fold: opts.ignore_file_case, hidden: opts.hidden, follow: opts.follow,
+        parents: !opts.no_parent, needs_git: !opts.no_require_git, fold: opts.ignore_file_case, warn: !opts.no_messages && !opts.no_ignore_messages, hidden: opts.hidden, follow: opts.follow,
         one_file_system: opts.one_file_system, max_depth: opts.max_depth, max_filesize: opts.max_filesize, debug: opts.debug, threads, cwd: cwd.clone(),
     }
     for g in opts.globs { add_glob(mut w.globs, g, opts.glob_ignore_case)? }
     if !opts.no_files {
         for f in opts.ignore_files {
             let data: Vec<u8> = try { std.sys.Fs.read(f)? } catch { e => { if !opts.no_ignore_messages { warnings.push("$f: ${why(e)}") }; continue } }
-            w.files.push(parse_ignore(data, w.fold))
+            w.files.push(parse_ignore(f, data, false, w.warn, mut notes))
         }
     }
     w
 }
 
-/// The ignore file for all repositories: `core.excludesFile`, or Git's
-/// default for it.
+/// The ignore file for all repositories: the first `core.excludesFile`, or
+/// Git's default for it.
 priv fn global_ignore_file() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let home: str = std.sys.Env.var_non_empty(if std.os.windows() { "USERPROFILE" } else { "HOME" }) ?? ""
     let config: str = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
-    for file in ["$home/.gitconfig", "$config/git/config"] {
+    for file in [std.sys.Env.var_non_empty("GIT_CONFIG_GLOBAL") ?? "", "$home/.gitconfig", "$config/git/config", std.sys.Env.var_non_empty("GIT_CONFIG_SYSTEM") ?? ""] {
         let data: Vec<u8> = try { std.sys.Fs.read(file)? } catch { std.sys.IoError { .. } => continue }
         let text: str = std.text.from_utf8_lossy(data)
         for line in text.split("\n") {
             let equals: u64 = line.find("=") ?? { continue }
             if std.text.ascii_lower_str(line[..equals].trim()) != "excludesfile" { continue }
             let value: str = line[equals + 1..].trim().trim_matches("\"").trim().clone()
-            if value.is_empty() { continue }
+            if value.is_empty() || value.contains(" ") || value.contains("\t") { continue }
             return .Some(if value.starts_with("~/") { "$home${value[1..]}" } else { value })
         }
     }
@@ -286,7 +313,7 @@ priv fn add_file(mut tasks: Vec<Task>, path: str, explicit: bool) {
 
 /// Run a parsed command. Exit code 0 = found, 1 = nothing found,
 /// 2 = something could not be read.
-priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.FsSys, std.os.Libc, std.tasks.Tasks } fails { UsageError, std.sys.IoError } {
+priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.FsSys, std.os.Libc, std.tasks.Tasks } fails { UsageError, std.sys.IoError } {
     let patterns: Vec<str> = []
     if opts.mode.searches() {
         if opts.patterns.is_empty() && opts.pattern_files.is_empty() {
@@ -294,13 +321,18 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
             opts.patterns.push(opts.paths[0].clone())
             opts.paths = opts.paths.view_of()[1..].to_vec()
         }
+        for p in opts.patterns { check_text(p, "the pattern")? }
+        if opts.replace is .Some(text) { check_text(text, "the value of -r")? }
         patterns = all_patterns(opts)?
     }
-    let paths: Vec<str> = opts.paths.clone()
-    for (file, end) in opts.path_files { for p in read_list(file, end)? { if !p.is_empty() { paths.push(p.clone()) } } }
+    for g in opts.globs { check_text(if g.text.starts_with("!") { g.text[1..].clone() } else { g.text.clone() }, "the value of -g")? }
+    let paths: Vec<str> = []
+    for (file, end) in opts.path_files { for p in read_list(file, end, false)? { paths.push(p.clone()) } }
+    paths.append_move(opts.paths.clone())
+    if paths.is_empty() && !opts.path_files.is_empty() { fail UsageError { message: "--in and --in0 need at least one path" } }
     let stdin_used: bool = opts.pattern_files.contains("-")
     for (file, _) in opts.path_files { if file == "-" { stdin_used = true } }
-    let implicit: bool = paths.is_empty() && opts.path_files.is_empty()
+    let implicit: bool = paths.is_empty()
     if implicit { paths.push(if opts.mode.searches() && !stdin_used && stdin_has_data() { "-" } else { "." }) }
 
     let tty: bool = std.sys.Stdio.is_tty(1)
@@ -310,13 +342,14 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
     if threads == 0 { threads = std.tasks.Tasks.width() }
     let all = Report.new(0)
     let warnings: Vec<str> = []
-    let walk: Walk = walk_of(opts, cwd, threads, mut warnings)?
+    // What does not change the exit code.
+    let notes: Vec<str> = []
+    let walk: Walk = walk_of(opts, cwd, threads, mut warnings, mut notes)?
 
     // What there is to search, and how large the first thing is.
     let tasks: Vec<Task> = []
     let flat: Vec<str> = []
     let named: Vec<str> = []
-    let notes: Vec<str> = []
     // One order for everything, not just within each folder.
     let mixed: bool = opts.sort != .None && (opts.sort != .Path || opts.sort_reverse)
     let one_file: bool = paths.len() == 1
@@ -329,7 +362,7 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
         let st: std.sys.Stat = match stat { .Ok(st) => st, .Err(e) => { warnings.push("$path: ${why(e)}"); continue } }
         if st.kind == .Dir {
             if git_wide {
-                if global_ignore_file() is .Some(file) { walk.global = load_ignore(file, walk.fold) }
+                if global_ignore_file() is .Some(file) { walk.global = load_ignore(file, walk.fold, walk.warn, mut notes) }
                 git_wide = false
             }
             one_file = false
@@ -338,7 +371,7 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
             if mixed { flat.append_move(move files); continue }
             if !files.is_empty() { tasks.push(Task { files: sort_files(move files, opts.sort, false) }) }
         } else if mixed { flat.push(path.clone()); named.push(path) }
-        else if st.len >= BIG_FILE { tasks.push(Task { files: [path], explicit: true, large: .Some(st.len) }) }
+        else if st.len >= SPLIT { tasks.push(Task { files: [path], explicit: true, large: .Some(st.len) }) }
         else { add_file(mut tasks, path, true) }
     }
     if mixed { for f in sort_files(move flat, opts.sort, opts.sort_reverse) { add_file(mut tasks, f, named.contains(f)) } }
@@ -353,18 +386,19 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
         opts.pre = std.sys.which(opts.pre, .AllowScripts) ?? { fail UsageError { message: "${opts.pre}: could not find executable in PATH" } }
     }
     let job: Job = job_of(opts, patterns, place)?
+    if !job.pre.is_empty() { job.pre_at = std.sys.which(job.pre, .AllowScripts) ?? job.pre.clone() }
     // A tree starts with the folder itself.
     if implicit && job.tree.is_none() { job.m.print.strip = true }
     if opts.debug {
         std.sys.Stdio.eprintln("vg: $threads threads, patterns: ${std.text.join(patterns, " | ")}")
         std.sys.Stdio.eprintln("vg: engine: ${if job.m.pcre.is_some() { "PCRE" } else if can_jump(job.m.re) { "jumps to where a match may be" } else { "reads every byte" }}")
-        for n in notes { std.sys.Stdio.eprintln("vg: $n") }
     }
+    for n in notes { std.sys.Stdio.eprintln("vg: $n") }
     for w in warnings { job.complain(mut all, w) }
 
     if opts.mode == .ListFiles {
         let out = std.bytes.Bytes.new()
-        for t in tasks { for f in t.files { push_path_line(mut out, job.m.print, f) } }
+        for t in tasks { for f in t.files { push_path(mut out, job.m.print, f); out.push_byte(if job.m.print.null { 0 } else { NEWLINE_BYTE }) } }
         if job.tree is .Some(p) { out = tree_text(p, out, false) }
         if !out.is_empty() { all.found = true; if !opts.quiet { std.sys.Stdio.write_out(out)? } }
         return if all.failed { 2 } else if all.found { 0 } else { 1 }
@@ -376,15 +410,16 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
         if all.found && job.one_is_enough { break }
         if t.folder is .Some(path) {
             // One match is enough, so search each level before the next.
-            let tree: Tree = Tree.at(walk, path)
+            let said: Vec<str> = []
+            let tree: Tree = Tree.at(walk, path, mut said)
             let seen: u64 = 0
             while !tree.level.is_empty() && !(all.found && job.one_is_enough) {
                 let wrong: Vec<str> = []
-                let said: Vec<str> = []
                 let files: Vec<str> = tree.next(walk, mut wrong, mut said)
                 while seen + files.len() > QUIET_FILES && !tree.level.is_empty() { files.append_move(tree.next(walk, mut wrong, mut said)) }
                 seen += files.len()
-                if opts.debug { for n in said { std.sys.Stdio.eprintln("vg: $n") } }
+                for n in said { std.sys.Stdio.eprintln("vg: $n") }
+                said.clear()
                 for e in wrong { job.complain(mut all, e) }
                 search_files(job, files, false, mut all)?
             }
@@ -406,7 +441,7 @@ priv fn run(move opts: Options, timer: std.time.Timer) -> u8 needs { std.sys.Env
         std.sys.Stdio.write_out(std.bytes.of_str(total_line(p, all.tally, job.m.invert, timer.elapsed_ns())))?
     }
     if opts.stats || job.m.mode == .Json {
-        if opts.quiet { all.tally.printed = 0 }
+        if opts.quiet { all.tally.printed = 0; if opts.invert { all.tally.matches = all.tally.lines } }
         std.sys.Stdio.write_out(std.bytes.of_str(summary(all.tally, timer.elapsed_ns(), job.m.mode == .Json)))?
     }
     if all.found && job.one_is_enough { return 0 }
@@ -454,13 +489,14 @@ priv fn update(channel: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.o
     match std.sys.run_raw_inherit(run, how)? { .Code { code: 0 } => 0, _ => 2 }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.os.Libc } {
     let timer: std.time.Timer = std.time.Timer.start()
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         try {
             let argv: Vec<str> = std.os.args()
             let opts: Options = parse_args(argv, Options {})?
-            if !opts.no_config {
+            // Help is there even if the configuration is broken.
+            if !opts.no_config && !(opts.mode is .Help | .ShortHelp | .Version | .PcreVersion) {
                 let extra: Vec<str> = config_args()
                 if !extra.is_empty() { extra.append_move(move argv); opts = parse_args(extra, Options {})? }
             }

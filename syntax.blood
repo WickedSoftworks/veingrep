@@ -76,6 +76,10 @@ pub struct Syntax {
     pub max_states: u64 = 4096,
 }
 
+/// Whether only a NUL ends a line for `^` and `$`. PCRE2 and searches across
+/// lines also take a newline.
+pub fn Syntax.records(s: Syntax) -> bool { s.null_data && !s.multiline && s.dialect == .Rust }
+
 @derive(Copy, Eq)
 pub enum Dialect {
     Rust,
@@ -91,6 +95,9 @@ const MAX_REPEAT: u64 = 1000000
 const TOP: u32 = 0x10FFFF
 /// Stands for the end of input.
 const END: u32 = 0x110000
+/// A group with a number from here on is a backreference: the number of the
+/// group that it repeats, doubled, and one more if case does not matter.
+const REFERENCE: u32 = 0x80000000
 
 @derive(Copy)
 priv struct Flags {
@@ -101,6 +108,8 @@ priv struct Flags {
     unicode: bool,
     verbose: bool,
     crlf: bool,
+    /// Lines end with a NUL, and only there does `$` match.
+    records: bool,
 }
 
 pub struct Parser {
@@ -121,7 +130,7 @@ pub struct Parser {
 pub fn Parser.new(pattern: str, s: Syntax, icase: bool) -> Parser {
     Parser {
         chars: scalars(pattern), at: 0, depth: 0, dialect: s.dialect, groups: 0, names: [], folds: [], literal: false, upper: false,
-        flags: Flags { icase, multi: true, dotall: s.multiline && s.dotall, swap: false, unicode: s.unicode, verbose: false, crlf: s.crlf },
+        flags: Flags { icase, multi: true, dotall: s.multiline && s.dotall, swap: false, unicode: s.unicode, verbose: false, crlf: s.crlf, records: s.records() },
     }
 }
 
@@ -296,8 +305,8 @@ priv fn parse_atom(mut p: Parser) -> Node fails { BadPattern } {
         let gaps: Vec<Range> = if p.flags.dotall { [] } else if p.flags.crlf { [one(10), one(13)] } else { [one(10)] }
         return p.set_node(negate(gaps, p.top()))
     }
-    if c == '^' { return .At(if !p.flags.multi { .TextStart } else if p.flags.crlf { .CrlfStart } else { .LineStart }, false) }
-    if c == '$' { return .At(if !p.flags.multi { .TextEnd } else if p.flags.crlf { .CrlfEnd } else { .LineEnd }, false) }
+    if c == '^' { return .At(if !p.flags.multi || p.flags.records { .TextStart } else if p.flags.crlf { .CrlfStart } else { .LineStart }, false) }
+    if c == '$' { return .At(if !p.flags.multi || p.flags.records { .TextEnd } else if p.flags.crlf { .CrlfEnd } else { .LineEnd }, false) }
     if c == '*' || c == '+' || c == '?' || c == '{' { fail missing() }
     if c != '\\' { return p.literal_node(c) }
     parse_escape_atom(mut p)?
@@ -385,6 +394,7 @@ priv fn parse_escape_atom(mut p: Parser) -> Node fails { BadPattern } {
         if c == 'K' { p.at += 1; return .Concat([]) }
         if (c >= '1' && c <= '9') || c == 'g' || c == 'k' {
             p.at += 1
+            if c < 'g' && (peek(p) < '0' || peek(p) > '9') { return .Group(.Concat([]), REFERENCE + (c - '0') * 2 + (if p.flags.icase { 1 } else { 0 })) }
             if c == 'g' || c == 'k' {
                 let open: u32 = peek(p)
                 let close: u32 = if open == '{' { '}' } else if open == '<' { '>' } else if open == '\'' { '\'' } else { fail BadPattern { why: "backreference" } }
@@ -392,14 +402,110 @@ priv fn parse_escape_atom(mut p: Parser) -> Node fails { BadPattern } {
                 while peek(p) != close { if peek(p) == END { fail BadPattern { why: "backreference" } }; p.at += 1 }
                 p.at += 1
             } else { while peek(p) >= '0' && peek(p) <= '9' { p.at += 1 } }
-            return .Repeat(.Set([Range { lo: 0, hi: TOP }]), 0, .None, false)
+            return anything()
         }
     }
     if parse_class(mut p)? is .Some(set) { return p.set_node(set.clone()) }
-    let hex: bool = c == 'x'
+    let hex: bool = c == 'x' && peek_at(p, 1) != '{'
     let v: u32 = parse_escape(mut p)?
     if hex && !p.flags.unicode && v >= 128 && v < 256 { return .Bytes([one(v)]) }
     p.literal_node(v)
+}
+
+priv fn anything() -> Node { .Repeat(.Set([Range { lo: 0, hi: TOP }]), 0, .None, false) }
+
+/// A pattern without backreferences that matches wherever `node` does. Where
+/// one repeats a single character, as in `(["']).*\1`, there is a branch for
+/// each character that it may be. Otherwise it may be anything. The branches
+/// have at most `room` nodes in all.
+pub fn without_references(node: Node, mut room: u64) -> Node {
+    match node {
+        .Group(inner, i) => if i >= REFERENCE { anything() } else { .Group(without_references(inner, mut room), i) },
+        .Repeat(inner, least, most, lazy) => .Repeat(without_references(inner, mut room), least, most, lazy),
+        .Alt(items) => { let out: Vec<Node> = []; for item in items { out.push(without_references(item, mut room)) }; .Alt(out) },
+        .Concat(items) => {
+            let out: Vec<Node> = []
+            let i: u64 = 0
+            while i < items.len() {
+                let last: u64 = i
+                let set: Vec<Range> = []
+                if items[i] is .Group(inner, group) {
+                    if inner is .Concat(own) { if own.len() == 1 {
+                        if own[0] is .Char(c) { set.push(one(c)) }
+                        if own[0] is .Set(ranges) { set = ranges.clone() }
+                    } }
+                    if !set.is_empty() { for j in i + 1..items.len() { if refers(items[j], group) { last = j } } }
+                    if last > i {
+                        let choices: Vec<(Vec<Range>, Vec<Range>)> = choices_of(set)
+                        let size: u64 = 0
+                        for item in items[i..last + 1] { size += node_count(item) }
+                        if size * choices.len() <= room {
+                            room -= size * choices.len()
+                            let branches: Vec<Node> = []
+                            for (exact, folded) in choices {
+                                let parts: Vec<Node> = [.Set(exact.clone())]
+                                for item in items[i + 1..last + 1] { parts.push(filled_in(item, group, exact, folded)) }
+                                branches.push(without_references(.Concat(parts), mut room))
+                            }
+                            out.push(.Alt(branches))
+                            i = last + 1
+                            continue
+                        }
+                    }
+                }
+                out.push(without_references(items[i], mut room))
+                i += 1
+            }
+            .Concat(out)
+        },
+        _ => node.clone(),
+    }
+}
+
+/// What a character of `set` may be, and then what it is if case does not
+/// matter. All characters above ASCII are one choice.
+priv fn choices_of(set: [Range]) -> Vec<(Vec<Range>, Vec<Range>)> {
+    let out: Vec<(Vec<Range>, Vec<Range>)> = []
+    let wide: Vec<Range> = []
+    for r in set {
+        for c in r.lo..std.num.min(r.hi + 1, 128) {
+            let folded: Vec<Range> = [one(c)]
+            if is_letter(c) { folded = [one(c & ~32), one(c | 32), Range { lo: 128, hi: TOP }] }
+            out.push(([one(c)], folded))
+        }
+        if r.hi >= 128 { wide.push(Range { lo: std.num.max(r.lo, 128), hi: r.hi }) }
+    }
+    if !wide.is_empty() { out.push((wide, [Range { lo: 0, hi: TOP }])) }
+    out
+}
+
+/// `node` with the references to `group` replaced.
+priv fn filled_in(node: Node, group: u32, exact: Vec<Range>, folded: Vec<Range>) -> Node {
+    match node {
+        .Group(inner, i) => if i >= REFERENCE && (i - REFERENCE) / 2 == group { .Set(if i & 1 == 1 { folded.clone() } else { exact.clone() }) } else { .Group(filled_in(inner, group, exact, folded), i) },
+        .Repeat(inner, least, most, lazy) => .Repeat(filled_in(inner, group, exact, folded), least, most, lazy),
+        .Alt(items) => { let out: Vec<Node> = []; for item in items { out.push(filled_in(item, group, exact, folded)) }; .Alt(out) },
+        .Concat(items) => { let out: Vec<Node> = []; for item in items { out.push(filled_in(item, group, exact, folded)) }; .Concat(out) },
+        _ => node.clone(),
+    }
+}
+
+priv fn refers(node: Node, group: u32) -> bool {
+    match node {
+        .Group(inner, i) => (i >= REFERENCE && (i - REFERENCE) / 2 == group) || refers(inner, group),
+        .Repeat(inner, _, _, _) => refers(inner, group),
+        .Alt(items) | .Concat(items) => { for item in items { if refers(item, group) { return true } }; false },
+        _ => false,
+    }
+}
+
+priv fn node_count(node: Node) -> u64 {
+    match node {
+        .Group(inner, _) => 1 + node_count(inner),
+        .Repeat(inner, least, most, _) => 1 + node_count(inner) * std.num.max(most ?? least, 1),
+        .Alt(items) | .Concat(items) => { let n: u64 = 1; for item in items { n += node_count(item) }; n },
+        _ => 1,
+    }
 }
 
 priv fn starts_with(p: Parser, ahead: u64, text: str) -> bool {
@@ -426,7 +532,10 @@ priv fn parse_class(mut p: Parser) -> Option<Vec<Range>> fails { BadPattern } {
         p.at += 1
         let (found, flipped) = parse_property(mut p)?
         if flipped { negated = !negated }
-        return .Some(if negated { negate(found, TOP) } else { found.clone() })
+        // Other cases first: with `-i`, `\P{Lu}` is no letter that has cases.
+        let all: Vec<Range> = found.clone()
+        p.fold(mut all)
+        return .Some(if negated { negate(all, TOP) } else { all })
     }
     else { return .None }
     p.at += 1
@@ -472,6 +581,9 @@ priv fn parse_property(mut p: Parser) -> (Vec<Range>, bool) fails { BadPattern }
     if name.starts_with("^") { fail BadPattern { why: "Unicode property not found" } }
     let mask: u64 = regex.ucd.gc_mask_fold(name)
     if mask == 0 { mask = regex.ucd.gc_mask_long(name) }
+    // For PCRE2, these three are one without case.
+    let cased: u64 = regex.ucd.gc_mask_fold("lu") | regex.ucd.gc_mask_fold("ll") | regex.ucd.gc_mask_fold("lt")
+    if p.flags.icase && p.dialect != .Rust && mask & cased != 0 && mask & ~cased == 0 { mask = cased }
     if mask != 0 {
         let unassigned: u64 = 1u64 << 29
         let table: buf<u64> = regex.ucd.decode_gc()
@@ -596,9 +708,11 @@ priv fn set_char(mut p: Parser) -> u32 fails { BadPattern } {
     let c: u32 = peek(p)
     if c == END { fail BadPattern { why: "unclosed character class" } }
     p.at += 1
+    // Without Unicode, a set is made of bytes, and only `\xFF` means one.
+    let byte: bool = c == '\\' && peek(p) == 'x' && peek_at(p, 1) != '{'
     if c == '\\' { c = parse_escape(mut p)? }
     p.note(c)
-    if !p.flags.unicode && c > 255 { fail BadPattern { why: "Unicode not allowed here" } }
+    if !p.flags.unicode && c > (if byte || p.dialect != .Rust { 255 } else { 127 }) { fail BadPattern { why: "Unicode not allowed here" } }
     c
 }
 

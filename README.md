@@ -2,9 +2,9 @@
 
 A command-line tool that searches files for lines matching a pattern, written in
 [Blood](https://blood-lang.org). It has the features and options of
-[ripgrep](https://github.com/BurntSushi/ripgrep) 15.2, gives the same results
-apart from the differences listed below, and is as fast or faster in every search measured here on
-an Apple M5 Pro. The command is `vg`.
+[ripgrep](https://github.com/BurntSushi/ripgrep) 16.0, gives the same results
+apart from the differences listed below, and was not slower in any search measured here
+on an Apple M5 Pro. The command is `vg`.
 
 ## Install
 
@@ -131,7 +131,8 @@ To have it without typing it each time, make an alias, such as `alias vgf='vg --
 - When the output is not a terminal, `vg` still prints the path and line number. `-I` and `-N` turn
   them off. On a terminal the defaults are ripgrep's.
 - `-P` uses the engine in Blood's `regex` package, not PCRE2 itself. The two agreed in the
-  checks below, but PCRE2 may know syntax that this engine refuses.
+  checks below, but PCRE2 may know syntax that this engine refuses. With `--no-unicode`, a pattern
+  that has a character such as `é` inside `[...]` is read as if that option were not there.
 - `-z` looks at what is in a file, not at its name. A text file named `x.gz` is searched as text.
 - The settings file is `VG_CONFIG_PATH`, not `RIPGREP_CONFIG_PATH`. `VG_THREADS` sets the number of
   threads, like `-j`.
@@ -140,9 +141,7 @@ To have it without typing it each time, make an alias, such as `alias vgf='vg --
 - In a binary file, a zero byte ends a line, as in ripgrep on macOS. On Linux, ripgrep counts such
   lines differently unless you give it `--no-mmap`.
 - With `-m` and `-A` or `-v`, "bytes searched" in `--stats` can be off by a line.
-
-What ripgrep 16 added is included where its release notes describe it, but has only been compared
-with version 15.2.
+- With `--null-data -U`, `^` and `$` can match in other places than in ripgrep.
 
 ## Which files are searched
 
@@ -157,20 +156,27 @@ with version 15.2.
 
 ## Accuracy
 
-Last run on 2026-12-31 against ripgrep 15.2.0, on macOS:
+Last run on 2027-01-01 against ripgrep 16.0.0, on macOS:
 
 | Check | Same as ripgrep |
 |---|---|
-| Options and combinations of them (`bench/options.py`) | 2,856 of 2,856 |
+| Options and combinations of them (`bench/options.py`) | 3,996 of 3,996 |
 | Every encoding (`bench/options.py`) | 580 of 580 |
 | Large files searched in parallel (`bench/options.py`) | 210 of 210 |
-| Random patterns with random options (`bench/options.py`, three runs) | 2,092 of 2,100 |
-| Older targeted cases and random patterns (`bench/parity.py`) | 73 of 73, 1,000 of 1,000 |
+| Large files searched in pieces, with options (`bench/options.py`) | 1,119 of 1,119 |
+| Random patterns with random options (`bench/options.py`, three runs) | 2,089 of 2,100 |
+| Random patterns with `-P` and backreferences (`bench/options.py`, three runs) | 2,087 of 2,100 |
+| Bugs found by comparing with ripgrep 16.0 (`bench/reported.py`) | 1,251 of 1,251 |
+| Random globs and ignore rules (`bench/reported.py`, four runs) | 15,232 of 15,236 |
+| Older targeted cases and random patterns (`bench/parity.py`) | 77 of 77, 1,000 of 1,000 |
 
 `options.py` compares the output byte for byte, and leaves out four kinds of cases that differ on
-purpose or in ways too rare to matter; they are listed in it. The random cases that differ, as far as
-they were looked into, come from ripgrep: with `-P -r` it can cut a character such as `é` in half,
-and with `-U` it forgets what was before a match.
+purpose or in ways too rare to matter; they are listed in it. Most of the random cases that differ, as
+far as they were looked into, come from ripgrep: with `-P` and a pattern that can match nothing, it
+can cut a character such as `é` in half, and with `-U` it forgets what was before a match. Two kinds
+are `vg`'s own: `-P --no-unicode` with such a character inside `[...]` (see above), and ignore rules
+with both an open `[` and a backwards range, such as `[{a,b}--/`. ripgrep warns about those rules and
+skips them, and `vg` reads them as plain text.
 
 ## Speed
 
@@ -178,51 +184,53 @@ Median of 15 runs in milliseconds, on an Apple M5 Pro with files already in memo
 away. "Log" is one generated 53.7 MB file. "Tree" is the Blood repository, about 8,000 files. The
 fastest time in each row is bold.
 
-| Search | veingrep | ripgrep 15.2.0 | bgrep 0.1.9 |
+| Search | veingrep | ripgrep 16.0.0 | bgrep 0.1.9 |
 |---|---|---|---|
-| log, plain text `fn ` | **5.4** | 9.1 | 7.2 |
-| log, plain text `worker` (every line) | **7.3** | 51.9 | 12.9 |
-| log, `fn worker_[0-9]+` | **6.6** | 10.0 | 10.4 |
-| log, `[a-z]{10,100}` (no matches) | **6.1** | 72.6 | 11.4 |
-| log, no matches | 5.5 | 8.9 | **5.4** |
-| log, `-c worker` | **5.7** | 19.6 | 7.0 |
-| log, `-v worker` | **5.7** | 19.0 | 7.4 |
-| log, `-o worker_[0-9]+` | **13.2** | 90.8 | 37.4 |
-| log, `-r X worker` | **18.1** | 81.0 | 28.9 |
-| log, `--json worker` | **9.9** | 331.8 | 113.8 |
-| log, `-m10 worker` | 2.7 | 3.2 | **2.6** |
-| log, `--stats -c worker` | **7.0** | 31.1 | 18.7 |
-| log, `-U ok[^\n]*\n` | **42.7** | 77.1 | 394.1 |
-| log, `-P worker_(?=1)` | **7.8** | 30.3 | 11.4 |
-| log, `-E utf-16le -c x` | **45.8** | 47.1 | 84.3 |
-| tree, plain text `fn ` | **57.6** | 77.5 | 79.3 |
-| tree, `-l fn` | **52.6** | 78.1 | 78.7 |
-| tree, `-c fn` | **55.4** | 77.8 | 78.8 |
-| tree, `fn [a-z_]+\(` | **56.2** | 78.0 | 79.7 |
-| tree, `[a-z]{10,100}` | **62.8** | 87.5 | 77.2 |
-| tree, `--files` | **10.7** | 14.0 | 12.5 |
-| tree, no matches | **54.5** | 78.8 | 79.1 |
-| tree, `-i needs` | **58.8** | 78.8 | 80.1 |
-| tree, `TODO\|FIXME` | **58.8** | 79.2 | 79.7 |
-| tree, `-w let` | **67.7** | 80.7 | 80.0 |
-| tree, `-C2 TODO` | **54.4** | 79.2 | 79.0 |
-| tree, `-o [a-z]+_[a-z]+` | **86.3** | 114.0 | 301.6 |
-| tree, `-r X 'fn '` | **66.4** | 80.0 | 80.1 |
-| tree, `--json 'fn '` | **66.0** | 78.9 | 79.5 |
-| tree, `--color always 'let '` | **64.8** | 76.1 | 79.1 |
-| tree, `-tpy import` | **9.6** | 14.4 | 12.5 |
-| tree, `-uuu 'fn '` | **62.8** | 79.4 | 82.4 |
-| tree, `-U fn [^{]*\n` | **67.5** | 81.6 | 79.7 |
-| tree, `-P (?<=pub )fn` | **59.9** | 79.0 | 81.3 |
-| tree, `--sort path -l fn` | **55.2** | 157.6 | 83.7 |
-| tree, `--stats 'fn '` | **62.4** | 77.9 | 78.7 |
-| tree, `-q -v zzzz` | **3.3** | 5.3 | 3.7 |
+| log, plain text `fn ` | **4.8** | 8.4 | 6.4 |
+| log, plain text `worker` (every line) | **6.5** | 50.7 | 11.9 |
+| log, `fn worker_[0-9]+` | **5.2** | 8.8 | 8.8 |
+| log, `[a-z]{10,100}` (no matches) | **5.2** | 69.4 | 10.5 |
+| log, no matches | 4.6 | 7.8 | **4.4** |
+| log, `-c worker` | **4.8** | 18.7 | 5.9 |
+| log, `-v worker` | **5.0** | 18.2 | 6.6 |
+| log, `-o worker_[0-9]+` | **8.0** | 85.5 | 34.4 |
+| log, `-r X worker` | **11.5** | 77.3 | 26.7 |
+| log, `--json worker` | **7.6** | 315.7 | 108.8 |
+| log, `-m10 worker` | 2.1 | 2.4 | **2.0** |
+| log, `--stats -c worker` | **5.1** | 30.2 | 17.9 |
+| log, `-U ok[^\n]*\n` | **34.4** | 74.5 | 382.9 |
+| log, `-P worker_(?=1)` | **6.8** | 29.7 | 10.5 |
+| log, `-E utf-16le -c x` | **38.3** | 44.5 | 82.2 |
+| tree, plain text `fn ` | **52.6** | 77.3 | 77.8 |
+| tree, `-l fn` | **50.4** | 75.3 | 76.6 |
+| tree, `-c fn` | **51.8** | 75.1 | 77.0 |
+| tree, `fn [a-z_]+\(` | **54.2** | 77.6 | 77.9 |
+| tree, `[a-z]{10,100}` | **59.9** | 75.8 | 75.2 |
+| tree, `--files` | **8.7** | 13.6 | 11.5 |
+| tree, no matches | **51.0** | 78.4 | 77.7 |
+| tree, `-i needs` | **54.7** | 78.0 | 77.8 |
+| tree, `TODO\|FIXME` | **53.5** | 78.4 | 77.8 |
+| tree, `-w let` | **63.9** | 75.8 | 77.8 |
+| tree, `-C2 TODO` | **50.8** | 78.0 | 76.9 |
+| tree, `-o [a-z]+_[a-z]+` | **78.2** | 95.0 | 272.4 |
+| tree, `-r X 'fn '` | **57.4** | 77.8 | 77.8 |
+| tree, `--json 'fn '` | **55.7** | 76.8 | 77.4 |
+| tree, `--color always 'let '` | **65.9** | 76.3 | 76.9 |
+| tree, `-tpy import` | **8.5** | 13.9 | 11.6 |
+| tree, `-uuu 'fn '` | **55.2** | 77.1 | 79.3 |
+| tree, `-U fn [^{]*\n` | **58.9** | 78.5 | 75.6 |
+| tree, `-P (?<=pub )fn` | **53.3** | 75.4 | 77.9 |
+| tree, `--sort path -l fn` | **52.6** | 146.0 | 81.4 |
+| tree, `--stats 'fn '` | **52.8** | 77.2 | 77.2 |
+| tree, `-q -v zzzz` | **2.2** | 3.9 | 2.5 |
 
 - Treat gaps of a few percent as ties. `bgrep`'s output was not checked for the rows with options.
 - Most of a tree search goes on opening and reading files, not on matching. veingrep is ahead there
   mainly because it reads with fewer threads (see below). That number was tuned on this one Mac.
   Other computers are untested.
-- Start-up takes 1.4 ms, against 1.8 for ripgrep.
+- Start-up takes 1.9 ms, against 2.3 for ripgrep.
+- Of 136 other searches, with less common options and on other kinds of text, `vg` was not slower than
+  ripgrep in any. Two on the tree were ties.
 
 [bench/MUSE_BENCHMARKS.md](bench/MUSE_BENCHMARKS.md) has older measurements, including the first
 version, which the Muse Glimmer model wrote.
@@ -238,11 +246,13 @@ version, which the Muse Glimmer model wrote.
 - `filter.blood` handles patterns without fixed text, such as `-i error`, `TODO|FIXME` or
   `[a-z]{10,100}`. It works out which bytes can stand at the start of a match and tests 64 places at
   a time.
+- `words.blood` looks for many fixed words at once, as with `-f`.
 - `walk.blood`, `ignore.blood` and `types.blood` list folders in parallel and decide what to skip.
 - `run.blood` reads and searches files in parallel. On macOS at most five threads open files at once,
-  because more of them slow each other down inside the system. A file of 8 MiB or more that you name
-  directly is split up and searched in parallel too, also for matches across lines. Output order
-  stays the same between runs.
+  because more of them slow each other down inside the system. A large file is split up and searched
+  in parallel too, also for matches across lines. Output order stays the same between runs.
+- `launch.blood` starts the command of `--pre`, on macOS at most two at the same moment, for the same
+  reason.
 - `search.blood` and `print.blood` pick the lines and print them, with `fancy.blood` for `--fancy`
   and `--tree`. `encoding.blood` converts other encodings. `flags.blood` has the options, and
   `main.blood` puts it all together.
@@ -269,6 +279,7 @@ Compare with ripgrep, using the path to your own copy:
 ```
 python3 bench/options.py ./vg /path/to/rg
 python3 bench/parity.py ./vg /path/to/rg
+python3 bench/reported.py ./vg /path/to/rg
 python3 bench/bench.py LOGFILE FOLDER 15 vg=./vg rg=/path/to/rg
 ```
 
@@ -292,9 +303,9 @@ git tag v0.1.0-rc.1 && git push origin v0.1.0-rc.1
 
 - Each one has eight builds, plus `SHA256SUMS.txt`: ARM64 and x86-64 for macOS, Windows, Linux and
   Linux with musl. Nothing is published unless `bench/parity.py` and the install script pass for each
-  one on its own kind of machine, and `bench/options.py` on macOS and Linux. The unit tests run on the
-  machines that build, which leaves out Intel Macs and Windows on ARM. Pull requests run the same
-  checks without publishing.
+  one on its own kind of machine, and `bench/options.py` and `bench/reported.py` on macOS and Linux.
+  The unit tests run on the machines that build, which leaves out Intel Macs and Windows on ARM. Pull
+  requests run the same checks without publishing.
 - After a full release, raise the version before the next push to `main`.
 - Changes to only documents, `bench/` or `patches/` do not publish anything. The "Run workflow"
   button on GitHub's Actions page makes a prerelease at any time.

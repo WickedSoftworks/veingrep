@@ -12,7 +12,8 @@ pub struct Matcher {
     pub mode: Mode = .Matches,
     pub invert: bool = false,
     pub print: Print = Print {},
-    /// Rows are just path, number and text.
+    /// Rows are just path, number and text. With `--max-count`, this and
+    /// `rail` are for what is left once it is known where that ends.
     pub plain: bool = true,
     /// Where each match is matters, not just the line.
     pub spans: bool = false,
@@ -37,8 +38,11 @@ pub enum Binary {
 pub struct Tools {
     dfa: Dfa,
     spans: Spans,
+    groups: Groups,
     pcre: Option<regex.PcreScratch>,
     pub gave_up: bool,
+    /// How much of a file ripgrep looks at on its own before the rest.
+    pub head: u64,
     /// Every match in a large file of `known_size` bytes, if they were
     /// looked for ahead of time.
     pub known: Vec<Span>,
@@ -54,7 +58,7 @@ const NEWLINE_BYTE: u8 = 10
 const STDIN_NAME: str = "<stdin>"
 
 pub fn Tools.new(m: Matcher) -> Tools {
-    Tools { dfa: Dfa.new(m.re), spans: Spans.new(m.re), pcre: if m.pcre is .Some(p) { .Some(p.scratch()) } else { .None }, gave_up: false, known: [], known_size: 0, ahead: UNSEEN, rows: std.bytes.Bytes.new() }
+    Tools { dfa: Dfa.new(m.re.for_lines()), spans: Spans.new(m.re), groups: Groups.new(), pcre: if m.pcre is .Some(p) { .Some(p.scratch()) } else { .None }, gave_up: false, head: 0, known: [], known_size: 0, ahead: UNSEEN, rows: std.bytes.Bytes.new() }
 }
 
 const UNSEEN: (u64, u64) = (1u64, 0u64)
@@ -70,7 +74,7 @@ priv fn next_needle(re: Regex, mut t: Tools, data: [u8], at: u64) -> u64 {
 /// one is quicker for the first few steps.
 @inline
 @overflow(wrap)
-priv fn find_near(data: [u8], from: u64, needle: [u8]) -> u64 {
+pub fn find_near(data: [u8], from: u64, needle: [u8]) -> u64 {
     let last: u64 = needle.len() - 1
     let first: simd<u8, 64> = std.simd.u8x64.splat(needle[0])
     let end: simd<u8, 64> = std.simd.u8x64.splat(needle[last])
@@ -115,7 +119,7 @@ struct Finder {
 
 /// Whether there is something to jump to, so that most of the data can be
 /// skipped.
-pub fn can_jump(re: Regex) -> bool { !re.needle.is_empty() || re.filter.is_some() }
+pub fn can_jump(re: Regex) -> bool { !re.needle.is_empty() || re.for_lines().filter.is_some() }
 
 priv fn Finder.new(mut t: Tools, from: u64) -> Finder { t.ahead = UNSEEN; Finder { hits: [], next: 0, at: from } }
 
@@ -131,12 +135,13 @@ priv fn Finder.step(mut f: Finder, m: Matcher, mut t: Tools, data: [u8]) -> Opti
 @overflow(wrap)
 priv fn Finder.candidate(mut f: Finder, m: Matcher, mut t: Tools, data: [u8]) -> Option<(u64, u64)> {
     let eol: u8 = m.print.eol
+    let re: view Regex = m.re.for_lines()
     if !can_jump(m.re) {
         while f.next == f.hits.len() {
             if f.at >= data.len() { return .None }
             let from: u64 = f.at
             f.at = if from + PIECE >= data.len() { data.len() } else { std.num.min(std.bytes.find_byte(data, from + PIECE, data.len(), eol) + 1, data.len()) }
-            f.hits = Dfa.matching_lines(mut t.dfa, m.re, data[from..f.at])
+            f.hits = if re.many is .Some(words) { words.matching_lines(data[from..f.at], eol) } else { Dfa.matching_lines(mut t.dfa, re, data[from..f.at]) }
             if from > 0 { for h in mut f.hits { h = (h.0 + from, h.1 + from) } }
             f.next = 0
         }
@@ -146,14 +151,14 @@ priv fn Finder.candidate(mut f: Finder, m: Matcher, mut t: Tools, data: [u8]) ->
     // Every matching line contains the needle or passes the filter, so jump
     // to that first.
     while f.at < data.len() {
-        let (hit, sure): (u64, bool) = if m.re.filter is .Some(filter) { filter.next(data, f.at) } else {
-            (next_needle(m.re, mut t, data, f.at), m.re.literal)
+        let (hit, sure): (u64, bool) = if re.filter is .Some(filter) { filter.next(data, f.at) } else {
+            (next_needle(re, mut t, data, f.at), m.re.literal)
         }
         if hit == data.len() { break }
         let start: u64 = line_start(data, f.at, hit, eol)
         let end: u64 = std.bytes.find_byte(data, hit, data.len(), eol)
         f.at = end + 1
-        if sure || Dfa.scan(mut t.dfa, m.re, data, start, end) is .Some(_) { return .Some((start, end)) }
+        if sure || Dfa.scan(mut t.dfa, re, data, start, end) is .Some(_) { return .Some((start, end)) }
     }
     .None
 }
@@ -303,7 +308,7 @@ pub fn find_rows(m: Matcher, mut t: Tools, data: [u8], rail: Rail, room: std.syn
     let at: u64 = 0
     while true {
         let (start, end): (u64, u64) = if quick {
-            let hit: u64 = if at >= data.len() { data.len() } else if m.re.filter is .Some(filter) { filter.next(data, at).0 } else { next_needle(m.re, mut t, data, at) }
+            let hit: u64 = if at >= data.len() { data.len() } else if m.re.for_lines().filter is .Some(filter) { filter.next(data, at).0 } else { next_needle(m.re, mut t, data, at) }
             if hit == data.len() { break }
             (line_start(data, at, hit, NEWLINE_BYTE), std.bytes.find_byte(data, hit, data.len(), NEWLINE_BYTE))
         } else { f.step(m, mut t, data) ?? { break } }
@@ -339,7 +344,7 @@ pub fn emit_rows(m: Matcher, mut t: Tools, data: [u8], rail: Rail, path: str, fo
     let each: u64 = rail.on.1 + rail.off.1
     // Where the matches are only matters to color them, to cut around them or
     // for the column.
-    let marked: bool = rail.on.1 > 0 || p.max_columns.is_some() || p.column
+    let marked: bool = rail.on.1 > 0 || p.max_columns.is_some() || p.column || p.only_matching
     let counts: bool = nice || p.stats
     let f = Finder.new(mut t, 0)
     let i: u64 = 0
@@ -355,6 +360,39 @@ pub fn emit_rows(m: Matcher, mut t: Tools, data: [u8], rail: Rail, path: str, fo
         if found.count == 0 {
             tally.lines += 1
             tally.matches += if marked { marks.len() } else if !counts { 0 } else { count_row(m, mut t, data, rail, start, end, mut marks) }
+        }
+        if p.only_matching && !marks.is_empty() {
+            // A row for each match. One line may have millions of them, so
+            // room is made for some at a time.
+            let next: u64 = 0
+            while next < marks.len() {
+                let some: [Span] = marks[next..std.num.min(next + 256, marks.len())]
+                let most: u64 = (same + each) * some.len() + (some[some.len() - 1].end - some[0].start)
+                make_room(mut out, at, most)
+                let row: [u8] = out.slice_mut(at, at + most)
+                let k: u64 = 0
+                for s in some {
+                    k = lay_part(mut row, k, ends.0)
+                    if p.line_number { k = std.text.write_decimal(mut row, k, line) }
+                    if p.column {
+                        k = lay_part(mut row, k, rail.column)
+                        k = std.text.write_decimal(mut row, k, s.start + 1)
+                    }
+                    k = lay_part(mut row, k, ends.1)
+                    if s.end > s.start {
+                        if rail.on.1 > 0 { k = lay_part(mut row, k, rail.on) }
+                        k = lay_bytes(mut row, k, data, start + s.start, start + s.end)
+                        if rail.on.1 > 0 { k = lay_part(mut row, k, rail.off) }
+                    }
+                    row[k] = NEWLINE_BYTE
+                    k += 1
+                }
+                at += k
+                next += some.len()
+            }
+            line += 1
+            done = std.num.min(end + 1, data.len())
+            continue
         }
         if gutter == 0 && nice { gutter = gutter_of(p, data[start..], line) }
         let left: u64 = start
@@ -531,21 +569,24 @@ pub fn join_matches(m: Matcher, mut t: Tools, hay: [u8], pieces: [(u64, u64)], f
 }
 
 /// What `s` is replaced with.
-priv fn replacement(m: Matcher, mut t: Tools, hay: [u8], s: Span, parts: [Part], mut out: Vec<u8>) {
-    let slots: Vec<Option<u64>> = []
+priv fn replacement(m: Matcher, mut t: Tools, hay: [u8], s: Span, parts: [Part], mut out: std.bytes.Bytes) {
+    let known: bool = false
     for p in parts {
-        let .Some(g) = p.group else { for b in p.text { out.push(b) }; continue }
-        if g == 0 { for b in hay[s.start..s.end] { out.push(b) }; continue }
-        if slots.is_empty() {
+        let .Some(g) = p.group else { out.push_bytes(p.text); continue }
+        if g == 0 { out.push_bytes(hay[s.start..s.end]); continue }
+        if !known {
+            known = true
             if m.pcre is .Some(pcre) {
+                t.groups.slots.clear()
                 for c in pcre.captures_at(hay, s.start) ?? [] {
-                    if c is .Some(span) { slots.push(.Some(span.lo)); slots.push(.Some(span.hi)) } else { slots.push(.None); slots.push(.None) }
+                    if c is .Some(span) { t.groups.slots.push(span.lo); t.groups.slots.push(span.hi) } else { t.groups.slots.push(NOWHERE); t.groups.slots.push(NOWHERE) }
                 }
-            } else { slots = captures(m.re, hay, s) }
+            } else { t.groups.find(m.re, hay, s) }
         }
         let i: u64 = g.to_u64() * 2
-        if i + 1 >= slots.len() { continue }
-        if slots[i] is .Some(lo) { if slots[i + 1] is .Some(hi) { for b in hay[lo..hi] { out.push(b) } } }
+        if i + 1 >= t.groups.slots.len() { continue }
+        let (lo, hi) = (t.groups.slots[i], t.groups.slots[i + 1])
+        if lo != NOWHERE && hi != NOWHERE { out.push_bytes(hay[lo..hi]) }
     }
 }
 
@@ -566,8 +607,6 @@ pub struct Pager {
     /// Lines before `shown` were dropped without being printed.
     gap: bool,
     pub done: bool,
-    /// The end of the last selected line.
-    last: Option<u64>,
     /// Selected blocks so far, for `--max-count`.
     blocks: u64,
     pub tally: Tally,
@@ -591,7 +630,7 @@ pub struct Pager {
 }
 
 pub fn Pager.new(line: u64, base: u64) -> Pager {
-    Pager { base, line, counted: 0, shown: 0, owed: 0, any: false, gap: false, done: false, last: .None, blocks: 0, tally: Tally {}, hush: std.u64.MAX, hushed: false, wary: false, quits: false, nul: .None, heads: .None, room: std.bytes.Bytes.new(), marks: [], gutter: 0 }
+    Pager { base, line, counted: 0, shown: 0, owed: 0, any: false, gap: false, done: false, blocks: 0, tally: Tally {}, hush: std.u64.MAX, hushed: false, wary: false, quits: false, nul: .None, heads: .None, room: std.bytes.Bytes.new(), marks: [], gutter: 0 }
 }
 
 /// For a piece of a file that follows others.
@@ -599,6 +638,33 @@ pub fn Pager.within(line: u64, base: u64) -> Pager {
     let g = Pager.new(line, base)
     g.any = true
     g
+}
+
+/// Go on after `data`, the lines right before a piece: see how much of them
+/// was printed and what context still belongs to them. There is one line more
+/// than could matter for the first match of the piece.
+@overflow(wrap)
+pub fn Pager.look_back(mut g: Pager, m: Matcher, mut t: Tools, data: [u8]) {
+    let eol: u8 = m.print.eol
+    if m.print.line_number { g.line -= std.bytes.count_byte(data, eol) }
+    // The end of the last selected line.
+    let last: Option<u64> = .None
+    let at: u64 = 0
+    let f = Finder.new(mut t, 0)
+    while true {
+        let hit: Option<(u64, u64)> = f.step(m, mut t, data)
+        let (start, end) = hit ?? (data.len(), data.len())
+        if m.invert { if start > at { last = .Some(start) } } else if hit.is_some() { last = .Some(end + 1) }
+        if hit.is_none() { break }
+        at = end + 1
+    }
+    let .Some(to) = last else { g.gap = true; return }
+    g.shown = to
+    g.owed = m.print.after
+    while g.owed > 0 && g.shown < data.len() {
+        g.shown = std.bytes.find_byte(data, g.shown, data.len(), eol) + 1
+        g.owed -= 1
+    }
 }
 
 /// Whether nothing more can be printed.
@@ -621,9 +687,6 @@ pub fn Pager.forget(mut g: Pager, m: Matcher, data: [u8]) {
     if m.print.line_number { g.line += std.bytes.count_byte(data[g.counted..], m.print.eol) }
     g.counted = 0
     g.base += n
-    // A line that was not selected has been seen since the last match.
-    if m.print.stop_on_nonmatch { if g.last is .Some(end) { if end < n { g.done = true } } }
-    g.last = if g.last is .Some(end) { .Some(if end > n { end - n } else { 0 }) } else { .None }
     // Lines that were passed over leave a gap.
     g.gap = g.shown < n
     g.shown = if g.shown > n { g.shown - n } else { 0 }
@@ -672,9 +735,9 @@ priv fn Pager.put(mut g: Pager, m: Matcher, mut t: Tools, data: [u8], path: str,
         let replaced: Vec<Vec<u8>> = []
         if p.replace is .Some(parts) {
             for s in spans {
-                let r: Vec<u8> = []
+                let r = std.bytes.Bytes.new()
                 replacement(m, mut t, data, Span { start: s.start + from, end: s.end + from }, parts, mut r)
-                replaced.push(r)
+                replaced.push(r.view_of().to_vec())
             }
         }
         if g.heads.is_none() { g.heads = .Some(Heads.new(p, path)) }
@@ -684,27 +747,36 @@ priv fn Pager.put(mut g: Pager, m: Matcher, mut t: Tools, data: [u8], path: str,
         return
     }
     if p.replace is .Some(parts) { if !spans.is_empty() {
-        let changed: Vec<u8> = []
+        let changed = std.bytes.Bytes.new()
         let moved: Vec<Span> = []
         let at: u64 = 0
         // Groups may look at what is around the match, but not at other lines.
         let hay: [u8] = if m.multiline { data } else { data[from..to] }
         let shift: u64 = if m.multiline { from } else { 0 }
         for s in spans {
-            for b in block[at..s.start] { changed.push(b) }
+            changed.push_bytes(block[at..s.start])
             let start: u64 = changed.len()
             replacement(m, mut t, if m.multiline { hay } else { without_eol(hay, p.eol) }, Span { start: s.start + shift, end: s.end + shift }, parts, mut changed)
             moved.push(Span { start, end: changed.len() })
             at = s.end
         }
-        for b in block[at..] { changed.push(b) }
-        push_block(mut out, p, path, g.gutter, changed, moved, spans.len(), matched, g.line, g.base + from)
+        changed.push_bytes(block[at..])
+        push_block(mut out, p, path, g.gutter, changed.view_of(), moved, spans.len(), matched, g.line, g.base + from)
         return
     } }
+    // Across lines, no match on them means that there is nothing to show.
+    if spans.is_empty() && matched && p.multiline && !m.invert && (p.only_matching || p.each) { return }
     push_block(mut out, p, path, g.gutter, block, spans, spans.len(), matched, g.line, g.base + from)
 }
 
 priv fn without_eol(line: [u8], eol: u8) -> [u8] { if !line.is_empty() && line[line.len() - 1] == eol { line[..line.len() - 1] } else { line } }
+
+/// What goes between rows that are not next to each other.
+pub fn push_separator(mut out: std.bytes.Bytes, m: Matcher, gutter: u64) {
+    let p: Print = m.print
+    if m.mode == .Json || !p.shows_context() { return }
+    if p.context_separator is .Some(sep) { if gutter > 0 { push_gap(mut out, p, gutter) } else { out.push_bytes(sep); end_line(mut out, p) } }
+}
 
 /// Print context lines from `shown` on: at most `most`, and not past `to`.
 priv fn Pager.context(mut g: Pager, m: Matcher, mut t: Tools, data: [u8], path: str, to: u64, most: u64, mut out: std.bytes.Bytes) -> u64 {
@@ -723,15 +795,17 @@ priv fn Pager.context(mut g: Pager, m: Matcher, mut t: Tools, data: [u8], path: 
 /// Print the selected lines `from..to` with the context before them.
 priv fn Pager.select(mut g: Pager, m: Matcher, mut t: Tools, data: [u8], path: str, from: u64, to: u64, spans: [Span], mut out: std.bytes.Bytes) {
     let p: Print = m.print
-    if p.stop_on_nonmatch { if g.last is .Some(end) { if from > end { g.done = true; return } } }
     if p.passthru { let _ = g.context(m, mut t, data, path, from, std.u64.MAX, mut out) } else if p.before > 0 || p.after > 0 {
-        if g.owed > 0 { let _ = g.context(m, mut t, data, path, from, g.owed, mut out) }
+        if g.owed > 0 { let _ = g.context(m, mut t, data, path, from, g.owed, mut out); if g.hushed { return } }
         let start: u64 = from
         for _ in 0..p.before {
             if start <= g.shown { break }
             start = line_start(data, g.shown, start - 1, p.eol)
         }
-        if (start > g.shown || g.gap) && g.any && m.mode != .Json { if p.context_separator is .Some(sep) { if g.gutter > 0 { push_gap(mut out, p, g.gutter) } else { out.push_bytes(sep); end_line(mut out, p) } } }
+        if (start > g.shown || g.gap) && g.any { push_separator(mut out, m, g.gutter) }
+        // Once it is known that a file is binary, context ends it like a match,
+        // only that it does not count as one.
+        if start < from && from >= g.hush { g.hushed = true; g.done = true; return }
         g.shown = start
         let _ = g.context(m, mut t, data, path, from, std.u64.MAX, mut out)
     }
@@ -740,7 +814,6 @@ priv fn Pager.select(mut g: Pager, m: Matcher, mut t: Tools, data: [u8], path: s
     if g.hushed && g.quits { return }
     g.shown = to
     g.gap = false
-    g.last = .Some(to)
     g.owed = p.after
     g.blocks += 1
     if p.max_count is .Some(most) { if g.blocks >= most { g.done = true } }
@@ -826,7 +899,8 @@ priv fn Pager.run_blocks(mut g: Pager, m: Matcher, mut t: Tools, data: [u8], pat
 @derive(Copy)
 pub struct Lines { pub start: u64, pub end: u64 }
 
-/// The lines that matches touch, those that touch each other together.
+/// The lines that matches touch. Those next to each other are together, in
+/// JSON only those with a line in common.
 pub fn matched_lines(m: Matcher, mut t: Tools, data: [u8]) -> Vec<Lines> {
     let eol: u8 = m.print.eol
     let out: Vec<Lines> = []
@@ -849,7 +923,7 @@ pub fn matched_lines(m: Matcher, mut t: Tools, data: [u8]) -> Vec<Lines> {
         // What is not selected is looked for from line to line.
         if m.invert { at = std.num.max(end, at) }
         let n: u64 = out.len()
-        if n > 0 && out[n - 1].end >= start { out[n - 1].end = std.num.max(end, out[n - 1].end) } else { out.push(Lines { start, end }) }
+        if n > 0 && (out[n - 1].end > start || (out[n - 1].end == start && m.mode != .Json)) { out[n - 1].end = std.num.max(end, out[n - 1].end) } else { out.push(Lines { start, end }) }
     }
     out
 }
@@ -925,7 +999,8 @@ pub fn any_line(m: Matcher, mut t: Tools, data: [u8]) -> bool {
     }
     if m.invert { return count_lines(m, mut t, data) > 0 }
     // One match is enough here, so do not look for them all.
-    if !can_jump(m.re) && m.pcre.is_none() { return !data.is_empty() && Dfa.scan(mut t.dfa, m.re, data, 0, data.len()) is .Some(_) }
+    if m.re.many is .Some(words) { if m.pcre.is_none() { return words.scan(data, 0, data.len()).is_some() } }
+    if !can_jump(m.re) && m.pcre.is_none() { return !data.is_empty() && Dfa.scan(mut t.dfa, m.re.for_lines(), data, 0, data.len()) is .Some(_) }
     let f = Finder.new(mut t, 0)
     f.step(m, mut t, data) is .Some(_)
 }
@@ -983,21 +1058,48 @@ pub fn push_summary(m: Matcher, path: str, n: u64, mut out: std.bytes.Bytes) {
     if p.fancy.is_some() { push_count(mut out, p, path, n); return }
     if p.path {
         push_path(mut out, p, path)
-        if p.null { out.push_byte(0) } else { out.push_bytes(p.field_match) }
+        out.push_byte(if p.null { 0 } else { ':' })
     }
     out.push_u64(n)
-    out.push_byte(NEWLINE_BYTE)
+    end_line(mut out, p)
 }
 
 /// The part of a binary file that ripgrep looks at before it notices: whole
-/// 64 KiB steps, each ending with a line, up to the one with the NUL.
-priv fn before_binary(data: [u8], nul: u64, eol: u8) -> u64 {
-    let from: u64 = 0
+/// 64 KiB steps, each ending with a line, up to the one with the NUL. Before
+/// those there is a step of 3 bytes, to look for a byte-order mark, or of
+/// `head` bytes if there is no NUL in them. Across lines there is none.
+pub fn before_binary(data: [u8], nul: u64, eol: u8, head: Option<u64>) -> u64 {
+    let first: u64 = if head is .Some(n) { if n > 0 && nul >= n { n } else { 3 } } else { 0 }
+    let from: u64 = if nul < first { 0 } else if std.bytes.rfind_byte(data[..first], eol) is .Some(i) { i + 1 } else { 0 }
     while from + 65536 <= nul {
         let .Some(i) = std.bytes.rfind_byte(data[from..from + 65536], eol) else { return from }
         from += i + 1
     }
     from
+}
+
+/// Where `--stop-on-nonmatch` ends the search in `data`: behind the first
+/// line that is not selected after one that is. `seen` says whether there
+/// was one that is.
+pub fn stop_after(m: Matcher, mut t: Tools, data: [u8], mut seen: bool) -> Option<u64> {
+    let f = Finder.new(mut t, 0)
+    // The end of the last selected line, or inverted, of the other kind.
+    let at: u64 = 0
+    while true {
+        let hit: Option<(u64, u64)> = f.step(m, mut t, data)
+        let (start, end) = hit ?? (data.len(), data.len())
+        if m.invert {
+            if start > at { seen = true }
+            if hit.is_none() { return .None }
+            if seen { return .Some(std.num.min(end + 1, data.len())) }
+        } else {
+            if seen && start > at { return .Some(std.num.min(std.bytes.find_byte(data, at, data.len(), m.print.eol) + 1, data.len())) }
+            if hit.is_none() { return .None }
+            seen = true
+        }
+        at = end + 1
+    }
+    .None
 }
 
 /// What searching one file came to.
@@ -1008,15 +1110,17 @@ pub struct Outcome {
     /// The JSON message that ends a file is due.
     pub begun: bool = false,
     pub binary: Option<u64> = .None,
+    /// Nobody looked at the end of the file.
+    pub early: bool = false,
     /// The line above the rows is there.
     pub titled: bool = false,
     pub tally: Tally = Tally {},
 }
 
-/// Where a search with `--max-count` is done in `data`, if it is before the
-/// end.
-priv fn last_needed(m: Matcher, mut t: Tools, data: [u8]) -> Option<u64> {
-    let .Some(most) = m.print.max_count else { return .None }
+/// Where a search that ends after `limit` lines is done in `data`, if it is
+/// before the end.
+pub fn last_needed(m: Matcher, mut t: Tools, data: [u8], limit: Option<u64>) -> Option<u64> {
+    let .Some(most) = limit else { return .None }
     if m.print.passthru || (m.multiline && m.invert) { return .None }
     let eol: u8 = m.print.eol
     let to: u64 = 0
@@ -1057,7 +1161,8 @@ pub fn search_text(m: Matcher, mut t: Tools, whole: [u8], path: str, explicit: b
     let data: [u8] = whole
     // Only what is needed, and some more to see whether it is binary.
     let counted: bool = m.print.stats || m.mode == .Json
-    let needed: Option<u64> = if counted || (whole.len() >= PIECE && !m.multiline && !m.invert) { last_needed(m, mut t, whole) } else { .None }
+    let looked: bool = counted || (whole.len() >= PIECE && !m.multiline && !m.invert)
+    let needed: Option<u64> = if looked { last_needed(m, mut t, whole, m.print.max_count) } else { .None }
     if needed is .Some(n) { if !m.print.multiline { data = whole[..std.num.min(std.bytes.find_byte(whole, std.num.min(n + 131072, whole.len()), whole.len(), m.print.eol) + 1, whole.len())] } }
     let nul: Option<u64> = .None
     if m.binary != .Text && m.print.eol != 0 {
@@ -1071,15 +1176,24 @@ pub fn search_text(m: Matcher, mut t: Tools, whole: [u8], path: str, explicit: b
     o.tally.files = 1
     let skip: bool = nul.is_some() && !explicit && m.binary == .Skip
     // How much of it is text as far as anyone could tell.
-    let clean: u64 = if nul is .Some(at) { before_binary(data, at, m.print.eol) } else { data.len() }
+    let clean: u64 = if nul is .Some(at) { before_binary(data, at, m.print.eol, if m.print.multiline { .None } else { .Some(t.head) }) } else { data.len() }
     if skip {
-        if clean == 0 { return o }
+        // Like ripgrep, that a file is binary counts as no match, even though
+        // it is not listed.
+        if clean == 0 { o.found = m.mode == .FilesWithoutMatch; return o }
         data = whole[..clean]
     }
+    if m.print.stop_on_nonmatch {
+        let seen: bool = false
+        if (if nul.is_some() { stop_after(m, mut t, nul_as_newline(data), mut seen) } else { stop_after(m, mut t, data, mut seen) }) is .Some(to) { data = data[..to]; o.early = true }
+    }
     o.tally.searched = data.len()
+    if needed.is_some() { o.early = true }
     if m.mode == .Matches || m.mode == .Json {
         let before: u64 = out.len()
-        if nul.is_none() && m.rail is .Some(rail) {
+        let simple: bool = nul.is_none() && (m.plain || m.rail.is_some()) && (looked || m.print.max_count.is_none())
+        if simple { if needed is .Some(n) { data = data[..std.num.min(n, data.len())]; o.tally.searched = data.len() } }
+        if simple && m.rail is .Some(rail) {
             let rows: std.bytes.Bytes = std.mem.replace(mut t.rows, std.bytes.Bytes.new())
             let size: u64 = emit_rows(m, mut t, data, rail, path, FoundRows {}, 0, 1, mut rows, mut o.tally)
             if size > 0 {
@@ -1095,7 +1209,7 @@ pub fn search_text(m: Matcher, mut t: Tools, whole: [u8], path: str, explicit: b
             t.rows = move rows
             return o
         }
-        if nul.is_none() && m.plain {
+        if simple && m.plain {
             emit_lines(m, mut t, data, row_prefix(m, path), 1, mut out)
             o.found = out.len() > before
             return o
@@ -1127,13 +1241,17 @@ pub fn search_text(m: Matcher, mut t: Tools, whole: [u8], path: str, explicit: b
         o.tally.printed = printed_size(m.print, out.view_of()[before..])
         o.begun = m.mode == .Json && g.any
         o.found = g.blocks > 0
+        if g.finished(m) || g.hushed { o.early = true }
     } else if m.mode == .FilesWithMatches || m.mode == .FilesWithoutMatch {
+        let text: Vec<u8> = if nul.is_some() && !m.print.multiline { nul_as_newline(data) } else { [] }
+        if !text.is_empty() { data = text }
         let any: bool = m.print.max_count != .Some(0) && any_line(m, mut t, data)
         // A binary file that was passed over is on neither list.
-        if skip && !any { return o }
+        if skip && !any { o.found = m.mode == .FilesWithoutMatch; return o }
         push_summary(m, path, if any { 1 } else { 0 }, mut out)
         o.found = any == (m.mode == .FilesWithMatches)
-        if any && m.print.stats { tally_all(m, mut t, if nul.is_some() { nul_as_newline(data) } else { data.to_vec() }, m.print.max_count, mut o.tally) }
+        if o.found && any && !m.print.stats { o.early = true }
+        if any && m.print.stats { tally_all(m, mut t, data, m.print.max_count, mut o.tally) }
     } else {
         // Nor has it a count, whatever was seen.
         if skip { return o }
@@ -1141,8 +1259,9 @@ pub fn search_text(m: Matcher, mut t: Tools, whole: [u8], path: str, explicit: b
         push_summary(m, path, n, mut out)
         if m.print.stats { tally_all(m, mut t, if nul.is_some() { nul_as_newline(data) } else { data.to_vec() }, m.print.max_count, mut o.tally) }
         o.found = n > 0
+        if m.print.max_count == .Some(n) { o.early = true }
     }
-    if needed is .Some(n) { o.tally.searched = std.num.min(n, o.tally.searched) }
+    if needed is .Some(n) { if !m.print.multiline { o.tally.searched = std.num.min(n, o.tally.searched) } }
     if if m.mode == .FilesWithoutMatch { o.tally.lines > 0 } else { o.found } { o.tally.files_matched = 1 }
     o
 }

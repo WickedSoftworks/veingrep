@@ -1,0 +1,164 @@
+// Copyright (c) 2026 Dylan aka mostwise. See LICENSE, and NOTICE for the
+// credit that copies must keep. SPDX-License-Identifier: AGPL-3.0-or-later
+namespace veingrep
+
+// Finding lines with any of many words, like `-f` with a word list. `Dfa`
+// would work out thousands of states again for every thread. Here the whole
+// table is made once, and all threads read it (Aho and Corasick, 1975).
+
+/// Fewer words than this are left to `Dfa`.
+const MANY_WORDS: u64 = 64
+/// Entries of the table that are not rows.
+const NO_ROW: u32 = 0
+const FOUND: u32 = 1
+
+pub struct Words {
+    /// The column of each byte. Bytes that are in no word share the first.
+    column: [u8; 256],
+    /// For each state a row with the next state's row for each column.
+    table: Vec<u32>,
+    width: u64,
+}
+
+/// The table for `words`, none of which is empty or contains a line end.
+@overflow(wrap)
+pub fn Words.of(words: [Vec<u8>]) -> Option<Words> {
+    let used: [bool; 256] = [false; 256]
+    for w in words { for b in w { used[b.to_u64()] = true } }
+    let w = Words { column: [0u8; 256], table: [], width: 2 }
+    let columns: u64 = 1
+    for b in 0u64..256 { if used[b] { if columns == 256 { return .None }; w.column[b] = columns.to_u8(); columns += 1 } }
+    w.width = std.num.max(columns, 2)
+    // The first row is not used, the second is where every line starts.
+    for _ in 0..w.width * 2 { w.table.push(NO_ROW) }
+    for word in words {
+        let row: u64 = w.width
+        for i in 0..word.len() {
+            let at: u64 = row + w.column[word[i].to_u64()].to_u64()
+            let next: u32 = w.table[at]
+            // A longer word that starts with another one adds nothing.
+            if next == FOUND { break }
+            if i + 1 == word.len() { w.table[at] = FOUND; break }
+            if next == NO_ROW {
+                next = w.table.len().to_u32()
+                w.table[at] = next
+                for _ in 0..w.width { w.table.push(NO_ROW) }
+            }
+            row = next.to_u64()
+        }
+    }
+    // Where no word goes on, go on with the longest end of what was read that
+    // starts a word. Shorter ones are complete before longer ones need them.
+    let start: u32 = w.width.to_u32()
+    let order: Vec<(u32, u32)> = []
+    for c in 0..w.width {
+        let next: u32 = w.table[w.width + c]
+        if next == NO_ROW { w.table[w.width + c] = start } else if next != FOUND { order.push((next, start)) }
+    }
+    let i: u64 = 0
+    while i < order.len() {
+        let (row, other) = order[i]
+        i += 1
+        for c in 0..w.width {
+            let at: u64 = row.to_u64() + c
+            let next: u32 = w.table[at]
+            let short: u32 = w.table[other.to_u64() + c]
+            if next == NO_ROW || short == FOUND { w.table[at] = short } else if next != FOUND { order.push((next, short)) }
+        }
+    }
+    .Some(w)
+}
+
+/// Where in `data[from..to]` the first word ends, if there is one.
+@overflow(wrap)
+pub fn Words.scan(w: Words, data: [u8], from: u64, to: u64) -> Option<u64> {
+    let row: u32 = w.width.to_u32()
+    for at in from..to {
+        row = w.table[row.to_u64() + w.column[data[at].to_u64()].to_u64()]
+        if row == FOUND { return .Some(at) }
+    }
+    .None
+}
+
+/// Every line in `data` with a word, like `Dfa.matching_lines`, which also
+/// says why this goes through four parts at once.
+@overflow(wrap)
+pub fn Words.matching_lines(w: Words, data: [u8], eol: u8) -> Vec<(u64, u64)> {
+    let ends: [u64; 5] = [0, 0, 0, 0, data.len()]
+    for i in 1u64..4 { ends[i] = std.num.min(std.bytes.find_byte(data, std.num.max(ends[i - 1], data.len() / 4 * i), data.len(), eol) + 1, data.len()) }
+    let first: u32 = w.width.to_u32()
+    let (a0, a1, a2, a3): (u64, u64, u64, u64) = (0, ends[1], ends[2], ends[3])
+    let (r0, r1, r2, r3): (u32, u32, u32, u32) = (first, first, first, first)
+    let hits: Vec<(u64, u64)> = []
+    let h1: Vec<(u64, u64)> = []
+    let h2: Vec<(u64, u64)> = []
+    let h3: Vec<(u64, u64)> = []
+    while a0 < ends[1] && a1 < ends[2] && a2 < ends[3] && a3 < ends[4] {
+        r0 = w.table[r0.to_u64() + w.column[data[a0].to_u64()].to_u64()]
+        r1 = w.table[r1.to_u64() + w.column[data[a1].to_u64()].to_u64()]
+        r2 = w.table[r2.to_u64() + w.column[data[a2].to_u64()].to_u64()]
+        r3 = w.table[r3.to_u64() + w.column[data[a3].to_u64()].to_u64()]
+        if r0 != FOUND && r1 != FOUND && r2 != FOUND && r3 != FOUND {
+            a0 += 1
+            a1 += 1
+            a2 += 1
+            a3 += 1
+            continue
+        }
+        if r0 == FOUND { a0 = push_line(data, ends[0], a0, ends[1], eol, mut hits); r0 = first } else { a0 += 1 }
+        if r1 == FOUND { a1 = push_line(data, ends[1], a1, ends[2], eol, mut h1); r1 = first } else { a1 += 1 }
+        if r2 == FOUND { a2 = push_line(data, ends[2], a2, ends[3], eol, mut h2); r2 = first } else { a2 += 1 }
+        if r3 == FOUND { a3 = push_line(data, ends[3], a3, ends[4], eol, mut h3); r3 = first } else { a3 += 1 }
+    }
+    w.finish(data, ends[0], a0, ends[1], r0, eol, mut hits)
+    w.finish(data, ends[1], a1, ends[2], r1, eol, mut h1)
+    w.finish(data, ends[2], a2, ends[3], r2, eol, mut h2)
+    w.finish(data, ends[3], a3, ends[4], r3, eol, mut h3)
+    hits.append_move(move h1)
+    hits.append_move(move h2)
+    hits.append_move(move h3)
+    hits
+}
+
+@overflow(wrap)
+priv fn Words.finish(w: Words, data: [u8], floor: u64, from: u64, to: u64, first: u32, eol: u8, mut hits: Vec<(u64, u64)>) {
+    let at: u64 = from
+    let row: u32 = first
+    while at < to {
+        row = w.table[row.to_u64() + w.column[data[at].to_u64()].to_u64()]
+        if row == FOUND { at = push_line(data, floor, at, to, eol, mut hits); row = w.width.to_u32() } else { at += 1 }
+    }
+}
+
+/// Record the line around `at` and return where the next one starts.
+@overflow(wrap)
+priv fn push_line(data: [u8], floor: u64, at: u64, to: u64, eol: u8, mut hits: Vec<(u64, u64)>) -> u64 {
+    let start: u64 = at
+    while start > floor && data[start - 1] != eol { start -= 1 }
+    let end: u64 = std.bytes.find_byte(data, at, to, eol)
+    hits.push((start, end))
+    std.num.min(end + 1, to)
+}
+
+test "many words find the same lines as a pattern" {
+    let words: Vec<str> = []
+    let x: u64 = 7
+    for i in 0u64..90 {
+        let w: str = ""
+        for _ in 0u64..i % 5 + 2 { x = (x * 1103515245 + 12345) % 2147483648; w = "$w${["a", "b", "c", "\u{E9}", "d"][x / 65536 % 5]}" }
+        words.push(w)
+    }
+    let text: Vec<u8> = []
+    for i in 0u64..3000 {
+        for _ in 0u64..i % 9 { x = (x * 1103515245 + 12345) % 2147483648; for b in std.bytes.of_str(["a", "b", "c", "\u{E9}", "d", " ", "x"][x / 65536 % 7]) { text.push(b) } }
+        if i < 2999 { text.push(10) }
+    }
+    for n in [1u64, 3, 90] {
+        let own: Vec<Vec<u8>> = []
+        for s in words[words.len() - n..] { own.push(std.bytes.of_str(s)) }
+        let .Some(w) = Words.of(own) else { assert false; return }
+        let re: Regex = compile(words[words.len() - n..], Syntax {})?
+        let d = Dfa.new(re)
+        for size in [0u64, 1, 5, 50, 400, text.len()] { assert w.matching_lines(text[..size], 10) == Dfa.matching_lines(mut d, re, text[..size]) }
+    }
+}

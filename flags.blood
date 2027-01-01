@@ -407,7 +407,7 @@ priv fn apply(mut o: Options, name: str, value: str, shown: str) fails { UsageEr
         "follow" => o.follow = true,
         "no-follow" => o.follow = false,
         "glob" => o.globs.push(Glob { text: value.clone(), ignore_case: false }),
-        "glob-not" => o.globs.push(Glob { text: "!$value", ignore_case: false }),
+        "glob-not" => o.globs.push(Glob { text: if value.starts_with("!") { value[1..].clone() } else { "!$value" }, ignore_case: false }),
         "iglob" => o.globs.push(Glob { text: value.clone(), ignore_case: true }),
         "glob-case-insensitive" => o.glob_ignore_case = true,
         "no-glob-case-insensitive" => o.glob_ignore_case = false,

@@ -4,7 +4,7 @@ namespace veingrep
 
 /// One `.gitignore` line or `--glob`. `segs` is the pattern split on `/`. A
 /// pattern with no slash before its last character matches a name at any
-/// depth.
+/// depth; any other is `anchored`.
 pub struct IgnoreRule {
     pub segs: Vec<Vec<u8>>,
     pub negated: bool,
@@ -12,6 +12,9 @@ pub struct IgnoreRule {
     pub anchored: bool,
     /// Ignore upper and lower case; `segs` is in lower case then.
     pub fold: bool = false,
+    /// Instead of `segs`, the whole pattern, if braces give it too many
+    /// forms to list.
+    pub whole: Vec<Regex> = [],
 }
 
 /// The rules of one ignore file. Rules are relative to that file's
@@ -32,86 +35,182 @@ pub const KINDS: [str; 4] = [".rgignore", ".ignore", ".gitignore", ".git/info/ex
 @derive(Copy)
 pub struct Chains { pub heads: [Option<u64>; 4] }
 
-/// Read an ignore file; a missing or unreadable one has no rules.
-pub fn load_ignore(path: str, fold: bool) -> Vec<IgnoreRule> needs { std.sys.Fs } {
+/// Read an ignore file; a missing or unreadable one has no rules. Lines that
+/// are not globs go to `notes` if `warn` says so.
+pub fn load_ignore(path: str, fold: bool, warn: bool, mut notes: Vec<str>) -> Vec<IgnoreRule> needs { std.sys.Fs } {
     let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return [] }
-    parse_ignore(data, fold)
+    parse_ignore(path, data, fold, warn, mut notes)
 }
 
-pub fn parse_ignore(data: [u8], fold: bool) -> Vec<IgnoreRule> {
+pub fn parse_ignore(path: str, data: [u8], fold: bool, warn: bool, mut notes: Vec<str>) -> Vec<IgnoreRule> {
     let rules: Vec<IgnoreRule> = []
     let at: u64 = if data.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
+    let n: u64 = 0
     while at < data.len() {
         let start: u64 = at
         let end: u64 = std.bytes.next_line(data, mut at)
-        if start < end && data[start] != '#' { add_rule(mut rules, data[start..end], fold) }
+        n += 1
+        if start == end || data[start] == '#' { continue }
+        if add_rule(mut rules, data[start..end], fold, true) is .Some(why) {
+            if warn { notes.push("$path: line $n: error parsing glob '${std.text.from_utf8_lossy(data[start..end])}': $why") }
+        }
     }
     rules
 }
 
-/// Add the rule in `line`, once for each choice of its `{a,b}`.
-pub fn add_rule(mut rules: Vec<IgnoreRule>, line: [u8], fold: bool) {
-    for one in expand(line) { if parse_rule(one, fold) is .Some(r) { rules.push(r.clone()) } }
-}
-
-/// `x{a,b}` as `xa` and `xb`. Braces that do not close are plain text.
-pub fn expand(text: [u8]) -> Vec<Vec<u8>> {
-    let open: Option<u64> = .None
-    let depth: u64 = 0
-    let cuts: Vec<u64> = []
-    let i: u64 = 0
-    while i < text.len() {
-        let c: u8 = text[i]
-        if c == '\\' { i += 2; continue }
-        if c == '[' {
-            // A brace in a set is just a character.
-            let end: u64 = std.bytes.find_byte(text, std.num.min(i + 2, text.len()), text.len(), ']')
-            if end < text.len() { i = end + 1; continue }
-        }
-        if c == '{' { if depth == 0 { open = .Some(i); cuts.clear() }; depth += 1 }
-        else if c == ',' && depth == 1 { cuts.push(i) }
-        else if c == '}' && depth > 0 {
-            depth -= 1
-            if depth == 0 {
-                let from: u64 = open ?? 0
-                cuts.push(i)
-                let out: Vec<Vec<u8>> = []
-                let start: u64 = from + 1
-                for cut in cuts {
-                    let whole: Vec<u8> = text[..from].to_vec()
-                    for b in text[start..cut] { whole.push(b) }
-                    for b in text[i + 1..] { whole.push(b) }
-                    for e in expand(whole) { out.push(e.clone()) }
-                    start = cut + 1
-                }
-                return out
-            }
-        }
-        i += 1
-    }
-    [text.to_vec()]
-}
-
-priv fn parse_rule(line: [u8], fold: bool) -> Option<IgnoreRule> {
+/// Add the rule in `line`, once for each choice of its `{a,b}`. The answer
+/// says what is wrong with it, if it is not a rule. In an ignore file, a `[`
+/// that does not close is plain text.
+pub fn add_rule(mut rules: Vec<IgnoreRule>, line: [u8], fold: bool, in_file: bool) -> Option<str> {
     let from: u64 = 0
     let to: u64 = line.len()
     // Trailing spaces do not count unless escaped.
-    while to > 0 && (line[to - 1] == ' ' || line[to - 1] == '\t') && !(to > 1 && line[to - 2] == '\\') { to -= 1 }
-    if to == 0 { return .None }
-    let negated: bool = line[0] == '!'
+    while to > 0 && line[to - 1] == ' ' && !(to > 1 && line[to - 2] == '\\') { to -= 1 }
+    let negated: bool = to > 0 && line[0] == '!'
     if negated { from = 1 }
+    let anchored: bool = from < to && line[from] == '/'
+    if anchored { from += 1 }
     let dir_only: bool = to > from && line[to - 1] == '/'
     if dir_only { to -= 1 }
     if from >= to { return .None }
-    let anchored: bool = std.bytes.find_byte(line, from, to, '/') != to
-    let segs: Vec<Vec<u8>> = []
-    while from < to {
-        let slash: u64 = std.bytes.find_byte(line, from, to, '/')
-        if slash > from { segs.push(if fold { lowered(line[from..slash]) } else { line[from..slash].to_vec() }) }
-        from = slash + 1
+    if dir_only && line[to - 1] == '\\' { to -= 1 }
+    let text: Vec<u8> = if fold { lowered(line[from..to]) } else { line[from..to].to_vec() }
+    if in_file { text = open_as_text(text) }
+    if bad_glob(text, in_file) is .Some(why) { return .Some(why) }
+    // Braces and sets do not change where a rule counts.
+    if std.bytes.find_byte(text, 0, text.len(), '/') < text.len() { anchored = true }
+    let rule = IgnoreRule { segs: [], negated, dir_only, anchored, fold }
+    if expand(text, MOST_FORMS) is .Some(forms) {
+        for form in forms { rule.segs = segments(form); rules.push(rule.clone()) }
+    } else {
+        rule.whole = try { [compile(["${if anchored { "" } else { "(?:.*/)?" }}${glob_as_regex(text)}"], Syntax { line: true, dotall: true, null_data: true })?] } catch { BadPattern { why } => return .Some(why) }
+        rule.anchored = true
+        rules.push(rule)
     }
-    if segs.is_empty() { return .None }
-    .Some(IgnoreRule { segs, negated, dir_only, anchored, fold })
+    .None
+}
+
+/// The glob with a `\\` before the first `[` that is never closed, and before
+/// any later one: they are all plain text then.
+priv fn open_as_text(glob: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let open: bool = false
+    let i: u64 = 0
+    while i < glob.len() {
+        let next: u64 = if open && glob[i] == '[' { i + 1 } else { item_end(glob, i) }
+        if glob[i] == '[' && next == i + 1 { open = true; out.push('\\') }
+        out.push_bytes(glob[i..next])
+        i = next
+    }
+    out
+}
+
+/// Rules with more forms than this are searched for as a whole.
+const MOST_FORMS: u64 = 64
+
+/// `form` split on `/`.
+priv fn segments(form: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let seg: Vec<u8> = []
+    let i: u64 = 0
+    while i < form.len() {
+        let next: u64 = item_end(form, i)
+        if form[next - 1] == '/' && form[i] != '[' { out.push(seg.clone()); seg.clear() }
+        else { seg.push_bytes(form[i..next]) }
+        i = next
+    }
+    out.push(seg)
+    out
+}
+
+/// Where the character, escape or set that starts at `i` ends. A `[` that
+/// does not close is a character.
+priv fn item_end(pat: [u8], i: u64) -> u64 {
+    if pat[i] == '\\' { return std.num.min(i + 2, pat.len()) }
+    if pat[i] == '[' { if set_end(pat, i) is .Some(end) { return end } }
+    i + 1
+}
+
+/// The places between which the choices of the `{a,b}` at `open` are, or
+/// `.None` if it does not close.
+priv fn cuts_of(text: [u8], open: u64) -> Option<Vec<u64>> {
+    let cuts: Vec<u64> = [open]
+    let depth: u64 = 0
+    let i: u64 = open
+    while i < text.len() {
+        if text[i] == '{' { depth += 1 }
+        else if text[i] == ',' && depth == 1 { cuts.push(i) }
+        else if text[i] == '}' {
+            depth -= 1
+            if depth == 0 { cuts.push(i); return .Some(cuts) }
+        }
+        i = item_end(text, i)
+    }
+    .None
+}
+
+/// `x{a,b}` as `xa` and `xb`, or `.None` if there are more than `most` of
+/// them. An empty choice only counts if there is no other.
+pub fn expand(text: [u8], most: u64) -> Option<Vec<Vec<u8>>> {
+    let out: Vec<Vec<u8>> = [[]]
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == '{' { if cuts_of(text, i) is .Some(cuts) {
+            let forms: Vec<Vec<u8>> = []
+            for c in 1..cuts.len() { for form in expand(text[cuts[c - 1] + 1..cuts[c]], most) ?? { return .None } { if !form.is_empty() { forms.push(form.clone()) } } }
+            i = cuts[cuts.len() - 1] + 1
+            if forms.is_empty() { continue }
+            if out.len() * forms.len() > most { return .None }
+            let all: Vec<Vec<u8>> = []
+            for o in out { for form in forms { let whole: Vec<u8> = o.clone(); join_glob(mut whole, form); all.push(whole) } }
+            out = all
+            continue
+        } }
+        let next: u64 = item_end(text, i)
+        while text[i] == '*' && next < text.len() && text[next] == '*' { next += 1 }
+        for o in mut out { join_glob(mut o, text[i..next]) }
+        i = next
+    }
+    .Some(out)
+}
+
+/// Add `more` to `glob`. Two `*` from different choices are not a `**`.
+priv fn join_glob(mut glob: Vec<u8>, more: [u8]) {
+    let one: bool = more.starts_with(b"*") && !more.starts_with(b"**") && (glob == b"*" || glob[..].ends_with(b"/*"))
+    glob.push_bytes(if one { more[1..] } else { more })
+}
+
+/// The same for all forms at once, as a regular expression.
+priv fn glob_as_regex(text: [u8]) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c: u8 = text[i]
+        if c == '{' { if cuts_of(text, i) is .Some(cuts) {
+            let forms: Vec<str> = []
+            for k in 1..cuts.len() {
+                let form: str = glob_as_regex(text[cuts[k - 1] + 1..cuts[k]])
+                if !form.is_empty() { forms.push(form) }
+            }
+            if !forms.is_empty() { out.push("(?:${std.text.join(forms, "|")})") }
+            i = cuts[cuts.len() - 1] + 1
+            continue
+        } }
+        let next: u64 = item_end(text, i)
+        if c == '*' {
+            while next < text.len() && text[next] == '*' { next += 1 }
+            let starts: bool = i == 0 || text[i - 1] == '/'
+            if next - i != 2 || !starts || (next < text.len() && text[next] != '/') { out.push("[^/]*") }
+            else if next == text.len() { out.push(".*") } else { out.push("(?:.*/)?"); next += 1 }
+        } else if c == '?' { out.push("[^/]") } else if c == '[' && next > i + 1 {
+            out.push("[")
+            let hex: str = "0123456789ABCDEF"
+            for b: u8 in 0..128 { if b != '/' && glob_one(text, i, b).0 { out.push("\\x${hex[b.to_u64() / 16..b.to_u64() / 16 + 1]}${hex[b.to_u64() % 16..b.to_u64() % 16 + 1]}") } }
+            out.push(if text[i + 1] == '!' || text[i + 1] == '^' { "\\x{80}-\\x{10FFFF}]" } else { "]" })
+        } else { out.push(quoted_pattern(std.text.from_utf8_lossy(text[if c == '\\' { next - 1 } else { i }..next]))) }
+        i = next
+    }
+    out
 }
 
 pub fn lowered(text: [u8]) -> Vec<u8> {
@@ -144,11 +243,11 @@ pub fn verdict(set: IgnoreSet, path: [u8], name: [u8], is_dir: bool) -> Option<b
         let r = set.rules[at]
         if r.dir_only && !is_dir { continue }
         let hit: bool = if r.fold {
-                if r.anchored { path_matches(r.segs, lowered(full_path(set, path))) } else { glob(r.segs[0], lowered(name)) }
+                if r.anchored { r.matches(lowered(full_path(set, path))) } else { glob(r.segs[0], lowered(name)) }
             }
             else if !r.anchored { glob(r.segs[0], name) }
-            else if set.prefix.is_empty() { path_matches(r.segs, path[set.skip..]) }
-            else { path_matches(r.segs, full_path(set, path)) }
+            else if set.prefix.is_empty() { r.matches(path[set.skip..]) }
+            else { r.matches(full_path(set, path)) }
         if hit { return .Some(!r.negated) }
     }
     .None
@@ -160,23 +259,47 @@ priv fn full_path(set: IgnoreSet, path: [u8]) -> Vec<u8> {
     full
 }
 
+/// Match a whole relative path.
+priv fn IgnoreRule.matches(r: IgnoreRule, path: [u8]) -> bool {
+    for re in r.whole { let d = Dfa.new(re); return Dfa.scan(mut d, re, path, 0, path.len()) is .Some(_) }
+    path_matches(r.segs, path)
+}
+
 /// Match a relative path against pattern segments; `**` stands for any
-/// number of directories, and as the last segment for anything inside.
+/// number of directories, and as the last segment for anything inside. Only
+/// the latest `**` is ever retried, as in `glob`.
 priv fn path_matches(segs: [Vec<u8>], path: [u8]) -> bool {
-    if segs.is_empty() { return path.is_empty() }
-    if path.is_empty() { return false }
-    let slash: u64 = std.bytes.find_byte(path, 0, path.len(), '/')
-    let rest: u64 = if slash < path.len() { slash + 1 } else { slash }
-    if segs[0].len() == 2 && segs[0][0] == '*' && segs[0][1] == '*' {
-        if segs.len() == 1 { return true }
-        return path_matches(segs[1..], path) || path_matches(segs, path[rest..])
+    let k: u64 = 0
+    let at: u64 = 0
+    // The segment after the `**`, and the path that it was last tried on.
+    let retry: Option<(u64, u64)> = .None
+    while at < path.len() {
+        while k < segs.len() && segs[k].len() == 2 && segs[k][0] == '*' && segs[k][1] == '*' {
+            k += 1
+            if k == segs.len() { return true }
+            retry = .Some((k, at))
+        }
+        if k < segs.len() && may_start(segs[k], path[at..]) {
+            let slash: u64 = std.bytes.find_byte(path, at, path.len(), '/')
+            if glob(segs[k], path[at..slash]) {
+                k += 1
+                at = std.num.min(slash + 1, path.len())
+                continue
+            }
+        }
+        let (next, from) = retry ?? { return false }
+        k = next
+        at = std.num.min(std.bytes.find_byte(path, from, path.len(), '/') + 1, path.len())
+        retry = .Some((k, at))
     }
-    glob(segs[0], path[..slash]) && path_matches(segs[1..], path[rest..])
+    k == segs.len()
 }
 
 /// Match one name against a glob: `*`, `?`, `[...]` and `\` escapes.
 /// Only the latest `*` is ever retried, so this cannot blow up.
 pub fn glob(pat: [u8], name: [u8]) -> bool {
+    // Most names already differ from the glob at one of the ends.
+    if !may_start(pat, name) || !may_end(pat, name) { return false }
     let p: u64 = 0
     let n: u64 = 0
     let star: Option<(u64, u64)> = .None
@@ -204,6 +327,15 @@ pub fn glob(pat: [u8], name: [u8]) -> bool {
     true
 }
 
+/// Whether this stands for itself wherever it is in a glob.
+priv fn is_plain(c: u8) -> bool { c != '*' && c != '?' && c != '[' && c != ']' && c != '\\' }
+
+priv fn may_start(pat: [u8], name: [u8]) -> bool { pat.is_empty() || !is_plain(pat[0]) || (!name.is_empty() && name[0] == pat[0]) }
+
+priv fn may_end(pat: [u8], name: [u8]) -> bool {
+    pat.is_empty() || !is_plain(pat[pat.len() - 1]) || (!name.is_empty() && name[name.len() - 1] == pat[pat.len() - 1])
+}
+
 /// Match one byte against the pattern item at `p`; returns the next item.
 priv fn glob_one(pat: [u8], p: u64, c: u8) -> (bool, u64) {
     if pat[p] == '?' { return (true, p + 1) }
@@ -216,29 +348,48 @@ priv fn glob_one(pat: [u8], p: u64, c: u8) -> (bool, u64) {
     let hit: bool = false
     while at < pat.len() && (first || pat[at] != ']') {
         first = false
-        if pat[at] == '[' && at + 1 < pat.len() && pat[at + 1] == ':' {
-            let end: u64 = std.bytes.find(pat, at + 2, pat.len(), b":]")
-            if end < pat.len() {
-                if in_posix(pat[at + 2..end], c) is .Some(yes) {
-                    if yes { hit = true }
-                    at = end + 2
-                    continue
-                }
-            }
+        if posix_end(pat, at) is .Some(end) {
+            if in_posix(pat[at + 2..end - 2], c) ?? (c == '[') { hit = true }
+            at = end
+            continue
         }
-        if pat[at] == '\\' && at + 1 < pat.len() { at += 1 }
-        let lo: u8 = pat[at]
-        let hi: u8 = lo
-        if at + 2 < pat.len() && pat[at + 1] == '-' && pat[at + 2] != ']' {
-            at += 2
-            if pat[at] == '\\' && at + 1 < pat.len() { at += 1 }
-            hi = pat[at]
-        }
+        let (lo, hi, next) = set_range(pat, at)
         if c >= lo && c <= hi { hit = true }
-        at += 1
+        at = next
     }
-    if at >= pat.len() { return (false, p + 1) }
+    // Without an end, it is no set.
+    if at >= pat.len() { return (c == '[', p + 1) }
     (hit != negated, at + 1)
+}
+
+/// Where the set that starts at `p` ends, if it does.
+priv fn set_end(pat: [u8], p: u64) -> Option<u64> {
+    let at: u64 = p + 1
+    if at < pat.len() && (pat[at] == '!' || pat[at] == '^') { at += 1 }
+    let first: bool = true
+    while at < pat.len() && (first || pat[at] != ']') {
+        first = false
+        at = posix_end(pat, at) ?? set_range(pat, at).2
+    }
+    if at < pat.len() { .Some(at + 1) } else { .None }
+}
+
+/// The end of a class such as `[:alpha:]` at `at`. One that does not exist
+/// stands for a `[`.
+priv fn posix_end(pat: [u8], at: u64) -> Option<u64> {
+    if pat[at] != '[' || at + 1 >= pat.len() || pat[at + 1] != ':' { return .None }
+    let end: u64 = at + 2
+    while end < pat.len() && pat[end] >= 'a' && pat[end] <= 'z' { end += 1 }
+    if end + 1 < pat.len() && pat[end] == ':' && pat[end + 1] == ']' { .Some(end + 2) } else { .None }
+}
+
+/// The character or range at `at` in a set, and where the next one is. A `\`
+/// is a character like any other, and of `a-b-c` the last end counts.
+priv fn set_range(pat: [u8], at: u64) -> (u8, u8, u64) {
+    let hi: u8 = pat[at]
+    let i: u64 = at + 1
+    while i + 1 < pat.len() && pat[i] == '-' && pat[i + 1] != ']' { hi = pat[i + 1]; i += 2 }
+    (pat[at], hi, i)
 }
 
 /// Whether `c` is in a class such as `alpha`, or `None` for unknown names.
@@ -261,30 +412,31 @@ priv fn in_posix(name: [u8], c: u8) -> Option<bool> {
     .None
 }
 
-/// Why `pat` is not a glob, if it is not.
-pub fn bad_glob(pat: [u8]) -> Option<str> {
+/// Why `pat` is not a glob, if it is not. In an ignore file, `[` may be left
+/// open.
+pub fn bad_glob(pat: [u8], in_file: bool) -> Option<str> {
     let i: u64 = 0
     let depth: u64 = 0
     while i < pat.len() {
-        if pat[i] == '\\' {
-            if i + 1 == pat.len() { return .Some("dangling '\\'") }
-            i += 2
-            continue
-        }
+        if pat[i] == '\\' && i + 1 == pat.len() { return .Some("dangling '\\'") }
         if pat[i] == '[' {
-            let from: u64 = i + 1
-            if from < pat.len() && (pat[from] == '!' || pat[from] == '^') { from += 1 }
-            let end: u64 = std.bytes.find_byte(pat, std.num.min(from + 1, pat.len()), pat.len(), ']')
-            if end == pat.len() { return .Some("unclosed character class; missing ']'") }
-            i = end + 1
-            continue
+            if set_end(pat, i) is .Some(end) {
+                let at: u64 = i + 1
+                if pat[at] == '!' || pat[at] == '^' { at += 1 }
+                while at + 1 < end {
+                    if posix_end(pat, at) is .Some(next) { at = next; continue }
+                    let (lo, hi, next) = set_range(pat, at)
+                    if lo > hi { return .Some("invalid range; '${std.text.from_utf8_lossy([lo])}' > '${std.text.from_utf8_lossy([hi])}'") }
+                    at = next
+                }
+            } else if !in_file { return .Some("unclosed character class; missing ']'") }
         }
         if pat[i] == '{' { depth += 1 }
         if pat[i] == '}' {
             if depth == 0 { return .Some("unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)") }
             depth -= 1
         }
-        i += 1
+        i = item_end(pat, i)
     }
     if depth > 0 { return .Some("unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)") }
     .None
@@ -303,17 +455,20 @@ test "globs" {
     assert glob(b"foo\\*bar", b"foo*bar")
     assert glob(b"[[:digit:]_]x", b"7x")
     assert !glob(b"[^[:digit:]_]x", b"7x")
-    assert expand(b"a{b,c{d,e}}f").len() == 3
-    assert expand(b"{a")[0] == b"{a"
-    assert bad_glob(b"[a").is_some()
-    assert bad_glob(b"{a,[}]}").is_none()
+    assert expand(b"a{b,c{d,e}}f", 9) == .Some([b"abf", b"acdf", b"acef"])
+    assert expand(b"{a", 9) == .Some([b"{a"]) && expand(b"{,c}f", 9) == .Some([b"cf"]) && expand(b"{}", 9) == .Some([[]])
+    assert expand(b"{*,a}*/**", 9) == .Some([b"*/**", b"a*/**"])
+    assert expand(b"{a,b}{a,b}{a,b}", 7).is_none()
+    assert bad_glob(b"[a", false).is_some() && bad_glob(b"[a", true).is_none() && bad_glob(b"[z-a]", true).is_some()
+    assert bad_glob(b"{a,[}]}", false).is_none() && bad_glob(b"a}", true).is_some() && bad_glob(b"a\\", true).is_some()
 }
 
 /// One ignore file at `/repo`, asked about `/repo/<path>`.
 priv fn ignored(rules: str, path: str, is_dir: bool) -> bool {
     let full: Vec<u8> = std.bytes.of_str("/repo/$path")
     let slash: u64 = std.bytes.rfind_byte(full, '/') ?? 0
-    let set = IgnoreSet { rules: parse_ignore(std.bytes.of_str(rules), false), skip: 6, prefix: [], parent: .None }
+    let notes: Vec<str> = []
+    let set = IgnoreSet { rules: parse_ignore("", std.bytes.of_str(rules), false, false, mut notes), skip: 6, prefix: [], parent: .None }
     ignored_by([(2, set)], [], Chains { heads: [.None, .None, .None, .None] }, full, full.view_of()[slash + 1..], is_dir) ?? false
 }
 

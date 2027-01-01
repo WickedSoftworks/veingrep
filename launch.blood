@@ -1,0 +1,100 @@
+// Copyright (c) 2026 Dylan aka mostwise. See LICENSE, and NOTICE for the
+// credit that copies must keep. SPDX-License-Identifier: AGPL-3.0-or-later
+namespace veingrep
+
+// Starting the command of `--pre`, once for every file. Blood's library can do
+// that too, but lets only one thread at a time start a program on macOS, and
+// cannot give the program a file as its standard input.
+
+/// On macOS, a program gets no file but those that are named for it.
+const CLOSE_OTHERS: i16 = 0x4000
+/// `fcntl`'s number for a copy of a file that programs do not get.
+const COPY_FILE: i32 = if std.os.linux() { 1030 } else { 67 }
+
+/// How many programs may be started at the same moment. On macOS, more than
+/// two get in each other's way.
+pub fn most_starts() -> u64 { if std.os.macos() { 2 } else { 1024 } }
+
+/// Run the program at `exe`, which the user called `name`, for the file at
+/// `path`: its argument and its standard input. Once it has written more than
+/// `most` bytes, that is enough.
+pub fn run_on(exe: str, name: str, path: str, most: u64, starting: std.sync.Semaphore) -> std.sys.BytesOutput needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    // The ends to read and to write, for its output and for its messages.
+    let out: std.sys.PipePair = new_pipe()?
+    defer { std.sys.close_raw(out.read); std.sys.close_raw(out.write) }
+    let err: std.sys.PipePair = new_pipe()?
+    defer { std.sys.close_raw(err.read); std.sys.close_raw(err.write) }
+    let pid: i32 = start(exe, name, path, out.write, err.write, starting)?
+    std.sys.close_raw(out.write)
+    out.write = -1
+    std.sys.close_raw(err.write)
+    err.write = -1
+
+    let done = std.sys.BytesOutput { status: .Unknown, stdout: [] }
+    let fault: i32 = try { read_both(out.read, err.read, most, mut done)?; 0 } catch { std.os.Errno { code } => code }
+    if done.truncated || fault != 0 { let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL) }
+    let status = std.sys.SpawnStatus { value: 0 }
+    while true {
+        try { let _ = std.sys.ProcSys.wait(pid, mut status, 0)?; break } catch { std.os.Errno { code } => if code != std.os.EINTR { fail std.os.Errno { code } } }
+    }
+    if fault != 0 { fail std.os.Errno { code: fault } }
+    done.status = std.sys.wait_exit(status.value)
+    done
+}
+
+/// A pipe that no other program gets.
+priv fn new_pipe() -> std.sys.PipePair needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let p = std.sys.PipePair { read: -1, write: -1 }
+    if std.os.target() is .Linux { let _ = std.sys.ProcSys.pipe2(mut p, std.os.O_CLOEXEC)? } else { let _ = std.sys.ProcSys.pipe(mut p)? }
+    // If `vg` itself has no standard input or output, the numbers of those are
+    // free, but they have a meaning for the program.
+    if p.read < 3 || p.write < 3 {
+        let low: std.sys.PipePair = p
+        defer { std.sys.close_raw(low.read); std.sys.close_raw(low.write) }
+        p = std.sys.PipePair { read: std.os.Libc.fcntl(low.read, COPY_FILE, 3)?, write: std.os.Libc.fcntl(low.write, COPY_FILE, 3)? }
+    }
+    p
+}
+
+/// Start the program and return its number.
+priv fn start(exe: str, name: str, path: str, out: i32, err: i32, starting: std.sync.Semaphore) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let steps = std.sys.SpawnActions { words: [0; 12] }
+    check(std.sys.ProcSys.actions_init(mut steps))?
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut steps) }
+    check(std.sys.ProcSys.actions_open(mut steps, 0, path, std.os.O_RDONLY, 0))?
+    check(std.sys.ProcSys.actions_dup(mut steps, out, 1))?
+    check(std.sys.ProcSys.actions_dup(mut steps, err, 2))?
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    check(std.sys.ProcSys.attrs_init(mut attrs))?
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    if std.os.target() is .MacOs { check(std.sys.ProcSys.attrs_flags(mut attrs, CLOSE_OTHERS))? }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let words: Vec<str> = [name.clone(), path.clone()]
+    let env: Vec<str> = std.sys.inherited_env()
+    starting.acquire(1)
+    defer starting.release(1)
+    check(std.sys.ProcSys.spawn_attrs(mut pid, exe, .Some(steps), .Some(attrs), words, env)?)?
+    pid.value
+}
+
+priv fn check(code: i32) fails { std.os.Errno } { if code != 0 { fail std.os.Errno { code } } }
+
+/// Read both pipes until they end, in whatever order something comes.
+priv fn read_both(out: i32, err: i32, most: u64, mut done: std.sys.BytesOutput) needs { std.os.Libc } fails { std.os.Errno } {
+    let wait: std.os.PollBatch = std.os.poll_batch(out, std.os.POLLIN)
+    wait.items[1] = std.os.PollFd { fd: err, events: std.os.POLLIN, revents: 0 }
+    let piece: Vec<u8> = Vec.filled<u8>(65536, 0)
+    let open: u64 = 2
+    while open > 0 {
+        try { let _ = std.os.Libc.poll(mut wait, std.ffi.CNfds.from_u64(2), -1)? } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { fail std.os.Errno { code } } }
+        for i in 0u64..2 {
+            if wait.items[i].revents == 0 { continue }
+            let n: u64 = std.sys.read_raw(wait.items[i].fd, mut piece)?
+            if n == 0 { wait.items[i].fd = -1; open -= 1; continue }
+            if i == 1 { done.stderr.push_bytes(piece[..n]); continue }
+            let room: u64 = most - done.stdout.len()
+            done.stdout.push_bytes(piece[..std.num.min(n, room)])
+            if n > room { done.truncated = true; return }
+        }
+    }
+}

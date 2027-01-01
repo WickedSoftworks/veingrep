@@ -66,7 +66,10 @@ pub fn TypeFilter.of(changes: [TypeChange]) -> Option<TypeFilter> fails { UsageE
         if c.text != "all" && place_of(table, c.text).is_none() { fail UsageError { message: "unrecognized file type: ${c.text}" } }
         for (name, globs) in table {
             if c.text != "all" && c.text != name { continue }
-            for g in globs { for one in expand(std.bytes.of_str(g)) { f.add(one, takes) } }
+            for g in globs {
+                if bad_glob(std.bytes.of_str(g), false) is .Some(why) { fail UsageError { message: "error parsing glob '$g': $why" } }
+                for one in expand(std.bytes.of_str(g), 65536) ?? { fail UsageError { message: "the glob '$g' has too many choices" } } { f.add(one, takes) }
+            }
         }
     }
     if f.takes.is_empty() { .None } else { .Some(f) }

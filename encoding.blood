@@ -125,7 +125,18 @@ pub fn Decoder.decode(d: Decoder, data: [u8]) -> Option<std.bytes.Bytes> {
         _ => {},
     }
     let out = std.bytes.Bytes.with_capacity(data.len() + data.len() / 2)
-    if d.kind == .Iso2022Jp { d.from_iso2022(data, mut out); return .Some(out) }
+    if d.kind == .Iso2022Jp { d.from_iso2022(data, mut out) } else { d.append(data, mut out) }
+    .Some(out)
+}
+
+/// Whether the lines of `data` can be decoded on their own: each byte stands
+/// for one character, and a newline for a newline.
+pub fn Decoder.by_line(d: Decoder, data: [u8]) -> bool {
+    (d.kind == .Single || d.kind == .UserDefined) && !(d.marks && (data.starts_with(b"\xFF\xFE") || data.starts_with(b"\xFE\xFF") || data.starts_with(b"\xEF\xBB\xBF")))
+}
+
+/// Add `data` to `out`, as UTF-8.
+pub fn Decoder.append(d: Decoder, data: [u8], mut out: std.bytes.Bytes) {
     let at: u64 = 0
     while at < data.len() {
         // Plain ASCII is the same everywhere.
@@ -134,7 +145,6 @@ pub fn Decoder.decode(d: Decoder, data: [u8]) -> Option<std.bytes.Bytes> {
         if at > from { out.push_bytes(data[from..at]) }
         if at < data.len() { at += d.wide(data, at, mut out) }
     }
-    .Some(out)
 }
 
 /// Whether `data` starts with a UTF-8 mark that is to be left out.
