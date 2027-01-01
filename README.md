@@ -303,3 +303,15 @@ git tag v0.1.0-rc.1 && git push origin v0.1.0-rc.1
 
 Versions follow [semver](https://semver.org). Before 1.0, a change that breaks how `vg` is used raises
 the middle number, and anything else raises the last.
+
+## License
+
+`vg` is free software under the [GNU Affero General Public License](LICENSE), version 3 or later. If you
+share a program that uses its code, or run a changed version as an online service, you must share the
+source code of that program under the same license.
+
+You must also keep this credit, as [NOTICE](NOTICE) explains:
+
+> Based on veingrep by Dylan aka mostwise, https://github.com/WickedSoftworks/veingrep
+
+The files in `patches/` change Blood's standard library and are under its MIT License.

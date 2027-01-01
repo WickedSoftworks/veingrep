@@ -1,8 +1,10 @@
+// Copyright (c) 2026 Dylan aka mostwise. See LICENSE, and NOTICE for the
+// credit that copies must keep. SPDX-License-Identifier: AGPL-3.0-or-later
 namespace veingrep
 
 /// The release build replaces this with the full version, such as
 /// "0.1.0-rc.1" (.github/build.sh). Keep it the same as package.blood.
-const VERSION: str = "0.1.1"
+const VERSION: str = "0.1.2"
 
 // ---- the pattern -----------------------------------------------------
 

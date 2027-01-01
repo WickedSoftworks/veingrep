@@ -11,6 +11,11 @@ import os, subprocess, sys, tempfile, unicodedata
 RG = sys.argv[1]
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 BAD = "\ufffd"
+HEAD = [
+    "// Copyright (c) 2026 Dylan aka mostwise. See LICENSE, and NOTICE for the",
+    "// credit that copies must keep. SPDX-License-Identifier: AGPL-3.0-or-later",
+    "namespace veingrep", "",
+]
 
 
 def rg(*args):
@@ -49,7 +54,7 @@ SINGLE = ("ibm866 iso-8859-2 iso-8859-3 iso-8859-4 iso-8859-5 iso-8859-6 iso-885
           "iso-8859-14 iso-8859-15 iso-8859-16 koi8-r koi8-u macintosh windows-874 windows-1250 windows-1251 windows-1252 "
           "windows-1253 windows-1254 windows-1255 windows-1256 windows-1257 windows-1258 x-mac-cyrillic").split()
 
-out = ["namespace veingrep", "",
+out = [*HEAD,
        "// Made by tools/make_tables.py. The characters of older encodings, in the",
        "// order of their bytes; U+FFFD where a sequence means nothing.", "",
        "/// The characters of the bytes 0x80 to 0xFF.",
@@ -89,7 +94,7 @@ open(os.path.join(HERE, "encoding_tables.blood"), "w").write("\n".join(out))
 
 types = rg("--type-list").decode().strip().split("\n")
 open(os.path.join(HERE, "type_list.blood"), "w").write("\n".join(
-    ["namespace veingrep", "", "// Made by tools/make_tables.py from `rg --type-list`.", "",
+    [*HEAD, "// Made by tools/make_tables.py from `rg --type-list`.", "",
      "/// File types and the names they stand for.",
      f"pub const TYPES: [(str, str); {len(types)}] = ["]
     + ['    ("%s", "%s"),' % tuple(p.replace("\\", "\\\\").replace("$", "$$") for p in t.split(": ", 1)) for t in types] + ["]", ""]))

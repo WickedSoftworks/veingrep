@@ -1,0 +1,28 @@
+veingrep
+Copyright (c) 2026 Dylan aka mostwise
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option) any
+later version. The file LICENSE holds version 3.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU Affero General Public License for more details.
+
+Additional term, under section 7(b) of that license
+---------------------------------------------------
+
+Copies of this program, and works that are based on it or contain any part of
+its code, must keep this author attribution:
+
+    Based on veingrep by Dylan aka mostwise, https://github.com/WickedSoftworks/veingrep
+
+It must be kept in their source code, and in the Appropriate Legal Notices of
+works that display such notices.
+
+Exception
+---------
+
+The files in "patches" change the standard library of Blood. They are under
+Blood's own license, the MIT License, Copyright (c) 2026 Anomaly.

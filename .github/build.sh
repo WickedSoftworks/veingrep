@@ -27,7 +27,7 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/src" "$work/$name"
 cp "$root"/*.blood "$root/package.lock" "$work/src/"
 sed "s/^const VERSION: str = .*/const VERSION: str = \"$version\"/" "$root/main.blood" > "$work/src/main.blood"
-cp "$root/README.md" "$work/$name/"
+cp "$root/README.md" "$root/LICENSE" "$root/NOTICE" "$work/$name/"
 
 # These two only matter on Linux: without them the program can need a newer
 # glibc than it has to.

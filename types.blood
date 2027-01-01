@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Dylan aka mostwise. See LICENSE, and NOTICE for the
+// credit that copies must keep. SPDX-License-Identifier: AGPL-3.0-or-later
 namespace veingrep
 
 // File types: `-t`, `-T` and what defines them.
