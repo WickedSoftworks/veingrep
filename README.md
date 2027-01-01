@@ -20,7 +20,8 @@ bun run preview   # look at dist/
 - `src/search-worker.js` runs the search box. It uses the browser's regex engine, not `vg`'s.
 - `src/recorded.js` and `src/source.txt` are written by `record.py`. They hold what `vg` really printed.
   After changing `vg`'s output, run `python3 record.py PATH_TO_VG PATH_TO_ITS_SOURCE`, where the second is a checkout of `main`.
-- The timings are copied by hand from the README on `main` into `src/main.js` and `index.html`.
+- The timings in `src/main.js` and `index.html` are copied by hand. They come from the searches in `bench/bench.py`
+  on `main`, with both versions of ripgrep taking turns in one run, so they differ a little from the README there.
 
 ## Hosting
 

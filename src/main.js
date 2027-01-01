@@ -75,16 +75,16 @@ showSystem(/Win/.test(navigator.platform) ? "windows" : "unix");
 
 // ---- Speed ----
 
-// Milliseconds from the table in the README.
+// Milliseconds, in the order of `tools`. For each search, all four took turns in one run.
 const races = [
-  ["worker", "The 53.7 MB log, a word on every line", 7.3, 51.9, 12.9],
-  ["[a-z]{10,100}", "The 53.7 MB log, no matches", 6.1, 72.6, 11.4],
-  ["-o worker_[0-9]+", "The 53.7 MB log, only the matches", 13.2, 90.8, 37.4],
-  ["'fn '", "About 8,000 source files", 57.6, 77.5, 79.3],
-  ["--sort path -l fn", "About 8,000 source files, in order", 55.2, 157.6, 83.7],
-  ["--json worker", "The 53.7 MB log, as JSON", 9.9, 331.8, 113.8],
+  ["worker", "The 53.7 MB log, a word on every line", 6.2, 50.1, 50.0, 11.8],
+  ["[a-z]{10,100}", "The 53.7 MB log, no matches", 5.1, 66.0, 66.0, 10.6],
+  ["-o worker_[0-9]+", "The 53.7 MB log, only the matches", 8.1, 85.2, 86.0, 34.5],
+  ["'fn '", "About 8,000 source files", 52.4, 77.6, 74.6, 77.7],
+  ["--sort path -l fn", "About 8,000 source files, in order", 52.3, 145.5, 147.3, 81.4],
+  ["--json worker", "The 53.7 MB log, as JSON", 8.1, 317.6, 316.3, 109.4],
 ];
-const tools = ["vg", "ripgrep 15.2", "bgrep 0.1.9"];
+const tools = ["vg", "ripgrep 16.0", "ripgrep 15.2", "bgrep 0.1.9"];
 const lanes = tools.map((name) => {
   const time = el("span", { class: "lane__time" });
   const bar = el("div", { class: "lane__bar" });
