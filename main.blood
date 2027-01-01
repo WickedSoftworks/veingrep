@@ -4,7 +4,7 @@ namespace veingrep
 
 /// The release build replaces this with the full version, such as
 /// "0.1.0-rc.1" (.github/build.sh). Keep it the same as package.blood.
-const VERSION: str = "0.1.2"
+const VERSION: str = "0.1.3"
 
 // ---- the pattern -----------------------------------------------------
 
