@@ -1,6 +1,6 @@
 Package {
     name: "veingrep"
-    version: "0.1.2"
+    version: "0.1.3"
     entry: "veingrep.main"
     ffi: Ffi {}
     deps: [Dep { name: "regex", source: .Blood }]

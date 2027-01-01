@@ -24,6 +24,8 @@ pub struct Walk {
     pub needs_git: bool = true,
     /// Ignore files do not care about upper and lower case.
     pub fold: bool = false,
+    /// Say which lines of ignore files are not globs.
+    pub warn: bool = true,
     pub hidden: bool = false,
     pub follow: bool = false,
     pub one_file_system: bool = false,
@@ -135,20 +137,19 @@ priv fn list(w: Walk, r: Rules, dir: Dir, sets: [IgnoreSet], steps: [Step]) -> L
     for e in entries {
         if !e.name.starts_with(".") { continue }
         for k in 0..3 { if w.kinds[k] && e.name == KINDS[k] { has[k] = true } }
-        if e.name == ".git" {
+        if e.name is ".git" | ".jj" {
             // A repository inside another one does not use the outer rules.
             l.in_repo = true
-            l.above.heads[2] = .None
-            l.above.heads[3] = .None
-            if w.kinds[3] {
-                let rules: Vec<IgnoreRule> = load_ignore("${git_folder("$base.git")}/info/exclude", w.fold)
-                if !rules.is_empty() { l.own.push((3, IgnoreSet { rules, skip: base.len(), prefix: [], parent: .None })) }
+            if w.needs_git { l.above.heads[2] = .None; l.above.heads[3] = .None }
+            if w.kinds[3] && e.name == ".git" {
+                let rules: Vec<IgnoreRule> = load_ignore("${git_folder("$base.git")}/info/exclude", w.fold, w.warn, mut l.notes)
+                if !rules.is_empty() { l.own.push((3, IgnoreSet { rules, skip: base.len(), prefix: [], parent: l.above.heads[3] })) }
             }
         }
     }
     for k in 0..3 {
         if !has[k] || (k == 2 && !l.in_repo) { continue }
-        l.own.push((k, IgnoreSet { rules: load_ignore("$base${KINDS[k]}", w.fold), skip: base.len(), prefix: [], parent: l.above.heads[k] }))
+        l.own.push((k, IgnoreSet { rules: load_ignore("$base${KINDS[k]}", w.fold, w.warn, mut l.notes), skip: base.len(), prefix: [], parent: l.above.heads[k] }))
     }
     for e in entries {
         let kind: std.sys.FileKind = e.kind
@@ -210,11 +211,13 @@ priv fn git_folder(path: str) -> str needs { std.sys.Fs } {
 
 /// Ignore sets that apply to `root` from the folders above it, and whether
 /// one of those is a repository.
-priv fn sets_above(w: Walk, root: str, mut steps: Vec<Step>) -> (Vec<IgnoreSet>, Chains, bool) needs { std.sys.Fs } {
+priv fn sets_above(w: Walk, root: str, mut steps: Vec<Step>, mut notes: Vec<str>) -> (Vec<IgnoreSet>, Chains, bool) needs { std.sys.Fs } {
     let chains = Chains { heads: [.None, .None, .None, .None] }
     let sets: Vec<IgnoreSet> = []
-    if w.cwd.is_empty() || (!w.parents && !w.follow) { return (sets, chains, false) }
-    let full: str = whole_path(w.cwd, root)
+    if w.cwd.is_empty() { return (sets, chains, false) }
+    // What counts is where the folder is, not where a link to it is.
+    let given: str = whole_path(w.cwd, root)
+    let full: str = slashes(std.sys.Fs.resolve(given) ?? given)
     // The folders above `full`, innermost first.
     let chain: Vec<str> = []
     let at: str = full.clone()
@@ -226,7 +229,7 @@ priv fn sets_above(w: Walk, root: str, mut steps: Vec<Step>) -> (Vec<IgnoreSet>,
     }
     // Rules of a repository count from its own folder down.
     let repo: Option<u64> = .None
-    if w.parents { for i in 0..chain.len() { if std.sys.Fs.exists(std.path.join(chain[i], ".git")) ?? false { repo = .Some(i); break } } }
+    for i in 0..chain.len() { if (std.sys.Fs.exists(std.path.join(chain[i], ".git")) ?? false) || (std.sys.Fs.exists(std.path.join(chain[i], ".jj")) ?? false) { repo = .Some(i); break } }
     let skip: u64 = if root.ends_with("/") { root.len() } else { root.len() + 1 }
     let i: u64 = chain.len()
     while i > 0 {
@@ -238,11 +241,11 @@ priv fn sets_above(w: Walk, root: str, mut steps: Vec<Step>) -> (Vec<IgnoreSet>,
         }
         if !w.parents { continue }
         let slash: str = if dir.ends_with("/") { "" } else { "/" }
-        let inside: bool = if repo is .Some(top) { i <= top } else { !w.needs_git }
+        let inside: bool = if repo is .Some(top) { i <= top || !w.needs_git } else { !w.needs_git }
         for k in 0..4 {
-            if !w.kinds[k] || (k >= 2 && !inside) || (k == 3 && repo != .Some(i)) { continue }
+            if !w.kinds[k] || (k >= 2 && !inside) || (k == 3 && w.needs_git && repo != .Some(i)) { continue }
             let file: str = if k == 3 { "${git_folder("$dir$slash.git")}/info/exclude" } else { "$dir$slash${KINDS[k]}" }
-            let rules: Vec<IgnoreRule> = load_ignore(file, w.fold)
+            let rules: Vec<IgnoreRule> = load_ignore(file, w.fold, w.warn, mut notes)
             if rules.is_empty() { continue }
             let prefix: Vec<u8> = std.bytes.of_str("${full[dir.len() + slash.len()..]}/")
             sets.push(IgnoreSet { rules, skip, prefix, parent: chains.heads[k] })
@@ -254,7 +257,7 @@ priv fn sets_above(w: Walk, root: str, mut steps: Vec<Step>) -> (Vec<IgnoreSet>,
 
 /// Every file to search under the folder `root`, in a repeatable order.
 pub fn collect(w: Walk, root: str, mut errors: Vec<str>, mut notes: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
-    let t: Tree = Tree.at(w, root)
+    let t: Tree = Tree.at(w, root, mut notes)
     let files: Vec<str> = []
     while !t.level.is_empty() { files.append_move(t.next(w, mut errors, mut notes)) }
     files
@@ -271,11 +274,11 @@ pub struct Tree {
     depth: u64,
 }
 
-pub fn Tree.at(w: Walk, root: str) -> Tree needs { std.sys.Fs } {
+pub fn Tree.at(w: Walk, root: str, mut notes: Vec<str>) -> Tree needs { std.sys.Fs } {
     let steps: Vec<Step> = []
-    let (sets, above, repo) = sets_above(w, root, mut steps)
+    let (sets, above, repo) = sets_above(w, root, mut steps, mut notes)
     // Globs and the like are about paths from the current folder.
-    let skip: u64 = if root == "." || root.starts_with("./") { 2 }
+    let skip: u64 = if root == "." || root.starts_with("./") { dots_of(root) }
         else if std.path.is_abs_in(std.path.host_flavor(), root) && !w.cwd.is_empty() && root.starts_with(w.cwd) && (root.len() == w.cwd.len() || root.byte(w.cwd.len()) == '/') { w.cwd.len() + 1 }
         else { 0 }
     let r = Rules { globs: .None, picky: false, global: .None, files: [], dev: 0 }
@@ -297,6 +300,16 @@ pub fn Tree.at(w: Walk, root: str) -> Tree needs { std.sys.Fs } {
     let level: Vec<Dir> = []
     if w.max_depth != .Some(0) { level.push(Dir { path: root.clone(), above, in_repo: repo || !w.needs_git, step: start }) }
     Tree { rules: r, sets, steps, level, depth: 1 }
+}
+
+/// How much of the paths in `root` is only `./`.
+priv fn dots_of(root: str) -> u64 {
+    let at: u64 = 0
+    while at < root.len() && root.byte(at) == '.' && (at + 1 == root.len() || root.byte(at + 1) == '/') {
+        at += 2
+        while at < root.len() && root.byte(at) == '/' { at += 1 }
+    }
+    at
 }
 
 /// List the next level in parallel, and give its files.
@@ -421,6 +434,7 @@ test "walking a tree" {
         }
         let names = "a.txt b.log inner/d.log keep.log sub/c.rs sub/deep/only.txt"
         assert walked(Walk { threads: 2 }, root) == names
+        assert dots_of(".") == 2 && dots_of("./.") == 4 && dots_of("./a") == 2 && dots_of(".//") == 3 && dots_of(".a") == 0
         assert walked(Walk { max_depth: .Some(1) }, root) == "a.txt b.log keep.log"
         assert walked(Walk { globs: [IgnoreRule { segs: [b"*.rs".to_vec()], negated: false, dir_only: false, anchored: false }] }, root) == "sub/c.rs"
         assert walked(Walk { types: TypeFilter.of([TypeChange { action: .Select, text: "rust" }])? }, root) == "sub/c.rs"

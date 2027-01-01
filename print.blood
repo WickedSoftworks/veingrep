@@ -136,10 +136,10 @@ priv fn open_link(mut out: std.bytes.Bytes, p: Print, path: str, line: Option<u6
 
 priv fn close_link(mut out: std.bytes.Bytes) { out.push_str("\u{1B}]8;;\u{1B}\\") }
 
-/// A path on a line of its own, for `--files`, `-l` and headings.
+/// A path on a line of its own, for `-l` and headings.
 pub fn push_path_line(mut out: std.bytes.Bytes, p: Print, path: str) {
     push_path(mut out, p, path)
-    out.push_byte(if p.null { 0 } else { 10 })
+    if p.null { out.push_byte(0) } else { end_line(mut out, p) }
 }
 
 pub fn push_path(mut out: std.bytes.Bytes, p: Print, path: str) {
@@ -201,21 +201,27 @@ pub fn end_line(mut out: std.bytes.Bytes, p: Print) {
     out.push_byte(p.eol)
 }
 
+/// The end of a row that is all of `bytes`, whatever lines a replacement
+/// made of it.
+priv fn row_end(p: Print, bytes: [u8]) -> (u64, u64) {
+    let stop: u64 = bytes.len()
+    if stop > 0 && bytes[stop - 1] == p.eol { stop -= 1 } else { return (stop, stop) }
+    if p.crlf && stop > 0 && bytes[stop - 1] == 13 { stop -= 1 }
+    (bytes.len(), stop)
+}
+
 /// Rows for one block of lines: a matching line, several that a match
 /// spans, or a line of context. `spans` are the matches in it, if they
 /// were asked for, and `count` how many there were before replacing.
 /// `gutter` is the room for line numbers with `--fancy`, or 0.
 pub fn push_block(mut out: std.bytes.Bytes, p: Print, path: str, gutter: u64, bytes: [u8], spans: [Span], count: u64, matched: bool, first_line: u64, offset: u64) {
-    let line: u64 = first_line
-    let one_line: bool = line_ends(p, bytes, 0).0 == bytes.len()
-    // Across lines, no match on them means that there is nothing to show.
-    if spans.is_empty() && matched && p.multiline && (p.only_matching || p.each) { return }
+    let (row, row_stop): (u64, u64) = row_end(p, bytes)
     if !spans.is_empty() && p.only_matching && !p.multiline {
         for s in spans {
-            push_fields(mut out, p, path, gutter, matched, line, .Some(s.start + 1), offset + s.start)
-            let whole = Span { start: 0, end: s.end - s.start }
+            push_fields(mut out, p, path, gutter, matched, first_line, .Some(s.start + 1), offset + s.start)
+            let (next, stop) = row_end(p, bytes[s.start..s.end])
             let at: u64 = 0
-            push_text(mut out, p, bytes[s.start..s.end], 0, whole.end, whole.end, [whole], count, matched, mut at)
+            push_text(mut out, p, bytes[s.start..s.end], 0, stop, next, [Span { start: 0, end: next }], [], count, matched, mut at)
         }
         return
     }
@@ -223,27 +229,34 @@ pub fn push_block(mut out: std.bytes.Bytes, p: Print, path: str, gutter: u64, by
         for s in spans {
             // Only the first line of the match, with all of it numbered.
             let from: u64 = 0
-            let row: u64 = first_line
+            let line: u64 = first_line
             while true {
-                let (next, stop) = line_ends(p, bytes, from)
-                if next <= s.start && next < bytes.len() { from = next; row += 1; continue }
+                let (next, stop) = if p.multiline { line_ends(p, bytes, from) } else { (row, row_stop) }
+                if next <= s.start && next < bytes.len() { from = next; line += 1; continue }
                 // Across lines, an empty match at the start of one is on none.
                 if p.multiline && s.end == from { break }
-                push_fields(mut out, p, path, gutter, matched, row, .Some(s.start - from + 1), offset + from)
+                push_fields(mut out, p, path, gutter, matched, line, .Some(s.start - from + 1), offset + s.start)
                 let at: u64 = 0
-                push_text(mut out, p, bytes, from, stop, next, [s], count, matched, mut at)
+                push_text(mut out, p, bytes, from, stop, next, [s], spans, count, matched, mut at)
                 break
             }
         }
         return
     }
     let at: u64 = 0
+    let column: Option<u64> = if spans.is_empty() { .None } else { .Some(spans[0].start + 1) }
+    if !p.multiline {
+        push_fields(mut out, p, path, gutter, matched, first_line, column, offset)
+        push_text(mut out, p, bytes, 0, row_stop, row, spans, spans, count, matched, mut at)
+        return
+    }
+    let line: u64 = first_line
     let from: u64 = 0
-    while from < bytes.len() || (one_line && from == 0) {
+    while from < bytes.len() {
         let (next, stop) = line_ends(p, bytes, from)
         if spans.is_empty() || !p.only_matching {
-            push_fields(mut out, p, path, gutter, matched, line, if spans.is_empty() { .None } else { .Some(spans[0].start + 1) }, offset + from)
-            push_text(mut out, p, bytes, from, stop, next, spans, count, matched, mut at)
+            push_fields(mut out, p, path, gutter, matched, line, column, offset + from)
+            push_text(mut out, p, bytes, from, stop, next, spans, spans, count, matched, mut at)
         } else {
             // `-o` across lines: the part of each match on this line.
             let left: u64 = from
@@ -254,19 +267,19 @@ pub fn push_block(mut out: std.bytes.Bytes, p: Print, path: str, gutter: u64, by
                 let upto: u64 = std.num.min(stop, spans[at].end)
                 push_fields(mut out, p, path, gutter, matched, line, .Some(spans[at].start + 1), offset + spans[at].start)
                 let here: u64 = at
-                push_text(mut out, p, bytes, left, upto, upto, spans, count, matched, mut here)
+                push_text(mut out, p, bytes, left, upto, upto, spans, spans, count, matched, mut here)
                 left = upto
             }
         }
         line += 1
-        if next == from { break }
         from = next
     }
 }
 
 /// The text of one row, `bytes[start..stop]`, and the end of the line.
-/// `full` counts what ends it too, as `-M` does.
-priv fn push_text(mut out: std.bytes.Bytes, p: Print, bytes: [u8], start: u64, stop: u64, full: u64, spans: [Span], count: u64, matched: bool, mut at: u64) {
+/// `full` counts what ends it too, as `-M` does. `spans` are the matches to
+/// color, and `all` those that are counted.
+priv fn push_text(mut out: std.bytes.Bytes, p: Print, bytes: [u8], start: u64, stop: u64, full: u64, spans: [Span], all: [Span], count: u64, matched: bool, mut at: u64) {
     let from: u64 = start
     if p.trim { while from < stop && std.text.is_ascii_space(bytes[from]) { from += 1 } }
     if p.max_columns is .Some(most) {
@@ -284,7 +297,7 @@ priv fn push_text(mut out: std.bytes.Bytes, p: Print, bytes: [u8], start: u64, s
                 push_colored(mut out, p, bytes, from, cut, spans, mut at)
                 if spans.is_empty() { out.push_str(" [... omitted end of long line]") } else {
                     let left: u64 = 0
-                    for s in spans { if s.start >= cut && s.start < full { left += 1 } }
+                    for s in all { if s.start >= cut && s.start < full { left += 1 } }
                     out.push_str(" [... ")
                     out.push_u64(left)
                     out.push_str(if left == 1 { " more match]" } else { " more matches]" })
@@ -371,7 +384,8 @@ priv fn roomy(text: [u8]) -> (Vec<u8>, u64) {
 pub fn rail_of(m: Matcher) -> Option<Rail> {
     let p: Print = m.print
     if m.plain || m.mode != .Matches || m.invert || m.multiline || m.crlf || p.crlf || p.multiline || p.eol != NEWLINE_BYTE { return .None }
-    if p.replace.is_some() || p.shows_context() || p.passthru || p.max_count.is_some() || p.stop_on_nonmatch || p.only_matching || p.each || p.byte_offset || p.trim { return .None }
+    if p.replace.is_some() || p.shows_context() || p.passthru || p.stop_on_nonmatch || p.each || p.byte_offset || p.trim { return .None }
+    if p.only_matching && (p.fancy.is_some() || p.max_columns.is_some()) { return .None }
     if p.column && (p.fancy.is_some() || !p.line_number) { return .None }
     if p.max_columns.is_some() && p.fancy.is_none() { return .None }
     if p.path { if p.link is .Some(l) { if l.format.contains("{line}") { return .None } } }

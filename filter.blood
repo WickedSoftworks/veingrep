@@ -18,19 +18,31 @@ const ROW_BIT: [u8; 64] = [
     1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
     1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
 ]
+/// The same for the rows 8 to 15.
+const HIGH_ROW_BIT: [u8; 64] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 4, 8, 16, 32, 64, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 4, 8, 16, 32, 64, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 4, 8, 16, 32, 64, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 4, 8, 16, 32, 64, 128,
+]
 
-/// A set of ASCII bytes, as a bitmap and as a lookup table: byte `b` is in
-/// it when bit `b >> 4` of `low[b & 15]` is set. SIMD lookups need the
-/// 16-entry table repeated four times.
+/// A set of bytes, as a bitmap and as a lookup table: byte `b` is in it when
+/// bit `b >> 4` of `low[b & 15]` is set. SIMD lookups need the 16-entry table
+/// repeated four times. Bytes above ASCII have a table of their own.
 @derive(Copy)
 priv struct Class {
-    bits: [u64; 2],
+    bits: [u64; 4],
     low: [u8; 64],
+    high: [u8; 64],
+    /// All ones if every byte above ASCII passes: where just one or two belong
+    /// to the set, as for `s` and `ſ`, that is quicker than `high`.
+    lax: u64,
 }
 
 @derive(Copy)
 priv struct Place {
-    /// Index into `classes`. `.None`: any ASCII byte may stand here.
+    /// Index into `classes`. `.None`: any byte may stand here, or any ASCII
+    /// byte if the pattern is about characters.
     class: Option<u64>,
     /// A character above ASCII may stand here too. Its length is not
     /// known, so later places say nothing about such a match.
@@ -40,6 +52,10 @@ priv struct Place {
 pub struct Filter {
     classes: Vec<Class>,
     places: Vec<Place>,
+    /// Some class needs its table for bytes above ASCII.
+    has_high: bool,
+    /// Some class lets all of them pass.
+    has_lax: bool,
     /// Bytes that fit every place are a match, with nothing left to check.
     exact: bool,
 }
@@ -64,7 +80,7 @@ pub fn Filter.of(re: Regex) -> Option<Filter> {
 }
 
 priv fn Filter.places_of(re: Regex) -> Filter {
-    let f = Filter { classes: [], places: [], exact: false }
+    let f = Filter { classes: [], places: [], has_high: false, has_lax: false, exact: false }
     // Holds while the whole pattern so far is one byte set after another.
     let simple: bool = true
     let states: Vec<u32> = [re.start]
@@ -73,18 +89,17 @@ priv fn Filter.places_of(re: Regex) -> Filter {
         if looks { simple = false }
         if done { f.exact = simple && !re.multiline; break }
         if atoms.is_empty() || atoms.len() > 256 { break }
-        let bits: [u64; 2] = [0, 0]
+        let bits: [u64; 4] = [0, 0, 0, 0]
         let place = Place { class: .None, wide: false }
         for pc in atoms {
-            let own: [u64; 2] = [0, 0]
-            for b: u64 in 0..128 {
+            let own: [u64; 4] = [0, 0, 0, 0]
+            for b: u64 in 0..(if re.bytes { 256 } else { 128 }) {
                 if b.to_u32() != re.eol && accepts(re, pc, b.to_u32()) { own[b / 64] |= 1u64 << (b % 64) }
             }
             // Different sets side by side (`ab|cd`) also let mixtures through.
-            if pc != atoms[0] && (own[0] != bits[0] || own[1] != bits[1]) { simple = false }
-            bits[0] |= own[0]
-            bits[1] |= own[1]
-            if may_be_wide(re, pc) { place.wide = true }
+            if pc != atoms[0] && own != bits { simple = false }
+            for i in 0u64..4 { bits[i] |= own[i] }
+            if !re.bytes && may_be_wide(re, pc) { place.wide = true }
         }
         place.class = f.class_of(bits)
         if place.class.is_none() { simple = false }
@@ -142,36 +157,41 @@ priv fn may_be_wide(re: Regex, pc: u32) -> bool {
 
 /// How many of a thousand bytes of ordinary text or code are in the set.
 /// Only used to judge whether the filter is worth running.
-priv fn share(bits: [u64; 2]) -> u64 {
+priv fn share(bits: [u64; 4]) -> u64 {
     let n: u64 = 0
-    for b: u64 in 0..128 {
+    for b: u64 in 0..256 {
         if bits[b / 64] & (1u64 << (b % 64)) == 0 { continue }
-        n += if b >= 'a' && b <= 'z' { 22 } else if b == ' ' { 170 } else { 5 }
+        n += if b >= 'a' && b <= 'z' { 22 } else if b == ' ' { 170 } else if b == 0xD0 || b == 0xD1 { 250 } else if b >= 0xC0 { 30 } else if b >= 128 { 10 } else { 5 }
     }
     std.num.min(n, 1000)
 }
 
-priv fn Filter.class_of(mut f: Filter, bits: [u64; 2]) -> Option<u64> {
+priv fn Filter.class_of(mut f: Filter, bits: [u64; 4]) -> Option<u64> {
     for i in 0..f.classes.len() {
-        if f.classes[i].bits[0] == bits[0] && f.classes[i].bits[1] == bits[1] { return .Some(i) }
+        if f.classes[i].bits == bits { return .Some(i) }
     }
     if f.classes.len() == MAX_CLASSES || share(bits) > 900 { return .None }
     let low: [u8; 64] = [0u8; 64]
+    let high: [u8; 64] = [0u8; 64]
     for i: u64 in 0..64 {
-        for h: u64 in 0..8 {
+        for h: u64 in 0..16 {
             let b: u64 = h * 16 + i % 16
-            if bits[b / 64] & (1u64 << (b % 64)) != 0 { low[i] |= 1u8 << h.to_u8() }
+            if bits[b / 64] & (1u64 << (b % 64)) == 0 { continue }
+            if h < 8 { low[i] |= 1u8 << h.to_u8() } else { high[i] |= 1u8 << (h - 8).to_u8() }
         }
     }
-    f.classes.push(Class { bits, low })
+    let above: u64 = bits[2].popcount() + bits[3].popcount()
+    let lax: u64 = if above > 0 && above <= 2 && bits[0] | bits[1] != 0 { ~0u64 } else { 0 }
+    f.classes.push(Class { bits, low, high, lax })
+    if lax != 0 { f.has_lax = true } else if above > 0 { f.has_high = true }
     .Some(f.classes.len() - 1)
 }
 
 /// Look at the 64 bytes from `at`. Past the end it sees newlines, which no
-/// match contains.
-@inline
+/// match contains. `high` is for classes with bytes above ASCII.
+@inline(always)
 @overflow(wrap)
-priv fn Filter.block(f: Filter, data: [u8], at: u64) -> Block {
+priv fn Filter.block(f: Filter, data: [u8], at: u64, high: bool) -> Block {
     let v: simd<u8, 64> = if at + 64 <= data.len() { std.simd.u8x64.load_slice(data, at) } else {
         let padded: [u8; 64] = [10u8; 64]
         let i: u64 = 0
@@ -183,20 +203,31 @@ priv fn Filter.block(f: Filter, data: [u8], at: u64) -> Block {
     let out = Block { classes: [0, 0, 0, 0], wide: (v >= 128u8).bitmask() }
     for i in 0..f.classes.len() {
         let table: simd<u8, 64> = std.simd.u8x64.from_array(f.classes[i].low)
-        out.classes[i] = ((table.swizzle(low) & row) != 0u8).bitmask()
+        let hits: simd<u8, 64> = table.swizzle(low) & row
+        if high {
+            let other: simd<u8, 64> = std.simd.u8x64.from_array(HIGH_ROW_BIT).swizzle(v >> std.simd.u8x64.splat(4u8))
+            hits = hits | (std.simd.u8x64.from_array(f.classes[i].high).swizzle(low) & other)
+        }
+        out.classes[i] = (hits != 0u8).bitmask() | (out.wide & f.classes[i].lax)
     }
     out
 }
 
 /// The first place at or after `from` where a match may start, or the
 /// length of `data`, and whether there certainly is one there.
-@overflow(wrap)
 pub fn Filter.next(f: Filter, data: [u8], from: u64) -> (u64, bool) {
+    // One copy for each, as asking in the loop would slow down both.
+    if f.has_high { f.next_in(data, from, true) } else { f.next_in(data, from, false) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Filter.next_in(f: Filter, data: [u8], from: u64, high: bool) -> (u64, bool) {
     let at: u64 = from
     if at >= data.len() { return (data.len(), false) }
-    let here: Block = f.block(data, at)
+    let here: Block = f.block(data, at, high)
     while at < data.len() {
-        let after: Block = f.block(data, at + 64)
+        let after: Block = f.block(data, at + 64, high)
         // Bit `i` of `open`: every place so far fits a match starting at `at + i`.
         let open: u64 = ~0u64
         let found: u64 = 0
@@ -209,7 +240,9 @@ pub fn Filter.next(f: Filter, data: [u8], from: u64) -> (u64, bool) {
         found |= open
         if found != 0 {
             let bit: u64 = found.trailing_zeros()
-            return (std.num.min(at + bit, data.len()), f.exact && (open >> bit) & 1 == 1)
+            // A byte that only was let through makes nothing certain.
+            let lax: u64 = if f.has_lax { window(here.wide, after.wide, bit) & ((1u64 << f.places.len()) - 1) } else { 0 }
+            return (std.num.min(at + bit, data.len()), f.exact && (open >> bit) & 1 == 1 && lax == 0)
         }
         at += 64
         here = after

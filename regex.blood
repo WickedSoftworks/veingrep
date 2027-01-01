@@ -51,6 +51,9 @@ pub struct Regex {
     pub multiline: bool,
     /// The input is read byte by byte, not as UTF-8.
     pub bytes: bool,
+    /// What is not UTF-8 is like any other character that is not in a word,
+    /// as for PCRE2.
+    pub lenient: bool,
     /// The facts about neighbouring characters that `At` asks for.
     pub facts: u32,
     /// Word characters above ASCII, if `facts` needs them.
@@ -63,6 +66,13 @@ pub struct Regex {
     pub width: Option<u64>,
     /// Finds where a match may start when there is no needle.
     pub filter: Option<Filter>,
+    /// The pattern is one of these many words.
+    pub many: Option<Words>,
+    /// Text that every match starts with (empty when unknown).
+    pub prefix: Vec<u8>,
+    /// For a pattern with characters above ASCII, one that is read byte by
+    /// byte and finds the same lines.
+    priv by_bytes: Vec<Regex>,
     pub groups: u32,
     pub names: Vec<(str, u32)>,
     /// States to remember at most.
@@ -78,34 +88,57 @@ pub fn compile(patterns: [str], s: Syntax) -> Regex fails { BadPattern } {
         root = again.clone()
         parser = second
     }
+    // With backreferences there are two forms of it. In the shorter one it is
+    // easier to see what text every match contains.
+    let full: Option<Node> = .None
+    if s.dialect == .Loose {
+        let (none, room): (u64, u64) = (0, MOST_BRANCHES)
+        full = .Some(without_references(root, mut room))
+        root = without_references(root, mut none)
+    }
     // Without `-U`, or if no match could span lines anyway, lines can be
     // searched on their own, which is much faster.
     let eol: u32 = if s.null_data { 0 } else { 10 }
     let multiline: bool = s.multiline && (may_contain(root, eol) || looks_at_text(root))
     if !s.multiline {
-        root = keep_off(root, eol)?
-        if s.crlf && !s.null_data { root = keep_off(root, 13)? }
+        root = in_line(root, s, eol)?
+        if full is .Some(node) { full = .Some(in_line(node, s, eol)?) }
     }
     let needle: Vec<u8> = []
     let whole: bool = required_literal(root, mut needle) && !needle.is_empty() && !s.word && !s.line && !s.captures
+    if full is .Some(node) { root = node.clone() }
     if s.word { root = .Concat([.At(.HalfStart, !s.unicode), root, .At(.HalfEnd, !s.unicode)]) }
-    if s.line { root = .Concat([.At(if s.crlf { .CrlfStart } else { .LineStart }, false), root, .At(if s.crlf { .CrlfEnd } else { .LineEnd }, false)]) }
+    if s.line {
+        let (first, last): (Look, Look) = if s.crlf { (.CrlfStart, .CrlfEnd) } else if s.records() { (.TextStart, .TextEnd) } else { (.LineStart, .LineEnd) }
+        root = .Concat([.At(first, false), root, .At(last, false)])
+    }
     let re = Regex {
         insts: [.Match], start: 0, back: [.Match], back_start: 0, sets: [], eol: if multiline { NO_EOL } else { eol }, multiline,
-        bytes: has_bytes(root), facts: 0, words: [], needle, literal: whole, width: fixed_width(root), filter: .None,
+        bytes: has_bytes(root), lenient: s.dialect != .Rust, facts: 0, words: [], needle, literal: whole, width: fixed_width(root), filter: .None, many: .None, prefix: [], by_bytes: [],
         groups: parser.groups, names: parser.names.clone(), max_states: s.max_states,
     }
     let code = Code { insts: [.Match], sets: [], bytes: re.bytes, back: false, captures: s.captures, limit: s.max_insts }
-    re.start = emit(mut code, root, 0)?
+    // Both ways go through the same words.
+    let words: Option<Trie> = if root is .Alt(branches) { Trie.of(branches) } else { .None }
+    re.start = if words is .Some(t) { emit_trie(mut code, t, 0, 0)? } else { emit(mut code, root, 0)? }
     let back = Code { insts: [.Match], sets: code.sets.clone(), bytes: re.bytes, back: true, captures: false, limit: s.max_insts }
-    re.back_start = emit(mut back, root, 0)?
+    re.back_start = if words is .Some(t) { emit_trie(mut back, t, 0, 0)? } else { emit(mut back, root, 0)? }
     re.insts = code.insts.clone()
     re.back = back.insts.clone()
     for ranges in back.sets { re.sets.push(CharSet.of(ranges)) }
     for i in re.insts { if i is .At(look, mask, _) { re.facts |= facts_for(look, mask) } }
     if re.facts & WORD != 0 { re.words = word_ranges(s.dialect) }
     if (re.needle.is_empty() || multiline) && !s.null_data { re.filter = Filter.of(re) }
+    if re.needle.is_empty() && re.filter.is_none() && !multiline { if words_of(root) is .Some(list) { re.many = Words.of(list) } }
+    let _ = leading_text(root, mut re.prefix)
+    if !re.bytes && !multiline && !re.literal && re.many.is_none() && re.facts & WORD == 0 && is_wide(root) { if try { bytes_form(re, root)? } is .Ok(by) { re.by_bytes = [by] } }
     re
+}
+
+/// `node`, kept to what can stand in a line.
+priv fn in_line(node: Node, s: Syntax, eol: u32) -> Node fails { BadPattern } {
+    let out: Node = keep_off(node, eol)?
+    if s.crlf && !s.null_data { keep_off(out, 13)? } else { out }
 }
 
 priv fn parse_all(patterns: [str], s: Syntax, icase: bool) -> (Node, Parser) fails { BadPattern } {
@@ -118,6 +151,69 @@ priv fn parse_all(patterns: [str], s: Syntax, icase: bool) -> (Node, Parser) fai
     // No pattern at all matches nothing.
     if patterns.is_empty() { return (.Set([]), parser) }
     (if roots.len() == 1 { roots[0].clone() } else { .Alt(roots) }, parser)
+}
+
+/// Most nodes for the characters that backreferences may stand for.
+const MOST_BRANCHES: u64 = 4000
+/// Most instructions of a pattern that is also kept in bytes.
+const MOST_IN_BYTES: u64 = 1000
+
+/// `re`, made from `root`, for finding lines byte by byte.
+priv fn bytes_form(re: Regex, root: Node) -> Regex fails { BadPattern } {
+    let code = Code { insts: [.Match], sets: [], bytes: true, back: false, captures: false, limit: MOST_IN_BYTES }
+    let by = Regex {
+        insts: [], start: emit(mut code, root, 0)?, back: [], back_start: 0, sets: [], eol: re.eol, multiline: false, bytes: true, lenient: re.lenient, facts: re.facts, words: [],
+        needle: re.needle.clone(), literal: false, width: .None, filter: .None, many: .None, prefix: [], by_bytes: [], groups: 0, names: [], max_states: re.max_states,
+    }
+    by.insts = code.insts.clone()
+    for ranges in code.sets { by.sets.push(CharSet.of(ranges)) }
+    if by.needle.is_empty() && re.eol == 10 { by.filter = Filter.of(by) }
+    by
+}
+
+/// The form of the pattern that finds lines fastest.
+pub fn Regex.for_lines(re: Regex) -> view Regex { if re.by_bytes.is_empty() { re } else { re.by_bytes[0] } }
+
+/// Whether a match of `node` may contain characters above ASCII.
+priv fn is_wide(node: Node) -> bool {
+    match node {
+        .Char(c) => c >= 128,
+        .Set(set) => !set.is_empty() && set[set.len() - 1].hi >= 128,
+        .Bytes(_) | .At(_, _) => false,
+        .Concat(items) | .Alt(items) => { for item in items { if is_wide(item) { return true } }; false },
+        .Repeat(inner, _, _, _) | .Group(inner, _) => is_wide(inner),
+    }
+}
+
+/// Collect the text that every match of `node` starts with. The answer is
+/// whether that is all of it, so that what follows belongs to it too.
+priv fn leading_text(node: Node, mut out: Vec<u8>) -> bool {
+    match node {
+        .Char(c) => { push_utf8(mut out, c); true },
+        .At(_, _) => true,
+        .Concat(items) => { for item in items { if !leading_text(item, mut out) { return false } }; true },
+        .Group(inner, _) => leading_text(inner, mut out),
+        .Repeat(inner, least, most, _) => least > 0 && leading_text(inner, mut out) && least == 1 && most == .Some(1),
+        _ => false,
+    }
+}
+
+/// The words of a long list of plain words.
+priv fn words_of(node: Node) -> Option<Vec<Vec<u8>>> {
+    let .Alt(items) = node else { return .None }
+    if items.len() < MANY_WORDS { return .None }
+    let out: Vec<Vec<u8>> = []
+    for item in items {
+        let word: Vec<u8> = []
+        match item {
+            .Char(c) => push_utf8(mut word, c),
+            .Concat(parts) => for p in parts { if p is .Char(c) { push_utf8(mut word, c) } else { return .None } },
+            _ => return .None,
+        }
+        if word.is_empty() { return .None }
+        out.push(word)
+    }
+    .Some(out)
 }
 
 /// What a match of `node` could be made of is not always UTF-8.
@@ -310,6 +406,9 @@ priv fn may_be_empty(node: Node) -> bool {
 
 /// Characters as their UTF-8 bytes, for input that is read byte by byte.
 priv fn emit_utf8(mut re: Code, set: [Range], next: u32) -> u32 fails { BadPattern } {
+    // Each range takes at least two instructions, so it may be clear at once
+    // that there is no room.
+    if re.insts.len() + 2 * set.len() > re.limit + 1 { fail BadPattern { why: "the pattern is too large" } }
     let runs: Vec<Vec<Range>> = []
     for r in set { utf8_runs(r.lo, r.hi, mut runs) }
     let at: Option<u32> = .None
@@ -364,68 +463,80 @@ priv fn utf8_runs(lo: u32, hi: u32, mut out: Vec<Vec<Range>>) {
 /// Many plain words as a tree of their first letters, so that the start of
 /// a match has a few ways to go on and not thousands. The order of the
 /// words still says which one is preferred.
-priv struct Trie { nodes: Vec<TrieNode> }
+priv struct Trie {
+    nodes: Vec<TrieNode>,
+    /// The sets that stand for a character in a word.
+    sets: Vec<Vec<Range>>,
+}
 
+/// Where a list of nodes ends; the root is in no list.
+const NO_NODE: u32 = 0
+/// The `key` of a word's end. Keys above it are sets.
+const WORD_END: u32 = 0x1000000
+
+@derive(Copy)
 priv struct TrieNode {
-    /// What leads here.
-    atom: Node,
-    /// Later nodes, or `.None` for a word that ends here.
-    next: Vec<Option<u64>>,
+    /// The character that leads here.
+    key: u32,
+    /// The nodes that may follow, as a list from the last to the first.
+    last: u32,
+    /// The one before this in the list that it is in.
+    before: u32,
 }
 
 priv fn Trie.of(branches: [Node]) -> Option<Trie> {
     if branches.len() < 8 { return .None }
-    let t = Trie { nodes: [TrieNode { atom: .Concat([]), next: [] }] }
+    let t = Trie { nodes: [TrieNode { key: WORD_END, last: NO_NODE, before: NO_NODE }], sets: [] }
     for b in branches {
         let .Concat(items) = b else { return .None }
-        let at: u64 = 0
+        let at: u32 = 0
         for item in items {
-            if !(item is .Char(_) | .Set(_)) { return .None }
-            let found: Option<u64> = .None
-            for n in t.nodes[at].next { if n is .Some(i) { if same(t.nodes[i].atom, item) { found = .Some(i) } } }
-            if found.is_none() {
-                t.nodes.push(TrieNode { atom: item.clone(), next: [] })
-                found = .Some(t.nodes.len() - 1)
-                t.nodes[at].next.push(found)
+            let key: u32 = match item {
+                .Char(c) => c,
+                .Set(set) => {
+                    let i: u64 = 0
+                    while i < t.sets.len() && t.sets[i] != set { i += 1 }
+                    if i == t.sets.len() { t.sets.push(set.clone()) }
+                    WORD_END + 1 + i.to_u32()
+                },
+                _ => return .None,
             }
-            at = found ?? 0
+            // The newest one first: lists of words are often sorted.
+            let next: u32 = t.nodes[at.to_u64()].last
+            while next != NO_NODE && t.nodes[next.to_u64()].key != key { next = t.nodes[next.to_u64()].before }
+            at = if next != NO_NODE { next } else { t.add(at, key) }
         }
-        t.nodes[at].next.push(.None)
+        let _ = t.add(at, WORD_END)
     }
     .Some(t)
 }
 
-priv fn same(a: Node, b: Node) -> bool {
-    match (a, b) {
-        (.Char(x), .Char(y)) => x == y,
-        (.Set(x), .Set(y)) => x == y,
-        _ => false,
-    }
+priv fn Trie.add(mut t: Trie, parent: u32, key: u32) -> u32 {
+    let new: u32 = t.nodes.len().to_u32()
+    t.nodes.push(TrieNode { key, last: NO_NODE, before: t.nodes[parent.to_u64()].last })
+    t.nodes[parent.to_u64()].last = new
+    new
 }
 
-priv fn emit_trie(mut re: Code, t: Trie, node: u64, next: u32) -> u32 fails { BadPattern } {
-    // From right to left the words start with their ends.
-    let ways: Vec<Option<u64>> = t.nodes[node].next
+/// Add what may follow `node`, the preferred way first.
+priv fn emit_trie(mut re: Code, t: Trie, node: u32, next: u32) -> u32 fails { BadPattern } {
     let at: Option<u32> = .None
-    let i: u64 = ways.len()
-    while i > 0 {
-        i -= 1
-        let entry: u32 = if ways[i] is .Some(child) {
-            if re.back { emit_trie_back(mut re, t, child, next)? } else {
-                let rest: u32 = emit_trie(mut re, t, child, next)?
-                emit(mut re, t.nodes[child].atom, rest)?
-            }
-        } else { next }
+    let child: u32 = t.nodes[node.to_u64()].last
+    while child != NO_NODE {
+        let n: TrieNode = t.nodes[child.to_u64()]
+        // From right to left the words start with their ends, and the way on
+        // from a letter is shared by all that follows it.
+        let entry: u32 = if n.key == WORD_END { next }
+            else if re.back { let own: u32 = emit_key(mut re, t, n.key, next)?; emit_trie(mut re, t, child, own)? }
+            else { let rest: u32 = emit_trie(mut re, t, child, next)?; emit_key(mut re, t, n.key, rest)? }
         at = .Some(if at is .Some(other) { push_inst(mut re, .Split(entry, other))? } else { entry })
+        child = n.before
     }
     at ?? next
 }
 
-/// Everything below `node`, read from the ends of the words up to it. The
-/// way on from its own letter is shared.
-priv fn emit_trie_back(mut re: Code, t: Trie, node: u64, next: u32) -> u32 fails { BadPattern } {
-    let own: u32 = emit(mut re, t.nodes[node].atom, next)?
-    emit_trie(mut re, t, node, own)?
+priv fn emit_key(mut re: Code, t: Trie, key: u32, next: u32) -> u32 fails { BadPattern } {
+    emit(mut re, if key < WORD_END { .Char(key) } else { .Set(t.sets[(key - WORD_END - 1).to_u64()].clone()) }, next)?
 }
 
 // ---- character tests -------------------------------------------------
@@ -476,7 +587,7 @@ priv fn facts_of(re: Regex, c: u32) -> u32 {
     if c == 13 { return CR }
     if c == re.eol { return EDGE }
     if c < 128 { return if c == '_' || std.text.is_ascii_alpha(c.to_u8()) || (c >= '0' && c <= '9') { WORD | ASCII_WORD } else { 0 } }
-    if c == INVALID { return BROKEN }
+    if c == INVALID { return if re.lenient { 0 } else { BROKEN } }
     if re.facts & WORD != 0 && c < END && has(re.words, c) { WORD } else { 0 }
 }
 
@@ -531,6 +642,9 @@ pub struct Dfa {
     goal: Goal,
     table: Vec<u32>,
     states: Vec<Vec<u32>>,
+    /// For each state, whether the end of the input completes a match:
+    /// `UNKNOWN`, `MATCHED`, or something else for no.
+    at_end: Vec<u32>,
     ids: Map<Vec<u32>, u32>,
     /// Steps on characters above ASCII, keyed by row and scalar.
     wide: Map<u64, u32>,
@@ -538,6 +652,8 @@ pub struct Dfa {
     /// For `End` and `Start`: the first state for each set of facts about
     /// what is already behind.
     firsts: [u32; 64],
+    /// The same for a match that has to start right here.
+    heres: [u32; 64],
     // Scratch space for `step`.
     mark: Vec<u32>,
     round: u32,
@@ -548,8 +664,8 @@ pub fn Dfa.new(re: Regex) -> Dfa { Dfa.aim(re, .Lines) }
 
 priv fn Dfa.aim(re: Regex, goal: Goal) -> Dfa {
     let d = Dfa {
-        goal, table: [], states: [], ids: Map.new(), wide: Map.new(), first: 0, firsts: [0u32; 64],
-        mark: Vec.filled<u32>(std.num.max(re.insts.len(), re.back.len()) * 2, 0), round: 0, stack: [],
+        goal, table: [], states: [], at_end: [], ids: Map.new(), wide: Map.new(), first: 0, firsts: [0u32; 64], heres: [0u32; 64],
+        mark: [], round: 0, stack: [],
     }
     reset(mut d, re)
     d
@@ -558,11 +674,14 @@ priv fn Dfa.aim(re: Regex, goal: Goal) -> Dfa {
 priv fn reset(mut d: Dfa, re: Regex) {
     d.table.clear()
     d.states.clear()
+    d.at_end.clear()
     d.ids.clear()
     d.wide.clear()
     d.firsts = [0u32; 64]
+    d.heres = [0u32; 64]
     for _ in 0..ROW { d.table.push(UNKNOWN) }
     d.states.push([])
+    d.at_end.push(UNKNOWN)
     if d.goal == .Lines { d.first = state_id(mut d, [re.start, EDGE & re.facts]) }
 }
 
@@ -571,6 +690,7 @@ priv fn state_id(mut d: Dfa, move key: Vec<u32>) -> u32 {
     let row: u32 = (d.states.len() * ROW).to_u32()
     for _ in 0..ROW { d.table.push(UNKNOWN) }
     d.states.push(key.clone())
+    d.at_end.push(UNKNOWN)
     d.ids.insert(key, row)
     row
 }
@@ -588,6 +708,7 @@ priv fn step(mut d: Dfa, re: Regex, row: u32, c: u32) -> u32 {
     let backward: bool = d.goal == .Start
     let (left, right) = if backward { (ahead, behind) } else { (behind, ahead) }
     let stop: bool = c == END || (lines && c == re.eol)
+    if d.mark.is_empty() { d.mark = Vec.filled<u32>(std.num.max(re.insts.len(), re.back.len()) * 2, 0) }
     let size: u64 = d.mark.len() / 2
     let ends: u32 = 0
     let restart: bool = false
@@ -659,7 +780,7 @@ pub fn Dfa.scan(mut d: Dfa, re: Regex, data: [u8], from: u64, to: u64) -> Option
             reset(mut d, re)
             row = state_id(mut d, key)
         }
-        if b < 128 {
+        if b < 128 || re.bytes {
             next = step(mut d, re, row, b.to_u32())
             d.table[row.to_u64() + b.to_u64()] = next
             if next == MATCHED { return .Some(at) }
@@ -674,7 +795,9 @@ pub fn Dfa.scan(mut d: Dfa, re: Regex, data: [u8], from: u64, to: u64) -> Option
     }
     // The last line may have no newline.
     if to > from && data[to - 1] == re.eol.to_u8() { return .None }
-    if step(mut d, re, row, END) == MATCHED { .Some(to) } else { .None }
+    let i: u64 = row.to_u64() / ROW
+    if d.at_end[i] == UNKNOWN { d.at_end[i] = step(mut d, re, row, END) }
+    if d.at_end[i] == MATCHED { .Some(to) } else { .None }
 }
 
 /// Every matching line in `data`, in order, as `(start, end)` without the
@@ -771,7 +894,7 @@ priv fn Dfa.advance(mut d: Dfa, re: Regex, data: [u8], floor: u64, at: u64, to: 
     let next: u32 = d.table[row.to_u64() + b.to_u64()]
     let width: u64 = 1
     if next == UNKNOWN {
-        if b < 128 {
+        if b < 128 || re.bytes {
             next = step(mut d, re, row, b.to_u32())
             d.table[row.to_u64() + b.to_u64()] = next
         } else {
@@ -916,9 +1039,63 @@ pub fn Spans.find_before(mut s: Spans, re: Regex, hay: [u8], from: u64, limit: u
         let hit: u64 = std.bytes.find(hay, from, hay.len(), re.needle)
         return if hit == hay.len() { .None } else { .Some(Span { start: hit, end: hit + re.needle.len() }) }
     }
-    let .Some(end) = s.end_before(re, hay, from, limit) else { return .None }
+    let start: u64 = from
+    if !re.prefix.is_empty() {
+        // Every match starts with the prefix, so only look there. If that
+        // reads much more than it skips, go the other way.
+        let open: bool = false
+        let spent: u64 = 0
+        while true {
+            let hit: u64 = find_near(hay, start, re.prefix)
+            if hit >= limit || hit == hay.len() { s.open = open || (hit == hay.len() && limit.saturating_add(re.prefix.len()) > hay.len()); return .None }
+            let (end, seen) = s.end_at(re, hay, hit)
+            if s.open { open = true }
+            if end is .Some(e) { s.open = open; return .Some(Span { start: hit, end: e }) }
+            spent += seen - hit
+            start = hit + 1
+            if spent > (hit - from) * 4 + 4096 { start = hit; break }
+        }
+    }
+    let .Some(end) = s.end_before(re, hay, start, limit) else { return .None }
     if re.width is .Some(w) { return .Some(Span { start: end - w, end }) }
-    .Some(Span { start: s.start_of(re, hay, from, end), end })
+    .Some(Span { start: s.start_of(re, hay, start, end), end })
+}
+
+/// Where the match ends that starts right at `from`, if there is one, and how
+/// far that took to find out.
+@overflow(wrap)
+priv fn Spans.end_at(mut s: Spans, re: Regex, hay: [u8], from: u64) -> (Option<u64>, u64) {
+    let found: Option<u64> = .None
+    let at: u64 = from
+    let facts: u32 = facts_of(re, if at == 0 { END } else { decode_before(re, hay, at).0 }) & re.facts
+    let row: u32 = s.ahead.heres[facts.to_u64()]
+    if row == 0 {
+        row = state_id(mut s.ahead, [re.start, facts])
+        s.ahead.heres[facts.to_u64()] = row
+    }
+    s.open = false
+    while at < hay.len() {
+        let b: u8 = hay[at]
+        let next: u32 = s.ahead.table[row.to_u64() + b.to_u64()]
+        let width: u64 = 1
+        if next == UNKNOWN {
+            if b < 128 || re.bytes { next = entry(mut s.ahead, re, row, b.to_u32()) } else {
+                let (c, n) = decode(re, hay, at, hay.len())
+                width = n
+                next = entry(mut s.ahead, re, row, c)
+            }
+        }
+        if next & 3 != 0 {
+            if next & ENDS != 0 { found = .Some(at) }
+            if next & DEAD != 0 { return (found, at) }
+            next &= ~3u32
+        }
+        row = next
+        at += width
+    }
+    s.open = true
+    if entry(mut s.ahead, re, row, END) & ENDS != 0 { found = .Some(hay.len()) }
+    (found, at)
 }
 
 /// Where that match ends, which is quicker to find out. Not for a literal.
@@ -1021,13 +1198,88 @@ priv fn Spans.start_of(mut s: Spans, re: Regex, hay: [u8], from: u64, end: u64) 
     if entry(mut s.back, re, row, if at == 0 { END } else { decode_before(re, hay, at).0 }) & ENDS != 0 { at } else { start }
 }
 
-/// The start and end of each group in the match `m`, two per group with
-/// the whole match first. `.None` for a group that took no part.
-pub fn captures(re: Regex, hay: [u8], m: Span) -> Vec<Option<u64>> {
-    let empty: Vec<Option<u64>> = Vec.filled<Option<u64>>((re.groups.to_u64() + 1) * 2, .None)
-    let best: Vec<Option<u64>> = empty.clone()
+/// A slot for a group that took no part.
+pub const NOWHERE: u64 = 0xFFFFFFFFFFFFFFFF
+/// On the stack of `Groups`, a slot to set back instead of an instruction.
+const SET_BACK: u32 = 0x80000000
+/// Most room, in words, to remember what was tried.
+const MOST_TRIED: u64 = 1048576
+
+/// Finds the groups of a match. One per worker.
+pub struct Groups {
+    /// The start and end of each group, the whole match first.
+    pub slots: Vec<u64>,
+    /// What is still to be tried, the preferred way last, and where.
+    left: Vec<(u32, u64)>,
+    /// A bit for each choice at each place that was tried.
+    tried: Vec<u64>,
+}
+
+pub fn Groups.new() -> Groups { Groups { slots: [], left: [], tried: [] } }
+
+/// Fill the slots for the match `m`. Ways through the pattern are tried one
+/// after another, each choice only once at each place.
+@overflow(wrap)
+pub fn Groups.find(mut g: Groups, re: Regex, hay: [u8], m: Span) {
+    g.slots.clear()
+    for _ in 0..(re.groups.to_u64() + 1) * 2 { g.slots.push(NOWHERE) }
+    let size: u64 = m.end - m.start + 1
+    let words: u64 = re.insts.len() * size / 64 + 1
+    if words > MOST_TRIED { g.slots = captures(re, hay, m); return }
+    g.tried.clear()
+    for _ in 0..words { g.tried.push(0) }
+    g.left.clear()
+    let pc: u32 = re.start
+    let at: u64 = m.start
+    while true {
+        let go: bool = false
+        match re.insts[pc.to_u64()] {
+            .Match => if at == m.end { break },
+            .Char(want, to) => if at < m.end {
+                let (c, width) = decode(re, hay, at, hay.len())
+                if c == want { go = true; pc = to; at += width }
+            },
+            .Set(set, to) => if at < m.end {
+                let (c, width) = decode(re, hay, at, hay.len())
+                if re.sets[set.to_u64()].has(c) { go = true; pc = to; at += width }
+            },
+            .Split(a, b) => {
+                let bit: u64 = pc.to_u64() * size + (at - m.start)
+                if (g.tried[bit / 64] >> (bit % 64)) & 1 == 0 {
+                    g.tried[bit / 64] |= 1u64 << (bit % 64)
+                    g.left.push((b, at))
+                    go = true
+                    pc = a
+                }
+            },
+            .Save(i, to) => {
+                g.left.push((SET_BACK | i, g.slots[i.to_u64()]))
+                g.slots[i.to_u64()] = at
+                go = true
+                pc = to
+            },
+            .At(look, mask, to) => {
+                let before: u32 = facts_of(re, if at == 0 { END } else { decode_before(re, hay, at).0 })
+                let after: u32 = facts_of(re, if at == hay.len() { END } else { decode(re, hay, at, hay.len()).0 })
+                if holds(look, mask, before, after) { go = true; pc = to }
+            },
+        }
+        while !go {
+            let .Some(way) = g.left.try_pop() else { break }
+            if way.0 & SET_BACK != 0 { g.slots[(way.0 & ~SET_BACK).to_u64()] = way.1 } else { pc = way.0; at = way.1; go = true }
+        }
+        if !go { break }
+    }
+    g.slots[0] = m.start
+    g.slots[1] = m.end
+}
+
+/// The same for a long match, following all ways at once.
+priv fn captures(re: Regex, hay: [u8], m: Span) -> Vec<u64> {
+    let empty: Vec<u64> = Vec.filled<u64>((re.groups.to_u64() + 1) * 2, NOWHERE)
+    let best: Vec<u64> = empty.clone()
     // The ways still open, the preferred ones first, each with its slots.
-    let now: Vec<(u32, Vec<Option<u64>>)> = [(re.start, empty)]
+    let now: Vec<(u32, Vec<u64>)> = [(re.start, empty)]
     let mark: Vec<u64> = Vec.filled<u64>(re.insts.len(), 0)
     let round: u64 = 0
     let at: u64 = m.start
@@ -1036,10 +1288,10 @@ pub fn captures(re: Regex, hay: [u8], m: Span) -> Vec<Option<u64>> {
         let (c, width) = if at < hay.len() { decode(re, hay, at, hay.len()) } else { (END, 1u64) }
         let right: u32 = facts_of(re, c)
         round += 1
-        let next: Vec<(u32, Vec<Option<u64>>)> = []
+        let next: Vec<(u32, Vec<u64>)> = []
         let done: bool = false
         for way in now {
-            let stack: Vec<(u32, Vec<Option<u64>>)> = [(way.0, way.1.clone())]
+            let stack: Vec<(u32, Vec<u64>)> = [(way.0, way.1.clone())]
             while !stack.is_empty() && !done {
                 let (pc, slots) = stack.pop() ?? (0u32, [])
                 if mark[pc.to_u64()] == round { continue }
@@ -1047,7 +1299,7 @@ pub fn captures(re: Regex, hay: [u8], m: Span) -> Vec<Option<u64>> {
                 match re.insts[pc.to_u64()] {
                     .Match => { best = slots.clone(); done = true },
                     .Split(a, b) => { stack.push((b, slots.clone())); stack.push((a, slots.clone())) },
-                    .Save(i, to) => { let kept: Vec<Option<u64>> = slots.clone(); kept[i.to_u64()] = .Some(at); stack.push((to, kept)) },
+                    .Save(i, to) => { let kept: Vec<u64> = slots.clone(); kept[i.to_u64()] = at; stack.push((to, kept)) },
                     .At(look, mask, to) => if holds(look, mask, left, right) { stack.push((to, slots.clone())) },
                     .Char(want, to) => if c == want { next.push((to, slots.clone())) },
                     .Set(set, to) => if c < END && re.sets[set.to_u64()].has(c) { next.push((to, slots.clone())) },
@@ -1059,8 +1311,8 @@ pub fn captures(re: Regex, hay: [u8], m: Span) -> Vec<Option<u64>> {
         left = right
         at += width
     }
-    best[0] = .Some(m.start)
-    best[1] = .Some(m.end)
+    best[0] = m.start
+    best[1] = m.end
     best
 }
 

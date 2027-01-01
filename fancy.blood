@@ -241,8 +241,16 @@ pub fn row_part(bytes: [u8], from: u64, to: u64, spans: [Span], most: u64) -> (u
         if s.end <= from { continue }
         if s.start < to && s.end > fit(bytes, from, to, room) {
             // A third of the room for what is before it.
-            first = std.num.max(from, s.start - std.num.min(s.start, room / 3))
-            while first > from && first < to && bytes[first] & 0xC0u8 == 0x80u8 { first -= 1 }
+            first = std.num.max(from, s.start)
+            let left: u64 = room / 3
+            while first > from {
+                let back: u64 = first - 1
+                while back > from && bytes[back] & 0xC0u8 == 0x80u8 { back -= 1 }
+                let wide: u64 = cells(decode_utf8(bytes, back, to).0)
+                if wide > left { break }
+                left -= wide
+                first = back
+            }
         }
         break
     }
@@ -292,8 +300,9 @@ pub fn tree_text(p: Print, found: [u8], counts: bool) -> std.bytes.Bytes {
         let leaf = Leaf { from: at, to: end, count: 0 }
         at = end + 1
         if counts {
-            while at < found.len() && found[at] != NEWLINE_BYTE { leaf.count = leaf.count * 10 + (found[at] - '0').to_u64(); at += 1 }
-            at += 1
+            while at < found.len() && found[at] >= '0' { leaf.count = leaf.count * 10 + (found[at] - '0').to_u64(); at += 1 }
+            // With `--crlf` or `--null-data` the line ends in another way.
+            at += if at < found.len() && found[at] == 13 { 2 } else { 1 }
         }
         total += leaf.count
         leaves.push(leaf)
